@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isCustomLaneAnchor, isCustomLaneDropAction, isTransitionKey } from "../domain/stages.js";
 export function sha256Hex(value) {
     return createHash("sha256").update(value, "utf8").digest("hex");
 }
@@ -27,6 +28,7 @@ export class RuntimeStore {
         this.db = new DatabaseSync(dbPath);
         this.db.exec("PRAGMA journal_mode = WAL;");
         this.db.exec("PRAGMA busy_timeout = 5000;");
+        this.db.exec("PRAGMA foreign_keys = ON;");
         this.migrate();
     }
     migrate() {
@@ -100,6 +102,37 @@ export class RuntimeStore {
         card_id TEXT NOT NULL,
         rank INTEGER NOT NULL,
         PRIMARY KEY (scope, card_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS custom_lanes (
+        scope TEXT NOT NULL,
+        lane_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        anchor TEXT NOT NULL DEFAULT 'after_queue',
+        position INTEGER NOT NULL DEFAULT 0,
+        on_drop TEXT NOT NULL DEFAULT 'park',
+        instruction TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (scope, lane_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS card_placements (
+        scope TEXT NOT NULL,
+        card_id TEXT NOT NULL,
+        lane_id TEXT NOT NULL,
+        rank INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (scope, card_id),
+        FOREIGN KEY (scope, lane_id)
+          REFERENCES custom_lanes(scope, lane_id)
+          ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_card_placements_lane ON card_placements(scope, lane_id, rank);
+
+      CREATE TABLE IF NOT EXISTS transition_instructions (
+        scope TEXT NOT NULL,
+        transition_key TEXT NOT NULL,
+        instruction TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (scope, transition_key)
       );
     `);
         // Backwards-compatible column additions for existing databases
@@ -261,6 +294,221 @@ export class RuntimeStore {
             throw err;
         }
     }
+    // ── Local Custom Columns, Card Placements & Transition Instructions ───────
+    listCustomLanes(scope) {
+        const rows = this.db
+            .prepare(`SELECT lane_id, label, anchor, position, on_drop, instruction
+         FROM custom_lanes WHERE scope = ?
+         ORDER BY position ASC, lane_id ASC`)
+            .all(scope);
+        return rows.map((r) => ({
+            id: r.lane_id,
+            label: r.label,
+            anchor: isCustomLaneAnchor(r.anchor) ? r.anchor : "after_queue",
+            position: Number(r.position ?? 0),
+            onDrop: isCustomLaneDropAction(r.on_drop) ? r.on_drop : "park",
+            instruction: r.instruction ?? "",
+        }));
+    }
+    getCustomLane(scope, laneId) {
+        const row = this.db
+            .prepare(`SELECT lane_id, label, anchor, position, on_drop, instruction
+         FROM custom_lanes WHERE scope = ? AND lane_id = ?`)
+            .get(scope, laneId);
+        if (!row)
+            return null;
+        return {
+            id: row.lane_id,
+            label: row.label,
+            anchor: isCustomLaneAnchor(row.anchor) ? row.anchor : "after_queue",
+            position: Number(row.position ?? 0),
+            onDrop: isCustomLaneDropAction(row.on_drop) ? row.on_drop : "park",
+            instruction: row.instruction ?? "",
+        };
+    }
+    createCustomLane(scope, input) {
+        const label = input.label.trim();
+        if (!label || label.length > 40) {
+            throw new Error("Column name must be between 1 and 40 characters.");
+        }
+        const anchor = input.anchor && isCustomLaneAnchor(input.anchor) ? input.anchor : "after_queue";
+        const onDrop = input.onDrop && isCustomLaneDropAction(input.onDrop) ? input.onDrop : "park";
+        const instruction = (input.instruction ?? "").trim().slice(0, 4000);
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const countRow = this.db
+                .prepare(`SELECT COUNT(*) AS cnt FROM custom_lanes WHERE scope = ?`)
+                .get(scope);
+            if (Number(countRow.cnt ?? 0) >= 6) {
+                throw new Error("Maximum of 6 custom columns per project reached.");
+            }
+            const posRow = this.db
+                .prepare(`SELECT COALESCE(MAX(position), -1) + 1 AS nextPos FROM custom_lanes WHERE scope = ? AND anchor = ?`)
+                .get(scope, anchor);
+            const laneId = `custom:${randomBytes(4).toString("hex")}`;
+            const position = Number(posRow.nextPos ?? 0);
+            this.db
+                .prepare(`INSERT INTO custom_lanes (scope, lane_id, label, anchor, position, on_drop, instruction)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`)
+                .run(scope, laneId, label, anchor, position, onDrop, instruction);
+            this.db.exec("COMMIT");
+            return { id: laneId, label, anchor, position, onDrop, instruction };
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+    }
+    updateCustomLane(scope, laneId, patch) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const existing = this.getCustomLane(scope, laneId);
+            if (!existing) {
+                throw new Error(`Custom column not found: ${laneId}`);
+            }
+            const label = patch.label !== undefined ? patch.label.trim() : existing.label;
+            if (!label || label.length > 40) {
+                throw new Error("Column name must be between 1 and 40 characters.");
+            }
+            const anchor = patch.anchor !== undefined && isCustomLaneAnchor(patch.anchor) ? patch.anchor : existing.anchor;
+            const onDrop = patch.onDrop !== undefined && isCustomLaneDropAction(patch.onDrop)
+                ? patch.onDrop
+                : existing.onDrop;
+            const instruction = patch.instruction !== undefined
+                ? patch.instruction.trim().slice(0, 4000)
+                : existing.instruction;
+            let position = existing.position;
+            if (anchor !== existing.anchor) {
+                const posRow = this.db
+                    .prepare(`SELECT COALESCE(MAX(position), -1) + 1 AS nextPos FROM custom_lanes WHERE scope = ? AND anchor = ?`)
+                    .get(scope, anchor);
+                position = Number(posRow.nextPos ?? 0);
+            }
+            this.db
+                .prepare(`UPDATE custom_lanes
+           SET label = ?, anchor = ?, position = ?, on_drop = ?, instruction = ?
+           WHERE scope = ? AND lane_id = ?`)
+                .run(label, anchor, position, onDrop, instruction, scope, laneId);
+            this.db.exec("COMMIT");
+            return { id: existing.id, label, anchor, position, onDrop, instruction };
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+    }
+    deleteCustomLane(scope, laneId) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const countRow = this.db
+                .prepare(`SELECT COUNT(*) AS cnt FROM card_placements WHERE scope = ? AND lane_id = ?`)
+                .get(scope, laneId);
+            const returnedCards = Number(countRow.cnt ?? 0);
+            const res = this.db
+                .prepare(`DELETE FROM custom_lanes WHERE scope = ? AND lane_id = ?`)
+                .run(scope, laneId);
+            this.db.exec("COMMIT");
+            return { deleted: Number(res.changes) > 0, returnedCards };
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+    }
+    getCardPlacements(scope) {
+        const rows = this.db
+            .prepare(`SELECT card_id, lane_id, rank FROM card_placements WHERE scope = ?`)
+            .all(scope);
+        return new Map(rows.map((r) => [r.card_id, { laneId: r.lane_id, rank: Number(r.rank ?? 0) }]));
+    }
+    getCardPlacement(scope, cardId) {
+        const row = this.db
+            .prepare(`SELECT lane_id FROM card_placements WHERE scope = ? AND card_id = ?`)
+            .get(scope, cardId);
+        return row?.lane_id ? row.lane_id : null;
+    }
+    setCardPlacement(scope, cardId, laneId) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            if (laneId === null) {
+                this.db.prepare(`DELETE FROM card_placements WHERE scope = ? AND card_id = ?`).run(scope, cardId);
+                this.db.exec("COMMIT");
+                return;
+            }
+            const lane = this.getCustomLane(scope, laneId);
+            if (!lane) {
+                throw new Error(`Custom column not found: ${laneId}`);
+            }
+            const rankRow = this.db
+                .prepare(`SELECT COALESCE(MAX(rank), -1) + 1 AS nextRank FROM card_placements WHERE scope = ? AND lane_id = ?`)
+                .get(scope, laneId);
+            this.db
+                .prepare(`INSERT INTO card_placements (scope, card_id, lane_id, rank)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(scope, card_id) DO UPDATE SET lane_id = excluded.lane_id, rank = excluded.rank`)
+                .run(scope, cardId, laneId, Number(rankRow.nextRank ?? 0));
+            this.db.exec("COMMIT");
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+    }
+    reorderCustomLane(scope, laneId, orderedCardIds) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const lane = this.getCustomLane(scope, laneId);
+            if (!lane) {
+                throw new Error(`Custom column not found: ${laneId}`);
+            }
+            const update = this.db.prepare(`UPDATE card_placements SET rank = ? WHERE scope = ? AND lane_id = ? AND card_id = ?`);
+            orderedCardIds.forEach((cardId, idx) => update.run(idx, scope, laneId, cardId));
+            this.db.exec("COMMIT");
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+    }
+    getTransitionInstructions(scope) {
+        const rows = this.db
+            .prepare(`SELECT transition_key, instruction FROM transition_instructions WHERE scope = ?`)
+            .all(scope);
+        const out = {};
+        for (const row of rows) {
+            if (isTransitionKey(row.transition_key) && row.instruction.trim()) {
+                out[row.transition_key] = row.instruction;
+            }
+        }
+        return out;
+    }
+    setTransitionInstructions(scope, patch) {
+        const now = new Date().toISOString();
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const upsert = this.db.prepare(`INSERT INTO transition_instructions (scope, transition_key, instruction, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(scope, transition_key) DO UPDATE SET
+           instruction = excluded.instruction,
+           updated_at = excluded.updated_at`);
+            const del = this.db.prepare(`DELETE FROM transition_instructions WHERE scope = ? AND transition_key = ?`);
+            for (const key of ["plan", "build", "fix", "resume"]) {
+                if (patch[key] === undefined)
+                    continue;
+                const val = String(patch[key]).trim().slice(0, 4000);
+                if (val)
+                    upsert.run(scope, key, val, now);
+                else
+                    del.run(scope, key);
+            }
+            this.db.exec("COMMIT");
+            return this.getTransitionInstructions(scope);
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+    }
     // ── Scoped Startup Crash Recovery ─────────────────────────────────────────
     reconcileAfterRestart(scope) {
         const now = new Date().toISOString();
@@ -410,6 +658,8 @@ export class RuntimeStore {
             if (input.requirePlanRevision !== undefined) {
                 this.appendEventInTx(input.cardId, "approved", `Approved plan revision #${curPlanRev}`);
             }
+            // Clear any custom column placement atomically when execution starts
+            this.db.prepare(`DELETE FROM card_placements WHERE scope = ? AND card_id = ?`).run(input.scope, input.cardId);
             this.appendEventInTx(input.cardId, "dispatched", `Dispatched ${input.mode} (attempt #${nextAttempt})`);
             this.db.exec("COMMIT");
             return { stepId, stepToken, attempt: nextAttempt };
@@ -458,6 +708,8 @@ export class RuntimeStore {
                updated_at = ?
            WHERE card_id = ? AND status IN ('stopped', 'failed')`)
                 .run(input.scope, stepId, tokenHash, nextAttempt, `Resuming ${mode} thread (attempt ${nextAttempt})…`, now, input.cardId);
+            // Clear any custom column placement atomically when resuming into active execution
+            this.db.prepare(`DELETE FROM card_placements WHERE scope = ? AND card_id = ?`).run(input.scope, input.cardId);
             this.appendEventInTx(input.cardId, "dispatched", `Resumed existing ${mode} thread (attempt #${nextAttempt})`);
             this.db.exec("COMMIT");
             return { stepId, stepToken, attempt: nextAttempt, mode, threadId, threadUrl };
@@ -688,6 +940,7 @@ export class RuntimeStore {
                updated_at = ?
            WHERE card_id = ?`)
                 .run(now, cardId);
+            this.db.prepare(`DELETE FROM card_placements WHERE card_id = ?`).run(cardId);
             this.db.exec("COMMIT");
         }
         catch (err) {

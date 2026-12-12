@@ -1,4 +1,15 @@
-import type { CardExecution, IssuePullRequest, TrackerIssue } from "./types.ts";
+import type {
+  AnyLaneId,
+  BoardLaneView,
+  CardExecution,
+  CustomLaneAnchor,
+  CustomLaneDropAction,
+  CustomLaneId,
+  CustomLaneRecord,
+  IssuePullRequest,
+  TrackerIssue,
+  TransitionKey,
+} from "./types.ts";
 
 /**
  * Select the primary open PR for an issue, preferring:
@@ -37,6 +48,110 @@ export const LANE_DEFINITIONS: Readonly<Record<BoardLane, LaneDefinition>> = {
 
 export function isBoardLane(value: string): value is BoardLane {
   return (BOARD_LANES as readonly string[]).includes(value);
+}
+
+export function isCustomLaneId(value: string): value is CustomLaneId {
+  return /^custom:[a-z0-9_-]{3,40}$/.test(value);
+}
+
+export function isCustomLaneAnchor(value: string): value is CustomLaneAnchor {
+  return value === "before_queue" || value === "after_queue" || value === "before_done";
+}
+
+export function isCustomLaneDropAction(value: string): value is CustomLaneDropAction {
+  return value === "park" || value === "plan" || value === "build";
+}
+
+export function isTransitionKey(value: string): value is TransitionKey {
+  return value === "plan" || value === "build" || value === "fix" || value === "resume";
+}
+
+/**
+ * Check whether a card is eligible to be parked in a local custom column:
+ * - Idle cards whose derived system lane is `queue`, OR
+ * - Confirmed `stopped` cards with no open PR (e.g., paused while waiting on client input).
+ * Live agents, open PRs, and closed/merged cards always stay in their authoritative system lanes.
+ */
+export function canParkCardInCustomLane(
+  systemLane: BoardLane,
+  issue: TrackerIssue,
+  exec: CardExecution,
+): boolean {
+  if (systemLane === "queue" && exec.status === "idle") return true;
+  if (exec.status === "stopped" && !issue.pullRequests.some((pr) => pr.state === "open")) {
+    return true;
+  }
+  return false;
+}
+
+/** Resolve presentation lane without mutating authoritative `deriveCardLane()`. */
+export function resolveDisplayLane(
+  systemLane: BoardLane,
+  issue: TrackerIssue,
+  exec: CardExecution,
+  parkedLaneId: CustomLaneId | null,
+  validCustomLaneIds: ReadonlySet<string>,
+): AnyLaneId {
+  if (
+    parkedLaneId &&
+    validCustomLaneIds.has(parkedLaneId) &&
+    canParkCardInCustomLane(systemLane, issue, exec)
+  ) {
+    return parkedLaneId;
+  }
+  return systemLane;
+}
+
+/** Combine the 4 built-in system lanes with anchored custom lanes in visual display order. */
+export function buildOrderedBoardLanes(customLanes: readonly CustomLaneRecord[]): readonly BoardLaneView[] {
+  const byAnchor = (anchor: CustomLaneAnchor): BoardLaneView[] =>
+    customLanes
+      .filter((l) => l.anchor === anchor)
+      .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id))
+      .map((l) => ({
+        id: l.id,
+        label: l.label,
+        kind: "custom" as const,
+        anchor: l.anchor,
+        onDrop: l.onDrop,
+        instruction: l.instruction,
+      }));
+
+  const sys = (id: BoardLane): BoardLaneView => ({
+    id,
+    label: LANE_DEFINITIONS[id].label,
+    kind: "system",
+  });
+
+  return [
+    ...byAnchor("before_queue"),
+    sys("queue"),
+    ...byAnchor("after_queue"),
+    sys("in_progress"),
+    sys("in_review"),
+    ...byAnchor("before_done"),
+    sys("done"),
+  ];
+}
+
+/** Safe literal placeholder substitution for custom transition/column instructions (no eval). */
+export function interpolateInstruction(
+  template: string,
+  vars: {
+    readonly issueKey: string;
+    readonly issueTitle: string;
+    readonly repo: string;
+    readonly lane: string;
+    readonly branch?: string | null;
+  },
+): string {
+  return template
+    .replaceAll("{{issue.key}}", vars.issueKey)
+    .replaceAll("{{issue.title}}", vars.issueTitle)
+    .replaceAll("{{repo}}", vars.repo)
+    .replaceAll("{{lane}}", vars.lane)
+    .replaceAll("{{branch}}", vars.branch ?? "")
+    .trim();
 }
 
 /**

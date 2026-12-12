@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BOARD_LANES, LANE_DEFINITIONS } from "../domain/stages.js";
+import { BOARD_LANES, isCustomLaneAnchor, isCustomLaneDropAction, isCustomLaneId, LANE_DEFINITIONS, } from "../domain/stages.js";
 import { BoardHub } from "../runtime/BoardHub.js";
 import { RuntimeStore } from "../runtime/RuntimeStore.js";
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -421,7 +421,8 @@ export class BoardServer {
                     projects,
                     tracker: { kind: "memory", scope: "" },
                     health: null,
-                    lanes: BOARD_LANES.map((id) => LANE_DEFINITIONS[id]),
+                    lanes: BOARD_LANES.map((id) => ({ ...LANE_DEFINITIONS[id], kind: "system" })),
+                    instructions: {},
                     cards: [],
                 });
             }
@@ -431,7 +432,8 @@ export class BoardServer {
                 projects,
                 tracker: { kind: managed.tracker.kind, scope: managed.tracker.scope },
                 health: managed.control.getSyncHealth(),
-                lanes: BOARD_LANES.map((id) => LANE_DEFINITIONS[id]),
+                lanes: managed.control.listBoardLanes(),
+                instructions: managed.control.getTransitionInstructions(),
                 cards,
             });
         }
@@ -455,6 +457,93 @@ export class BoardServer {
             }
             await control.reorderQueue(rawIds);
             return sendJson(res, 200, { ok: true });
+        }
+        // ── Custom Columns & Transition Instructions ──────────────────────────
+        if (method === "POST" && url.pathname === "/api/lanes") {
+            const body = await readJsonBody(req);
+            const label = typeof body["label"] === "string" ? body["label"].trim() : "";
+            const anchorRaw = typeof body["anchor"] === "string" ? body["anchor"] : "after_queue";
+            const onDropRaw = typeof body["onDrop"] === "string" ? body["onDrop"] : "park";
+            const instruction = typeof body["instruction"] === "string" ? body["instruction"] : "";
+            if (!label)
+                return sendJson(res, 400, { error: "label is required" });
+            if (!isCustomLaneAnchor(anchorRaw)) {
+                return sendJson(res, 400, { error: "anchor must be before_queue, after_queue, or before_done" });
+            }
+            if (!isCustomLaneDropAction(onDropRaw)) {
+                return sendJson(res, 400, { error: "onDrop must be park, plan, or build" });
+            }
+            try {
+                const lane = control.createCustomLane({
+                    label,
+                    anchor: anchorRaw,
+                    onDrop: onDropRaw,
+                    instruction,
+                });
+                return sendJson(res, 201, { lane, lanes: control.listBoardLanes() });
+            }
+            catch (err) {
+                return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+            }
+        }
+        const laneMatch = /^\/api\/lanes\/([^/]+)(?:\/([^/]+))?$/.exec(url.pathname);
+        if (laneMatch?.[1]) {
+            const laneId = decodeURIComponent(laneMatch[1]);
+            const subAction = laneMatch[2];
+            if (!isCustomLaneId(laneId)) {
+                return sendJson(res, 400, { error: "Invalid custom column ID" });
+            }
+            if (method === "POST" && subAction === "reorder") {
+                const body = await readJsonBody(req);
+                const rawIds = body["orderedCardIds"];
+                if (!Array.isArray(rawIds) || !rawIds.every((id) => typeof id === "string")) {
+                    return sendJson(res, 400, { error: "orderedCardIds must be an array of strings" });
+                }
+                try {
+                    control.reorderCustomLane(laneId, rawIds);
+                    return sendJson(res, 200, { ok: true });
+                }
+                catch (err) {
+                    return sendJson(res, 404, { error: err instanceof Error ? err.message : String(err) });
+                }
+            }
+            if (method === "PATCH" && !subAction) {
+                const body = await readJsonBody(req);
+                if (body["anchor"] !== undefined && (typeof body["anchor"] !== "string" || !isCustomLaneAnchor(body["anchor"]))) {
+                    return sendJson(res, 400, { error: "anchor must be before_queue, after_queue, or before_done" });
+                }
+                if (body["onDrop"] !== undefined && (typeof body["onDrop"] !== "string" || !isCustomLaneDropAction(body["onDrop"]))) {
+                    return sendJson(res, 400, { error: "onDrop must be park, plan, or build" });
+                }
+                try {
+                    const lane = control.updateCustomLane(laneId, {
+                        ...(typeof body["label"] === "string" ? { label: body["label"] } : {}),
+                        ...(typeof body["anchor"] === "string" ? { anchor: body["anchor"] } : {}),
+                        ...(typeof body["onDrop"] === "string" ? { onDrop: body["onDrop"] } : {}),
+                        ...(typeof body["instruction"] === "string" ? { instruction: body["instruction"] } : {}),
+                    });
+                    return sendJson(res, 200, { lane, lanes: control.listBoardLanes() });
+                }
+                catch (err) {
+                    return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+                }
+            }
+            if (method === "DELETE" && !subAction) {
+                const resDel = control.deleteCustomLane(laneId);
+                if (!resDel.deleted)
+                    return sendJson(res, 404, { error: "Custom column not found" });
+                return sendJson(res, 200, { ...resDel, lanes: control.listBoardLanes() });
+            }
+        }
+        if (method === "PUT" && url.pathname === "/api/instructions") {
+            const body = await readJsonBody(req);
+            const patch = {};
+            for (const k of ["plan", "build", "fix", "resume"]) {
+                if (typeof body[k] === "string")
+                    patch[k] = body[k];
+            }
+            const instructions = control.setTransitionInstructions(patch);
+            return sendJson(res, 200, { instructions });
         }
         if (method === "POST" && url.pathname === "/api/cards") {
             const body = await readJsonBody(req);
@@ -575,6 +664,20 @@ export class BoardServer {
                 try {
                     const card = await control.markPrReady(cardId, prId);
                     return sendJson(res, 200, card);
+                }
+                catch (err) {
+                    return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+                }
+            }
+            if (method === "POST" && action === "place") {
+                const body = await readJsonBody(req);
+                const rawLane = body["laneId"];
+                if (rawLane !== null && (typeof rawLane !== "string" || !isCustomLaneId(rawLane))) {
+                    return sendJson(res, 400, { error: "laneId must be a valid custom column ID or null" });
+                }
+                try {
+                    const result = await control.placeCardInCustomLane(cardId, rawLane);
+                    return sendJson(res, 200, result);
                 }
                 catch (err) {
                     return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });

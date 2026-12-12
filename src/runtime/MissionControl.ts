@@ -1,11 +1,28 @@
-import { deriveAttentionBucket, deriveCardLane, selectPrimaryOpenPr } from "../domain/stages.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  buildOrderedBoardLanes,
+  canParkCardInCustomLane,
+  deriveAttentionBucket,
+  deriveCardLane,
+  interpolateInstruction,
+  resolveDisplayLane,
+  selectPrimaryOpenPr,
+} from "../domain/stages.ts";
 import type {
   BoardCardView,
+  BoardLaneView,
+  CustomLaneAnchor,
+  CustomLaneDropAction,
+  CustomLaneId,
+  CustomLaneRecord,
   ExecutionMode,
   IssuePullRequest,
   PrFixContext,
   SyncHealth,
   TrackerIssue,
+  TransitionInstructions,
+  TransitionKey,
 } from "../domain/types.ts";
 import { normalizeFsPath, type T3Bridge } from "../t3/T3Bridge.ts";
 import type { TrackerAdapter } from "../tracker/TrackerAdapter.ts";
@@ -27,6 +44,8 @@ export interface DispatchOptions {
   readonly targetPrId?: string;
   readonly targetPrNumber?: number;
   readonly requirePlanRevision?: number;
+  /** Optional custom column triggering or sourcing this dispatch (for column instruction injection). */
+  readonly sourceLaneId?: CustomLaneId;
 }
 
 export interface AgentReportResult {
@@ -193,14 +212,135 @@ export class MissionControl {
   async listCards(): Promise<readonly BoardCardView[]> {
     const issues = await this.tracker.listIssues();
     const priorities = this.runtime.getPriorities(this.tracker.scope);
-    return issues.map((issue) => this.toCardView(issue, priorities));
+    const placements = this.runtime.getCardPlacements(this.tracker.scope);
+    const customLaneIds = new Set(this.runtime.listCustomLanes(this.tracker.scope).map((l) => l.id));
+    return issues.map((issue) => this.toCardView(issue, priorities, placements, customLaneIds));
   }
 
   async getCard(cardIdOrKey: string): Promise<BoardCardView | null> {
     const issue = await this.tracker.getIssue(cardIdOrKey);
     if (!issue) return null;
     const priorities = this.runtime.getPriorities(this.tracker.scope);
-    return this.toCardView(issue, priorities);
+    const placements = this.runtime.getCardPlacements(this.tracker.scope);
+    const customLaneIds = new Set(this.runtime.listCustomLanes(this.tracker.scope).map((l) => l.id));
+    return this.toCardView(issue, priorities, placements, customLaneIds);
+  }
+
+  // ── Custom Columns & Transition Instructions ──────────────────────────────
+
+  listBoardLanes(): readonly BoardLaneView[] {
+    return buildOrderedBoardLanes(this.runtime.listCustomLanes(this.tracker.scope));
+  }
+
+  createCustomLane(input: {
+    readonly label: string;
+    readonly anchor?: CustomLaneAnchor;
+    readonly onDrop?: CustomLaneDropAction;
+    readonly instruction?: string;
+  }): CustomLaneRecord {
+    const created = this.runtime.createCustomLane(this.tracker.scope, input);
+    this.emit(`Added column "${created.label}"`);
+    return created;
+  }
+
+  updateCustomLane(
+    laneId: string,
+    patch: {
+      readonly label?: string;
+      readonly anchor?: CustomLaneAnchor;
+      readonly onDrop?: CustomLaneDropAction;
+      readonly instruction?: string;
+    },
+  ): CustomLaneRecord {
+    const updated = this.runtime.updateCustomLane(this.tracker.scope, laneId, patch);
+    this.emit(`Updated column "${updated.label}"`);
+    return updated;
+  }
+
+  deleteCustomLane(laneId: string): { readonly deleted: boolean; readonly returnedCards: number } {
+    const res = this.runtime.deleteCustomLane(this.tracker.scope, laneId);
+    if (res.deleted) {
+      this.emit(`Deleted custom column (${res.returnedCards} card(s) returned)`);
+    }
+    return res;
+  }
+
+  reorderCustomLane(laneId: CustomLaneId, orderedCardIds: readonly string[]): void {
+    this.runtime.reorderCustomLane(this.tracker.scope, laneId, orderedCardIds);
+    this.emit("Updated column order");
+  }
+
+  /**
+   * Park/unpark an eligible card in a custom column — OR, if the target custom column has
+   * `onDrop: "plan" | "build"`, explicitly trigger that mode with the column's instruction injected.
+   */
+  async placeCardInCustomLane(
+    cardIdOrKey: string,
+    laneId: CustomLaneId | null,
+  ): Promise<{ readonly card: BoardCardView; readonly dispatchedMode?: ExecutionMode }> {
+    const issue = await this.tracker.getIssue(cardIdOrKey);
+    if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
+
+    if (laneId === null) {
+      this.runtime.setCardPlacement(this.tracker.scope, issue.id, null);
+      this.emit(`Returned ${issue.key} to default column`, issue.id);
+      return { card: this.toCardView(issue) };
+    }
+
+    const lane = this.runtime.getCustomLane(this.tracker.scope, laneId);
+    if (!lane) throw new Error(`Custom column not found: ${laneId}`);
+
+    const exec = this.runtime.getExecution(issue.id);
+    const systemLane = deriveCardLane(issue, exec);
+
+    if (lane.onDrop === "plan" || lane.onDrop === "build") {
+      if (systemLane === "done") {
+        throw new Error(`Reopen ${issue.key} before running "${lane.label}".`);
+      }
+      const res = await this.dispatch(issue.id, lane.onDrop, { sourceLaneId: lane.id });
+      return { card: res.card, dispatchedMode: lane.onDrop };
+    }
+
+    if (!canParkCardInCustomLane(systemLane, issue, exec)) {
+      throw new Error(
+        `Cannot park ${issue.key} in "${lane.label}" while it is in ${systemLane} (${exec.status}).`,
+      );
+    }
+
+    this.runtime.setCardPlacement(this.tracker.scope, issue.id, lane.id);
+    this.emit(`Moved ${issue.key} to "${lane.label}"`, issue.id);
+    return { card: this.toCardView(issue) };
+  }
+
+  getTransitionInstructions(): TransitionInstructions {
+    const repoDefaults = this.loadRepoDefaultInstructions();
+    const localOverrides = this.runtime.getTransitionInstructions(this.tracker.scope);
+    return { ...repoDefaults, ...localOverrides };
+  }
+
+  setTransitionInstructions(patch: TransitionInstructions): TransitionInstructions {
+    this.runtime.setTransitionInstructions(this.tracker.scope, patch);
+    this.emit("Updated transition instructions");
+    return this.getTransitionInstructions();
+  }
+
+  private loadRepoDefaultInstructions(): TransitionInstructions {
+    try {
+      const cfgPath = join(this.projectDir, ".t3-board.json");
+      if (!existsSync(cfgPath)) return {};
+      const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+        readonly instructions?: Partial<Record<TransitionKey, unknown>>;
+      };
+      if (!parsed.instructions || typeof parsed.instructions !== "object") return {};
+      const out: Partial<Record<TransitionKey, string>> = {};
+      for (const key of ["plan", "build", "fix", "resume"] as const) {
+        const v = parsed.instructions[key];
+        if (typeof v === "string" && v.trim()) out[key] = v.trim();
+      }
+      return out;
+    } catch {
+      return {};
+    }
   }
 
   async createIssue(title: string, body: string): Promise<BoardCardView> {
@@ -223,6 +363,9 @@ export class MissionControl {
       throw new Error(`Stop ${issue.key} before closing it.`);
     }
     const updated = await this.tracker.setIssueState(issue.id, state);
+    if (state === "closed") {
+      this.runtime.setCardPlacement(this.tracker.scope, updated.id, null);
+    }
     this.emit(`${state === "closed" ? "Closed" : "Reopened"} ${updated.key}`, updated.id);
     return this.toCardView(updated);
   }
@@ -321,6 +464,13 @@ export class MissionControl {
         };
     }
 
+    // Capture any custom column instruction BEFORE claimStep atomically clears placement!
+    const effectiveSourceLaneId =
+      options?.sourceLaneId ?? this.runtime.getCardPlacement(this.tracker.scope, issue.id);
+    const sourceCustomLane = effectiveSourceLaneId
+      ? this.runtime.getCustomLane(this.tracker.scope, effectiveSourceLaneId)
+      : null;
+
     // 1. Acquire EXCLUSIVE transactional step claim BEFORE touching any git worktree!
     const claimed = this.runtime.claimStep({
       scope: this.tracker.scope,
@@ -366,6 +516,8 @@ export class MissionControl {
         stepToken: claimed.stepToken,
         approvedPlan,
         fixContext,
+        branchName,
+        sourceCustomLane,
         extraInstruction: options?.extraInstruction,
       });
 
@@ -554,6 +706,11 @@ export class MissionControl {
       }
     }
 
+    const parkedLaneId = this.runtime.getCardPlacement(this.tracker.scope, issue.id);
+    const parkedCustomLane = parkedLaneId
+      ? this.runtime.getCustomLane(this.tracker.scope, parkedLaneId)
+      : null;
+
     const claimed = this.runtime.claimResumeStep({
       scope: this.tracker.scope,
       cardId: issue.id,
@@ -561,10 +718,17 @@ export class MissionControl {
     });
 
     try {
+      const transitionBlock = this.resolveTransitionInstructionBlock({
+        issue,
+        transitionKey: "resume",
+        sourceCustomLane: parkedCustomLane,
+        branchName: exec.branchName,
+      });
       const promptLines = [
         options?.extraInstruction?.trim()
           ? `Continue working on **${issue.key}** with this instruction:\n\n${options.extraInstruction.trim()}`
           : `Continue working on **${issue.key}** from where you left off.`,
+        ...(transitionBlock ? ["", "### Transition Instructions", transitionBlock] : []),
         "",
         `When done or blocked, call \`board_report_status\` with your updated \`stepToken: "${claimed.stepToken}"\`.`,
       ];
@@ -774,15 +938,53 @@ export class MissionControl {
     return this.tracker.getSyncHealth();
   }
 
+  private resolveTransitionInstructionBlock(input: {
+    readonly issue: TrackerIssue;
+    readonly transitionKey: TransitionKey;
+    readonly sourceCustomLane: CustomLaneRecord | null;
+    readonly branchName?: string | null;
+  }): string {
+    const instructions = this.getTransitionInstructions();
+    const parts: string[] = [];
+    const vars = {
+      issueKey: input.issue.key,
+      issueTitle: input.issue.title,
+      repo: input.issue.scope,
+      lane: input.sourceCustomLane?.label ?? input.transitionKey,
+      branch: input.branchName ?? null,
+    };
+    const sysInstr = instructions[input.transitionKey];
+    if (sysInstr?.trim()) {
+      parts.push(interpolateInstruction(sysInstr, vars));
+    }
+    if (input.sourceCustomLane?.instruction.trim()) {
+      parts.push(
+        `**From column "${input.sourceCustomLane.label}":**\n${interpolateInstruction(input.sourceCustomLane.instruction, vars)}`,
+      );
+    }
+    return parts.filter(Boolean).join("\n\n");
+  }
+
   private buildPrompt(input: {
     readonly issue: TrackerIssue;
     readonly mode: ExecutionMode;
     readonly stepToken: string;
     readonly approvedPlan: string | null;
     readonly fixContext: PrFixContext | null;
+    readonly branchName?: string | null;
+    readonly sourceCustomLane?: CustomLaneRecord | null;
     readonly extraInstruction?: string;
   }): string {
-    const { issue, mode, stepToken, approvedPlan, fixContext, extraInstruction } = input;
+    const {
+      issue,
+      mode,
+      stepToken,
+      approvedPlan,
+      fixContext,
+      branchName,
+      sourceCustomLane,
+      extraInstruction,
+    } = input;
     const lines = [
       `You are working on **${issue.key}: ${issue.title}** (${issue.scope}${issue.url ? ` · ${issue.url}` : ""})`,
       `Mode: **${mode}**`,
@@ -811,6 +1013,16 @@ export class MissionControl {
       }
     }
 
+    const transitionBlock = this.resolveTransitionInstructionBlock({
+      issue,
+      transitionKey: mode,
+      sourceCustomLane: sourceCustomLane ?? null,
+      branchName: branchName ?? fixContext?.headRef ?? null,
+    });
+    if (transitionBlock) {
+      lines.push("", "### Transition Instructions", transitionBlock);
+    }
+
     if (extraInstruction?.trim()) {
       lines.push("", "### User Instruction", extraInstruction.trim());
     }
@@ -831,12 +1043,36 @@ export class MissionControl {
   private toCardView(
     issue: TrackerIssue,
     priorities?: ReadonlyMap<string, number>,
+    placements?: ReadonlyMap<string, { readonly laneId: CustomLaneId; readonly rank: number }>,
+    customLaneIds?: ReadonlySet<string>,
   ): BoardCardView {
     const execution = this.runtime.getExecution(issue.id);
-    const rank = priorities ? (priorities.get(issue.id) ?? null) : null;
+    const systemLane = deriveCardLane(issue, execution);
+    const placementEntry = placements
+      ? placements.get(issue.id)
+      : (() => {
+          const lid = this.runtime.getCardPlacement(this.tracker.scope, issue.id);
+          return lid ? { laneId: lid, rank: 0 } : undefined;
+        })();
+    const validIds =
+      customLaneIds ?? new Set(this.runtime.listCustomLanes(this.tracker.scope).map((l) => l.id));
+    const displayLane = resolveDisplayLane(
+      systemLane,
+      issue,
+      execution,
+      placementEntry?.laneId ?? null,
+      validIds,
+    );
+    const rank =
+      displayLane !== systemLane && placementEntry
+        ? placementEntry.rank
+        : priorities
+          ? (priorities.get(issue.id) ?? null)
+          : null;
     return {
       ...issue,
-      lane: deriveCardLane(issue, execution),
+      lane: systemLane,
+      displayLane,
       attention: deriveAttentionBucket(issue, execution),
       priorityRank: rank,
       execution,

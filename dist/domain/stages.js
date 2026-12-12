@@ -24,6 +24,79 @@ export const LANE_DEFINITIONS = {
 export function isBoardLane(value) {
     return BOARD_LANES.includes(value);
 }
+export function isCustomLaneId(value) {
+    return /^custom:[a-z0-9_-]{3,40}$/.test(value);
+}
+export function isCustomLaneAnchor(value) {
+    return value === "before_queue" || value === "after_queue" || value === "before_done";
+}
+export function isCustomLaneDropAction(value) {
+    return value === "park" || value === "plan" || value === "build";
+}
+export function isTransitionKey(value) {
+    return value === "plan" || value === "build" || value === "fix" || value === "resume";
+}
+/**
+ * Check whether a card is eligible to be parked in a local custom column:
+ * - Idle cards whose derived system lane is `queue`, OR
+ * - Confirmed `stopped` cards with no open PR (e.g., paused while waiting on client input).
+ * Live agents, open PRs, and closed/merged cards always stay in their authoritative system lanes.
+ */
+export function canParkCardInCustomLane(systemLane, issue, exec) {
+    if (systemLane === "queue" && exec.status === "idle")
+        return true;
+    if (exec.status === "stopped" && !issue.pullRequests.some((pr) => pr.state === "open")) {
+        return true;
+    }
+    return false;
+}
+/** Resolve presentation lane without mutating authoritative `deriveCardLane()`. */
+export function resolveDisplayLane(systemLane, issue, exec, parkedLaneId, validCustomLaneIds) {
+    if (parkedLaneId &&
+        validCustomLaneIds.has(parkedLaneId) &&
+        canParkCardInCustomLane(systemLane, issue, exec)) {
+        return parkedLaneId;
+    }
+    return systemLane;
+}
+/** Combine the 4 built-in system lanes with anchored custom lanes in visual display order. */
+export function buildOrderedBoardLanes(customLanes) {
+    const byAnchor = (anchor) => customLanes
+        .filter((l) => l.anchor === anchor)
+        .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id))
+        .map((l) => ({
+        id: l.id,
+        label: l.label,
+        kind: "custom",
+        anchor: l.anchor,
+        onDrop: l.onDrop,
+        instruction: l.instruction,
+    }));
+    const sys = (id) => ({
+        id,
+        label: LANE_DEFINITIONS[id].label,
+        kind: "system",
+    });
+    return [
+        ...byAnchor("before_queue"),
+        sys("queue"),
+        ...byAnchor("after_queue"),
+        sys("in_progress"),
+        sys("in_review"),
+        ...byAnchor("before_done"),
+        sys("done"),
+    ];
+}
+/** Safe literal placeholder substitution for custom transition/column instructions (no eval). */
+export function interpolateInstruction(template, vars) {
+    return template
+        .replaceAll("{{issue.key}}", vars.issueKey)
+        .replaceAll("{{issue.title}}", vars.issueTitle)
+        .replaceAll("{{repo}}", vars.repo)
+        .replaceAll("{{lane}}", vars.lane)
+        .replaceAll("{{branch}}", vars.branch ?? "")
+        .trim();
+}
 /**
  * Derive a card's lane from authoritative tracker state + local execution state:
  * 1. Closed issue OR a merged *closing* PR -> `done` (never from a casual mention PR!)

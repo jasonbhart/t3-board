@@ -391,6 +391,67 @@ describe("MissionControl v1 hardened lifecycle & invariants", () => {
       assert.equal(readyCard.lane, "in_review");
       assert.equal(readyCard.attention, "needs_you");
       assert.equal(readyCard.pullRequests[0]?.isDraft, false);
+
+      // 6. Local custom columns, eligible parking, cascade delete, and custom transition/column instructions
+      const waitingLane = control.createCustomLane({
+        label: "Waiting on Client",
+        anchor: "after_queue",
+        onDrop: "park",
+        instruction: "Confirm scope for {{issue.key}} ({{issue.title}}) in {{lane}}.",
+      });
+      const proposalLane = control.createCustomLane({
+        label: "Draft Proposal",
+        anchor: "before_done",
+        onDrop: "plan",
+        instruction: "Write proposal markdown for {{issue.key}} in {{repo}}.",
+      });
+      control.setTransitionInstructions({
+        plan: "Always include risks for {{issue.key}}.",
+        resume: "Recap remaining checklist for {{issue.key}}.",
+      });
+
+      const issue4 = await tracker.createIssue({ title: "Client audit deck", body: "Scope deck" });
+      // Park idle Queue card in custom column -> lane stays `queue`, displayLane becomes custom column
+      const parked = await control.placeCardInCustomLane(issue4.id, waitingLane.id);
+      assert.equal(parked.card.lane, "queue");
+      assert.equal(parked.card.displayLane, waitingLane.id);
+
+      // Dropping onto an `onDrop: "plan"` column triggers Plan with BOTH system & column instructions injected!
+      const prevLaunchCount = bridge.launchedThreads.length;
+      const droppedPlan = await control.placeCardInCustomLane(issue4.id, proposalLane.id);
+      assert.equal(droppedPlan.dispatchedMode, "plan");
+      assert.equal(droppedPlan.card.lane, "in_progress");
+      assert.equal(droppedPlan.card.displayLane, "in_progress");
+      const planPrompt = bridge.launchedThreads[prevLaunchCount]!.prompt;
+      assert.match(planPrompt, /Always include risks for #4/);
+      assert.match(planPrompt, /From column "Draft Proposal"/);
+      assert.match(planPrompt, /Write proposal markdown for #4 in demo\/t3-board/);
+      assert.match(planPrompt, /### Reporting Back to T3 Board/);
+
+      // Cannot park a running card!
+      await assert.rejects(() => control.placeCardInCustomLane(issue4.id, waitingLane.id), /Cannot park/);
+
+      // Stop -> confirmed stopped card (with no PR) CAN be parked in Waiting on Client while keeping its thread!
+      await control.stop(issue4.id);
+      const parkedStopped = await control.placeCardInCustomLane(issue4.id, waitingLane.id);
+      assert.equal(parkedStopped.card.execution.status, "stopped");
+      assert.equal(parkedStopped.card.displayLane, waitingLane.id);
+
+      // Resume clears placement and injects BOTH `resume` transition instruction AND column instruction!
+      const prevMsgCount = bridge.sentMessages.length;
+      const resumedParked = await control.resume(issue4.id);
+      assert.equal(resumedParked.card.displayLane, "in_progress");
+      const resumeMsg = bridge.sentMessages[prevMsgCount]!.message;
+      assert.match(resumeMsg, /Recap remaining checklist for #4/);
+      assert.match(resumeMsg, /Confirm scope for #4 \(Client audit deck\) in Waiting on Client/);
+
+      // Deleting custom lane returns parked cards cleanly without touching execution/GitHub
+      await control.stop(issue4.id);
+      await control.placeCardInCustomLane(issue4.id, waitingLane.id);
+      const delRes = control.deleteCustomLane(waitingLane.id);
+      assert.equal(delRes.deleted, true);
+      assert.equal(delRes.returnedCards, 1);
+      assert.equal((await control.getCard(issue4.id))?.displayLane, "in_progress");
     } finally {
       runtime.close();
     }

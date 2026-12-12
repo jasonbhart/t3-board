@@ -201,6 +201,34 @@
         height: 100%;
         align-items: start;
       }
+      .board-grid.has-custom {
+        grid-template-columns: none;
+        grid-auto-flow: column;
+        grid-auto-columns: minmax(230px, 280px);
+      }
+      .lane-menu-btn {
+        opacity: 0;
+        padding: 1px 6px;
+        font-size: 12px;
+        line-height: 1.1;
+        transition: opacity .12s;
+      }
+      .lane:hover .lane-menu-btn, .lane:focus-within .lane-menu-btn { opacity: 1; }
+      .add-lane-col {
+        display: flex;
+        align-items: flex-start;
+        padding-top: 2px;
+      }
+      .add-lane-btn {
+        width: 100%;
+        justify-content: center;
+        background: transparent;
+        border-style: dashed;
+        color: var(--muted);
+        padding: 10px 12px;
+        white-space: nowrap;
+      }
+      .add-lane-btn:hover { color: var(--text); border-color: var(--border-hover); }
       .lane {
         background: var(--surface);
         border: 1px solid var(--border);
@@ -466,15 +494,88 @@
       </div>
     </div>
 
+    <div id="laneModalWrap" class="modal-wrap">
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="laneModalTitle">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <strong id="laneModalTitle">Add Column</strong>
+          <button id="closeLaneModalBtn" class="sm">Esc</button>
+        </div>
+        <input id="laneNameInput" type="text" maxlength="40" placeholder="Column name (e.g. Backlog, Waiting on Client, Draft Proposal)" />
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
+            Placement
+            <select id="laneAnchorSelect">
+              <option value="before_queue">Before Queue</option>
+              <option value="after_queue" selected>After Queue</option>
+              <option value="before_done">Before Done</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
+            On Drop
+            <select id="laneOnDropSelect">
+              <option value="park" selected>Park only (default)</option>
+              <option value="plan">Run Plan agent</option>
+              <option value="build">Run Build agent</option>
+            </select>
+          </label>
+        </div>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
+          Optional Custom Instruction (injected when running an agent from/into this column)
+          <textarea id="laneInstructionInput" rows="3" placeholder="e.g. Draft client proposal in proposals/{{issue.key}}.md using templates/proposal.md"></textarea>
+        </label>
+        <div style="font-size:11px;color:var(--muted)">Placeholders: <code>{{issue.key}}</code> <code>{{issue.title}}</code> <code>{{repo}}</code> <code>{{lane}}</code> <code>{{branch}}</code></div>
+        <div id="laneModalError" class="field-error"></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <button id="deleteLaneBtn" class="danger" style="display:none">Delete Column</button>
+          <div style="display:flex;gap:8px;margin-left:auto">
+            <button id="cancelLaneModalBtn">Cancel</button>
+            <button id="saveLaneModalBtn" class="primary">Save Column</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="instructionsModalWrap" class="modal-wrap">
+      <div class="modal" role="dialog" aria-modal="true" aria-label="Transition Instructions" style="width:min(540px, 94vw)">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <strong>Transition Instructions</strong>
+          <button id="closeInstructionsBtn" class="sm">Esc</button>
+        </div>
+        <div style="font-size:12px;color:var(--muted)">Injected automatically into agent prompts for this project. Placeholders: <code>{{issue.key}}</code> <code>{{issue.title}}</code> <code>{{repo}}</code> <code>{{lane}}</code> <code>{{branch}}</code></div>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
+          Plan
+          <textarea id="instrPlan" rows="2" placeholder="Optional instructions for Plan runs…"></textarea>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
+          Build (Queue → In Progress / Approve &amp; Build)
+          <textarea id="instrBuild" rows="2" placeholder="Optional instructions for Build runs…"></textarea>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
+          Fix PR (In Review → In Progress)
+          <textarea id="instrFix" rows="2" placeholder="Optional instructions for Fix PR runs…"></textarea>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
+          Resume (continuing a stopped/failed thread)
+          <textarea id="instrResume" rows="2" placeholder="Optional instructions when resuming a thread…"></textarea>
+        </label>
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <button id="cancelInstructionsBtn">Cancel</button>
+          <button id="saveInstructionsBtn" class="primary">Save Instructions</button>
+        </div>
+      </div>
+    </div>
+
     <div id="toast" class="toast"></div>
 
     <script type="module">
-      let state = { project: null, projects: [], tracker: { kind: "memory", scope: "" }, health: null, lanes: [], cards: [] };
+      let state = { project: null, projects: [], tracker: { kind: "memory", scope: "" }, health: null, lanes: [], instructions: {}, cards: [] };
       let activeProjectId = new URLSearchParams(location.search).get("project") || localStorage.getItem("t3b.project") || "";
       let hasLoadedOnce = false;
       let selectedCardId = localStorage.getItem("t3b.selected") || null;
       let focusedCardId = null;
       let doneExpanded = localStorage.getItem("t3b.doneExpanded") === "1";
+      let expandedCustomLanes = new Set(JSON.parse(localStorage.getItem("t3b.customExpanded") || "[]"));
+      let editingLaneId = null;
       const VALID_DONE_FILTERS = new Set(["today", "prs_today", "7d", "30d", "all"]);
       const savedDoneFilter = localStorage.getItem("t3b.doneFilter") || "today";
       let doneFilter = VALID_DONE_FILTERS.has(savedDoneFilter) ? savedDoneFilter : "today";
@@ -915,55 +1016,109 @@
         return `<div style="color:var(--muted);font-size:11.5px;padding:8px 2px;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap"><span>${label} (${hiddenCount} older)</span><button class="sm" data-set-done-filter="${nextFilter}">${nextLabel}</button></div>`;
       }
 
+      function cardDisplayLane(card) {
+        return card.displayLane || card.lane;
+      }
+
+      function isCustomLane(laneId) {
+        return typeof laneId === "string" && laneId.startsWith("custom:");
+      }
+
+      function findLaneDef(laneId) {
+        return (state.lanes || []).find((l) => l.id === laneId) || null;
+      }
+
+      function canParkCard(card) {
+        const ex = card.execution;
+        if (card.lane === "queue" && ex.status === "idle") return true;
+        if (ex.status === "stopped" && !card.pullRequests.some((p) => p.state === "open")) return true;
+        return false;
+      }
+
       function renderNowView(root, cards) {
         const groups = [
           { key: "needs_you", title: "Needs You", collapsible: false },
           { key: "running", title: "Running", collapsible: false },
           { key: "in_review", title: "In Review", collapsible: false },
           { key: "queue", title: "Queue", collapsible: false },
-          { key: "done", title: "Done", collapsible: true },
         ];
+        const customLanes = (state.lanes || []).filter((l) => l.kind === "custom");
         const html = [`<div class="now-list">`];
         let renderedAny = false;
+
+        const renderRow = (card) => {
+          const cls = `${cardAccentClass(card)} ${isIdleDraftCard(card) ? "draft-row" : ""} ${card.id === selectedCardId ? "selected" : ""} ${card.id === focusedCardId ? "focused" : ""}`;
+          return `
+            <div class="row-card ${cls}" role="button" tabindex="0" data-card-id="${escapeHtml(card.id)}">
+              <div class="row-main">
+                <div class="row-title-line"><span class="row-title">${escapeHtml(card.title)}</span></div>
+                <div class="row-sub">${cardSubtitle(card)}</div>
+              </div>
+              <div class="row-actions">${primaryActionHtml(card)}</div>
+            </div>
+          `;
+        };
+
         for (const g of groups) {
-          let allGroupItems = cards.filter((c) => c.attention === g.key);
-          if (allGroupItems.length === 0) continue;
-          let items = g.key === "done" ? allGroupItems.filter(matchesDoneFilter) : allGroupItems;
-          const hiddenCount = g.key === "done" ? allGroupItems.length - items.length : 0;
+          let items = cards.filter((c) => {
+            if (c.attention !== g.key) return false;
+            // Parked custom-lane cards render in their own collapsible groups below Queue
+            if (g.key === "queue" && isCustomLane(cardDisplayLane(c))) return false;
+            return true;
+          });
+          if (items.length === 0) continue;
           if (g.key === "queue") items = sortQueueCards(items);
           else if (g.key === "in_review") {
             items = [...items].sort((a, b) => Number(isIdleDraftCard(a)) - Number(isIdleDraftCard(b)));
-          } else if (g.key === "done") items = [...items].sort((a, b) => cardCompletedAtMs(b) - cardCompletedAtMs(a));
+          }
           renderedAny = true;
-          const collapsed = g.collapsible && !doneExpanded;
-          const countLabel = hiddenCount > 0 ? `${items.length}/${allGroupItems.length}` : String(items.length);
+          html.push(`<section>`);
+          html.push(`<div class="group-head"><span>${g.title} (${items.length})</span></div>`);
+          html.push(`<div class="group-items">${items.map(renderRow).join("")}</div>`);
+          html.push(`</section>`);
+        }
+
+        // Collapsible custom column groups below Queue & above Done
+        for (const cl of customLanes) {
+          const items = sortLaneCards(
+            cl.id,
+            cards.filter((c) => cardDisplayLane(c) === cl.id && c.attention !== "done" && c.attention !== "needs_you" && c.attention !== "running"),
+          );
+          if (items.length === 0) continue;
+          renderedAny = true;
+          const expanded = expandedCustomLanes.has(cl.id);
           html.push(`<section>`);
           html.push(
-            g.collapsible
-              ? `<div class="group-head"><button class="group-head" style="width:auto;margin:0" data-toggle-done="1"><span>${collapsed ? "▸ " : "▾ "}${g.title} (${countLabel})</span></button>${doneFilterSelectHtml()}</div>`
-              : `<div class="group-head"><span>${g.title} (${items.length})</span></div>`,
+            `<div class="group-head"><button class="group-head" style="width:auto;margin:0" data-toggle-custom="${escapeHtml(cl.id)}"><span>${expanded ? "▾ " : "▸ "}${escapeHtml(cl.label)} (${items.length})</span></button></div>`,
           );
-          if (!collapsed) {
+          if (expanded) {
+            html.push(`<div class="group-items">${items.map(renderRow).join("")}</div>`);
+          }
+          html.push(`</section>`);
+        }
+
+        // Collapsible Done group with Done filter
+        const allDone = cards.filter((c) => c.attention === "done");
+        if (allDone.length > 0) {
+          const doneItems = allDone
+            .filter(matchesDoneFilter)
+            .sort((a, b) => cardCompletedAtMs(b) - cardCompletedAtMs(a));
+          const hiddenCount = allDone.length - doneItems.length;
+          const countLabel = hiddenCount > 0 ? `${doneItems.length}/${allDone.length}` : String(doneItems.length);
+          renderedAny = true;
+          html.push(`<section>`);
+          html.push(
+            `<div class="group-head"><button class="group-head" style="width:auto;margin:0" data-toggle-done="1"><span>${doneExpanded ? "▾ " : "▸ "}Done (${countLabel})</span></button>${doneFilterSelectHtml()}</div>`,
+          );
+          if (doneExpanded) {
             html.push(`<div class="group-items">`);
-            if (items.length === 0 && g.key === "done") {
-              html.push(doneEmptyHintHtml(hiddenCount));
-            }
-            for (const card of items) {
-              const cls = `${cardAccentClass(card)} ${isIdleDraftCard(card) ? "draft-row" : ""} ${card.id === selectedCardId ? "selected" : ""} ${card.id === focusedCardId ? "focused" : ""}`;
-              html.push(`
-                <div class="row-card ${cls}" role="button" tabindex="0" data-card-id="${escapeHtml(card.id)}">
-                  <div class="row-main">
-                    <div class="row-title-line"><span class="row-title">${escapeHtml(card.title)}</span></div>
-                    <div class="row-sub">${cardSubtitle(card)}</div>
-                  </div>
-                  <div class="row-actions">${primaryActionHtml(card)}</div>
-                </div>
-              `);
-            }
+            if (doneItems.length === 0) html.push(doneEmptyHintHtml(hiddenCount));
+            else html.push(doneItems.map(renderRow).join(""));
             html.push(`</div>`);
           }
           html.push(`</section>`);
         }
+
         if (!renderedAny) html.push(emptyStateHtml());
         html.push(`</div>`);
         root.innerHTML = html.join("");
@@ -977,7 +1132,22 @@
         if (!draggedCard) return "";
         const st = draggedCard.execution.status;
         const isRunning = st === "starting" || st === "running" || st === "stopping";
-        if (draggedCard.lane === laneId) return "Drop to reorder";
+        const curDisplay = cardDisplayLane(draggedCard);
+        if (curDisplay === laneId) return "Drop to reorder";
+
+        if (isCustomLane(laneId)) {
+          const laneDef = findLaneDef(laneId);
+          const label = laneDef?.label || "column";
+          if (laneDef?.onDrop === "plan" || laneDef?.onDrop === "build") {
+            if (isRunning || st === "orphaned") return `Already ${st}`;
+            if (draggedCard.lane === "done") return `Reopen before running ${label}`;
+            return `Drop to run ${laneDef.onDrop} (${label})`;
+          }
+          if (draggedCard.lane === "done") return `Drop to reopen & park in ${label}`;
+          if (!canParkCard(draggedCard)) return `Only idle Queue or stopped cards can park here`;
+          return `Drop to park in ${label}`;
+        }
+
         if (laneId === "in_review") {
           if (draggedCard.lane === "in_progress" && hasOpenPr(draggedCard) && st !== "orphaned") {
             const openPr = selectPrimaryOpenPr(draggedCard);
@@ -1013,8 +1183,19 @@
         if (!draggedCard) return false;
         const st = draggedCard.execution.status;
         const isBusy = st === "starting" || st === "running" || st === "stopping" || st === "orphaned";
-        // Reordering within the same column is always allowed in every lane!
-        if (draggedCard.lane === laneId) return true;
+        const curDisplay = cardDisplayLane(draggedCard);
+        if (curDisplay === laneId) return true;
+
+        if (isCustomLane(laneId)) {
+          const laneDef = findLaneDef(laneId);
+          if (!laneDef) return false;
+          if (laneDef.onDrop === "plan" || laneDef.onDrop === "build") {
+            return !isBusy && draggedCard.lane !== "done";
+          }
+          if (draggedCard.lane === "done") return !isBusy;
+          return canParkCard(draggedCard);
+        }
+
         if (laneId === "in_review") {
           return draggedCard.lane === "in_progress" && hasOpenPr(draggedCard) && st !== "orphaned";
         }
@@ -1029,9 +1210,12 @@
           root.innerHTML = emptyStateHtml();
           return;
         }
-        const html = [`<div class="board-grid">`];
+        const customCount = (state.lanes || []).filter((l) => l.kind === "custom").length;
+        const hasInstructions = Object.values(state.instructions || {}).some((v) => v && v.trim());
+        const html = [`<div class="board-grid${customCount > 0 ? " has-custom" : ""}">`];
         for (const lane of state.lanes) {
-          const allLaneCards = cards.filter((c) => c.lane === lane.id);
+          const isCust = lane.kind === "custom" || isCustomLane(lane.id);
+          const allLaneCards = cards.filter((c) => cardDisplayLane(c) === lane.id);
           const visibleLaneCards = lane.id === "done" ? allLaneCards.filter(matchesDoneFilter) : allLaneCards;
           const hiddenCount = lane.id === "done" ? allLaneCards.length - visibleLaneCards.length : 0;
           const items =
@@ -1044,20 +1228,32 @@
                 })
               : sortLaneCards(lane.id, visibleLaneCards);
           const countLabel = hiddenCount > 0 ? `${items.length}/${allLaneCards.length}` : String(items.length);
+          const dropBadge =
+            isCust && (lane.onDrop === "plan" || lane.onDrop === "build")
+              ? `<span class="chip blue" title="Dropping a card runs ${lane.onDrop}">⚡ ${lane.onDrop}</span>`
+              : isCust && lane.instruction
+                ? `<span class="chip" title="Has custom instruction">instr</span>`
+                : "";
+          const headMenuBtn = isCust
+            ? `<button class="sm lane-menu-btn" data-edit-lane="${escapeHtml(lane.id)}" title="Edit or delete column">⋯</button>`
+            : lane.id === "in_progress"
+              ? `<button class="sm lane-menu-btn" id="openInstructionsBtn" title="Configure transition instructions (Plan / Build / Fix / Resume)" style="${hasInstructions ? "opacity:1;color:var(--blue)" : ""}">⋯</button>`
+              : "";
 
           html.push(`
-            <section class="lane" data-lane="${lane.id}">
+            <section class="lane" data-lane="${escapeHtml(lane.id)}">
               <div class="lane-head">
-                <span>${lane.label}</span>
+                <span style="display:inline-flex;align-items:center;gap:5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(lane.label)}${dropBadge}</span>
                 <div class="lane-head-right">
+                  ${headMenuBtn}
                   ${lane.id === "done" ? doneFilterSelectHtml() : ""}
                   <span style="color:var(--muted);font-weight:500">${countLabel}</span>
                 </div>
               </div>
-              <div class="lane-hint" data-lane-hint="${lane.id}"></div>
-              <div class="lane-body" data-lane-body="${lane.id}">
-                ${items.length === 0 ? (lane.id === "done" ? doneEmptyHintHtml(hiddenCount) : `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">No issues</div>`) : items.map((card) => `
-                  <article class="card ${cardAccentClass(card)} ${card.id === selectedCardId ? "selected" : ""} ${card.id === focusedCardId ? "focused" : ""}" role="button" tabindex="0" draggable="true" data-card-id="${escapeHtml(card.id)}" data-card-lane="${lane.id}">
+              <div class="lane-hint" data-lane-hint="${escapeHtml(lane.id)}"></div>
+              <div class="lane-body" data-lane-body="${escapeHtml(lane.id)}">
+                ${items.length === 0 ? (lane.id === "done" ? doneEmptyHintHtml(hiddenCount) : `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">${isCust ? "Drag issues here" : "No issues"}</div>`) : items.map((card) => `
+                  <article class="card ${cardAccentClass(card)} ${card.id === selectedCardId ? "selected" : ""} ${card.id === focusedCardId ? "focused" : ""}" role="button" tabindex="0" draggable="true" data-card-id="${escapeHtml(card.id)}" data-card-lane="${escapeHtml(lane.id)}">
                     <div class="card-title">${escapeHtml(card.title)}</div>
                     <div class="card-meta">${cardSubtitle(card)}</div>
                     <div class="card-footer">${primaryActionHtml(card)}</div>
@@ -1067,6 +1263,11 @@
             </section>
           `);
         }
+        if (customCount < 6) {
+          html.push(
+            `<div class="add-lane-col"><button class="add-lane-btn" id="addCustomLaneBtn" title="Add a local custom column">+ Column</button></div>`,
+          );
+        }
         html.push(`</div>`);
         root.innerHTML = html.join("");
       }
@@ -1074,12 +1275,13 @@
       async function handleLaneDrop(cardId, targetLane, beforeCardId = null) {
         const card = state.cards.find((c) => c.id === cardId);
         if (!card) return;
+        const curDisplay = cardDisplayLane(card);
 
-        // Reorder within ANY single column (persisted locally in SQLite without touching GitHub)
-        if (card.lane === targetLane) {
+        // Reorder within ANY single column (system or custom)
+        if (curDisplay === targetLane) {
           const laneCards = sortLaneCards(
             targetLane,
-            state.cards.filter((c) => c.lane === targetLane),
+            state.cards.filter((c) => cardDisplayLane(c) === targetLane),
           ).map((c) => c.id);
           const filtered = laneCards.filter((id) => id !== cardId);
           const insertIdx = beforeCardId ? filtered.indexOf(beforeCardId) : -1;
@@ -1094,10 +1296,30 @@
           };
           renderMain();
 
-          await api("/api/queue/reorder", {
+          const endpoint = isCustomLane(targetLane)
+            ? `/api/lanes/${encodeURIComponent(targetLane)}/reorder`
+            : "/api/queue/reorder";
+          await api(endpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ orderedCardIds: filtered }),
+          });
+          scheduleLoadBoard(true);
+          return;
+        }
+
+        if (isCustomLane(targetLane)) {
+          if (card.lane === "done") {
+            await api(`/api/cards/${encodeURIComponent(cardId)}/state`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ state: "open" }),
+            });
+          }
+          await api(`/api/cards/${encodeURIComponent(cardId)}/place`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ laneId: targetLane }),
           });
           scheduleLoadBoard(true);
           return;
@@ -1168,6 +1390,15 @@
             scheduleLoadBoard(true);
             return;
           }
+          if (isCustomLane(curDisplay) && card.execution.status === "idle") {
+            await api(`/api/cards/${encodeURIComponent(cardId)}/place`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ laneId: null }),
+            });
+            scheduleLoadBoard(true);
+            return;
+          }
           const st = card.execution.status;
           if (st === "orphaned") {
             showToast(`Confirm stop on ${card.key} before returning it to Queue.`, true);
@@ -1229,6 +1460,30 @@
             renderMain();
           };
         }
+        for (const toggle of container.querySelectorAll("[data-toggle-custom]")) {
+          toggle.onclick = () => {
+            const lid = toggle.dataset.toggleCustom;
+            if (expandedCustomLanes.has(lid)) expandedCustomLanes.delete(lid);
+            else expandedCustomLanes.add(lid);
+            localStorage.setItem("t3b.customExpanded", JSON.stringify([...expandedCustomLanes]));
+            renderMain();
+          };
+        }
+        const addLaneBtn = container.querySelector("#addCustomLaneBtn");
+        if (addLaneBtn) addLaneBtn.onclick = () => openLaneModal(null);
+        for (const editBtn of container.querySelectorAll("[data-edit-lane]")) {
+          editBtn.onclick = (e) => {
+            e.stopPropagation();
+            openLaneModal(editBtn.dataset.editLane);
+          };
+        }
+        const openInstrBtn = container.querySelector("#openInstructionsBtn");
+        if (openInstrBtn) {
+          openInstrBtn.onclick = (e) => {
+            e.stopPropagation();
+            openInstructionsModal();
+          };
+        }
         for (const sel of container.querySelectorAll("[data-done-filter]")) {
           sel.onclick = (e) => e.stopPropagation();
           sel.onchange = () => {
@@ -1276,7 +1531,7 @@
             cardEl.addEventListener("dragover", (e) => {
               if (!draggingCardId || draggingCardId === cardEl.dataset.cardId) return;
               const dragged = state.cards.find((c) => c.id === draggingCardId);
-              if (dragged && dragged.lane === cardEl.dataset.cardLane) {
+              if (dragged && cardDisplayLane(dragged) === cardEl.dataset.cardLane) {
                 e.preventDefault();
                 const rect = cardEl.getBoundingClientRect();
                 const before = e.clientY < rect.top + rect.height / 2;
@@ -1291,14 +1546,14 @@
               if (!draggingCardId || draggingCardId === cardEl.dataset.cardId) return;
               const dragged = state.cards.find((c) => c.id === draggingCardId);
               const laneId = cardEl.dataset.cardLane;
-              if (dragged && dragged.lane === laneId) {
+              if (dragged && cardDisplayLane(dragged) === laneId) {
                 e.preventDefault();
                 e.stopPropagation();
                 const rect = cardEl.getBoundingClientRect();
                 const before = e.clientY < rect.top + rect.height / 2;
                 const laneIds = sortLaneCards(
                   laneId,
-                  state.cards.filter((c) => c.lane === laneId),
+                  state.cards.filter((c) => cardDisplayLane(c) === laneId),
                 ).map((c) => c.id);
                 const targetIdx = laneIds.indexOf(cardEl.dataset.cardId);
                 const beforeId = before ? cardEl.dataset.cardId : (laneIds[targetIdx + 1] ?? null);
@@ -1531,11 +1786,18 @@
             ? `${ex.targetPrId ? `data-pr-id="${escapeHtml(ex.targetPrId)}"` : ""} ${ex.targetPrNumber ? `data-pr="${ex.targetPrNumber}"` : ""}`
             : "";
 
+        const customParkLanes = (state.lanes || []).filter((l) => l.kind === "custom" && l.onDrop === "park");
+        const showColumnPicker = customParkLanes.length > 0 && canParkCard(card);
+        const curDisplay = cardDisplayLane(card);
+
         pane.innerHTML = `
           <div class="detail-head">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
               <span style="color:var(--muted);font-size:12px">${card.key}${card.url ? ` · <a href="${escapeHtml(card.url)}" target="_blank" rel="noreferrer" style="color:var(--blue)">Tracker ↗</a>` : ""}</span>
-              <button id="closeDetailBtn" class="sm">Close</button>
+              <div style="display:flex;align-items:center;gap:6px">
+                ${showColumnPicker ? `<select id="detailColumnSelect" class="lane-filter" title="Move card to custom column"><option value=""${!isCustomLane(curDisplay) ? " selected" : ""}>${card.lane === "in_progress" ? "In Progress (default)" : "Queue (default)"}</option>${customParkLanes.map((l) => `<option value="${escapeHtml(l.id)}"${curDisplay === l.id ? " selected" : ""}>${escapeHtml(l.label)}</option>`).join("")}</select>` : ""}
+                <button id="closeDetailBtn" class="sm">Close</button>
+              </div>
             </div>
             <div style="font-weight:600;font-size:15px;line-height:1.35">${escapeHtml(card.title)}</div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
@@ -1616,6 +1878,21 @@
 
         pane.querySelector(".detail-body").scrollTop = savedScroll;
         pane.querySelector("#closeDetailBtn").onclick = closeDetail;
+        const colSel = pane.querySelector("#detailColumnSelect");
+        if (colSel) {
+          colSel.onchange = async () => {
+            try {
+              await api(`/api/cards/${encodeURIComponent(card.id)}/place`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ laneId: colSel.value || null }),
+              });
+              scheduleLoadBoard(true);
+            } catch {
+              // Toast already shown
+            }
+          };
+        }
         const replyInputEl = pane.querySelector("#replyInput");
         if (replyInputEl) {
           replyInputEl.addEventListener("keydown", (e) => {
@@ -1930,6 +2207,120 @@
         }
       };
 
+      // Custom Column modal (Add / Edit / Delete)
+      const laneModalWrap = document.getElementById("laneModalWrap");
+      const openLaneModal = (laneId) => {
+        editingLaneId = laneId || null;
+        const existing = laneId ? findLaneDef(laneId) : null;
+        document.getElementById("laneModalTitle").textContent = existing ? "Edit Column" : "Add Column";
+        document.getElementById("laneNameInput").value = existing?.label || "";
+        document.getElementById("laneAnchorSelect").value = existing?.anchor || "after_queue";
+        document.getElementById("laneOnDropSelect").value = existing?.onDrop || "park";
+        document.getElementById("laneInstructionInput").value = existing?.instruction || "";
+        document.getElementById("laneModalError").textContent = "";
+        const delBtn = document.getElementById("deleteLaneBtn");
+        delBtn.style.display = existing ? "inline-flex" : "none";
+        delete delBtn.dataset.armed;
+        delBtn.textContent = "Delete Column";
+        delBtn.classList.remove("confirm-arm");
+        laneModalWrap.classList.add("open");
+        document.getElementById("laneNameInput").focus();
+      };
+      const closeLaneModal = () => {
+        editingLaneId = null;
+        laneModalWrap.classList.remove("open");
+      };
+      document.getElementById("closeLaneModalBtn").onclick = closeLaneModal;
+      document.getElementById("cancelLaneModalBtn").onclick = closeLaneModal;
+      laneModalWrap.onclick = (e) => { if (e.target === laneModalWrap) closeLaneModal(); };
+      document.getElementById("saveLaneModalBtn").onclick = async () => {
+        const label = document.getElementById("laneNameInput").value.trim();
+        const anchor = document.getElementById("laneAnchorSelect").value;
+        const onDrop = document.getElementById("laneOnDropSelect").value;
+        const instruction = document.getElementById("laneInstructionInput").value.trim();
+        const errEl = document.getElementById("laneModalError");
+        if (!label) { errEl.textContent = "Column name is required."; return; }
+        errEl.textContent = "";
+        const btn = document.getElementById("saveLaneModalBtn");
+        btn.disabled = true;
+        try {
+          if (editingLaneId) {
+            await api(`/api/lanes/${encodeURIComponent(editingLaneId)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ label, anchor, onDrop, instruction }),
+            });
+          } else {
+            await api("/api/lanes", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ label, anchor, onDrop, instruction }),
+            });
+          }
+          closeLaneModal();
+          scheduleLoadBoard(true);
+        } catch (err) {
+          errEl.textContent = err instanceof Error ? err.message : "Could not save column.";
+        } finally {
+          btn.disabled = false;
+        }
+      };
+      document.getElementById("deleteLaneBtn").onclick = async () => {
+        if (!editingLaneId) return;
+        const btn = document.getElementById("deleteLaneBtn");
+        if (btn.dataset.armed !== "1") {
+          btn.dataset.armed = "1";
+          btn.textContent = "Confirm delete?";
+          btn.classList.add("confirm-arm");
+          return;
+        }
+        btn.disabled = true;
+        try {
+          await api(`/api/lanes/${encodeURIComponent(editingLaneId)}`, { method: "DELETE" });
+          closeLaneModal();
+          scheduleLoadBoard(true);
+        } finally {
+          btn.disabled = false;
+        }
+      };
+
+      // Transition Instructions modal (Plan / Build / Fix / Resume)
+      const instructionsModalWrap = document.getElementById("instructionsModalWrap");
+      const openInstructionsModal = () => {
+        const instr = state.instructions || {};
+        document.getElementById("instrPlan").value = instr.plan || "";
+        document.getElementById("instrBuild").value = instr.build || "";
+        document.getElementById("instrFix").value = instr.fix || "";
+        document.getElementById("instrResume").value = instr.resume || "";
+        instructionsModalWrap.classList.add("open");
+        document.getElementById("instrPlan").focus();
+      };
+      const closeInstructionsModal = () => instructionsModalWrap.classList.remove("open");
+      document.getElementById("closeInstructionsBtn").onclick = closeInstructionsModal;
+      document.getElementById("cancelInstructionsBtn").onclick = closeInstructionsModal;
+      instructionsModalWrap.onclick = (e) => { if (e.target === instructionsModalWrap) closeInstructionsModal(); };
+      document.getElementById("saveInstructionsBtn").onclick = async () => {
+        const btn = document.getElementById("saveInstructionsBtn");
+        btn.disabled = true;
+        try {
+          await api("/api/instructions", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              plan: document.getElementById("instrPlan").value,
+              build: document.getElementById("instrBuild").value,
+              fix: document.getElementById("instrFix").value,
+              resume: document.getElementById("instrResume").value,
+            }),
+          });
+          closeInstructionsModal();
+          showToast("Saved transition instructions.", false);
+          scheduleLoadBoard(true);
+        } finally {
+          btn.disabled = false;
+        }
+      };
+
       // Keyboard nav: never hijacks buttons/links or modal controls!
       document.addEventListener("keydown", (e) => {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1937,6 +2328,8 @@
         const tag = active?.tagName;
         if (e.key === "Escape") {
           if (confirmModalWrap.classList.contains("open")) return closeConfirm(false);
+          if (laneModalWrap.classList.contains("open")) return closeLaneModal();
+          if (instructionsModalWrap.classList.contains("open")) return closeInstructionsModal();
           if (addProjectModalWrap.classList.contains("open")) return closeAddProjectModal();
           if (modalWrap.classList.contains("open")) return closeModal();
           if (tag === "INPUT" && active.id === "searchInput") {
@@ -1946,7 +2339,7 @@
           if (selectedCardId) return closeDetail();
           return;
         }
-        if (confirmModalWrap.classList.contains("open") || addProjectModalWrap.classList.contains("open") || modalWrap.classList.contains("open")) return;
+        if (confirmModalWrap.classList.contains("open") || laneModalWrap.classList.contains("open") || instructionsModalWrap.classList.contains("open") || addProjectModalWrap.classList.contains("open") || modalWrap.classList.contains("open")) return;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
         if (e.key === "/") {

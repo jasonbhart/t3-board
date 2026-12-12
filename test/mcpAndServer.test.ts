@@ -110,6 +110,32 @@ describe("BoardServer loopback auth + Streamable HTTP MCP + drag-and-drop API E2
       assert.equal(replyRes.status, 200);
       assert.equal(bridge.sentMessages.length, 2);
 
+      // 5c. Custom column CRUD, placement, and transition instructions routes
+      const createLaneRes = await fetch(`${url}/api/lanes`, {
+        method: "POST",
+        headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+        body: JSON.stringify({ label: "Backlog", anchor: "before_queue", onDrop: "park", instruction: "Review {{issue.key}}" }),
+      });
+      assert.equal(createLaneRes.status, 201);
+      const createdLaneData = (await createLaneRes.json()) as {
+        readonly lane: { readonly id: string; readonly label: string };
+        readonly lanes: readonly { readonly id: string }[];
+      };
+      assert.equal(createdLaneData.lanes[0]?.id, createdLaneData.lane.id);
+
+      const instrRes = await fetch(`${url}/api/instructions`, {
+        method: "PUT",
+        headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+        body: JSON.stringify({ build: "Run tests before opening PR for {{issue.key}}" }),
+      });
+      assert.equal(instrRes.status, 200);
+
+      const delLaneRes = await fetch(`${url}/api/lanes/${encodeURIComponent(createdLaneData.lane.id)}`, {
+        method: "DELETE",
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(delLaneRes.status, 200);
+
       // 6. MCP Streamable HTTP compliance
       assert.equal((await fetch(`${url}/mcp`)).status, 405);
       const notifRes = await fetch(`${url}/mcp`, {

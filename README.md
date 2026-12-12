@@ -90,7 +90,7 @@ T3 Board is deliberately opinionated so it works cleanly on GitHub without custo
 
 ### Adaptive Views (`Auto | Now | Board`)
 - **Now** (automatic below `940px`, ideal for T3 Code's narrow split panel): Attention-first vertical list grouped by **Needs You → Running → In Review → Queue → collapsed Done**.
-- **Board** (automatic at `≥ 940px`): 4 derived-state lanes (**Queue**, **In Progress**, **In Review**, **Done**) with an overlay/split detail drawer that preserves scroll position and Markdown formatting, plus a configurable **Done** filter (`Today` default, `PRs today`, `7 days`, `30 days`, `All`).
+- **Board** (automatic at `≥ 940px`): 4 derived-state lanes (**Queue**, **In Progress**, **In Review**, **Done**) with an overlay/split detail drawer that preserves scroll position and Markdown formatting, a configurable **Done** filter (`Today` default, `PRs today`, `7 days`, `30 days`, `All`), and optional **per-project custom columns** (`+ Column`) plus **custom transition instructions** (`⋯` on **In Progress** or any custom column).
 
 ### Agent Workflow
 | Action | What It Does |
@@ -116,6 +116,10 @@ T3 Board is deliberately opinionated so it works cleanly on GitHub without custo
 | **`In Progress` → `Queue`** | Stops a running agent or returns a stopped/failed/plan-ready card to `Queue` (blocked if `orphaned`). |
 | **Any lane → `Done`** | Opens a confirmation dialog (`Close #N?`), then closes the issue on GitHub (blocked while an agent is running). |
 | **`Done` → `Queue`** | Reopens the issue on GitHub. |
+
+### Custom Columns & Transition Instructions
+- **Local Custom Columns (`+ Column` on Board view):** Add up to 6 per-project columns (`Before Queue`, `After Queue`, or `Before Done`) stored purely in local SQLite (`0` GitHub writes, `0` repo clutter). Ideal for software backlogs (`Backlog`, `Blocked`) and consulting/client repos (`Scoping`, `Waiting on Client`, `Ready to Invoice`). Idle **Queue** cards and confirmed **stopped** cards (with no open PR) can be parked in custom columns while live agents, open PRs, and **Done** cards stay in their authoritative system lanes.
+- **Custom Instructions per Transition & Column:** Click `⋯` on **In Progress** to configure per-project instructions for `Plan`, `Build`, `Fix PR`, and `Resume` (or ship shared repo defaults via `.t3-board.json` under `"instructions"`). Each custom column can also carry its own instruction and optional `On drop` mode (`Park only`, `Run Plan`, or `Run Build`). Supports safe placeholders `{{issue.key}}`, `{{issue.title}}`, `{{repo}}`, `{{lane}}`, and `{{branch}}`, always preserving the MCP `board_report_status` reporting contract.
 
 ### Keyboard Shortcuts & Filtering
 - `/` — focus search filter (matches `#number`, title, labels, assignees)

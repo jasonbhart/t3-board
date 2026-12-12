@@ -1,5 +1,31 @@
 import type { AttentionBucket, BoardLane } from "./stages.ts";
 
+export type CustomLaneId = `custom:${string}`;
+export type AnyLaneId = BoardLane | CustomLaneId;
+export type CustomLaneAnchor = "before_queue" | "after_queue" | "before_done";
+export type CustomLaneDropAction = "park" | "plan" | "build";
+export type TransitionKey = "plan" | "build" | "fix" | "resume";
+
+export interface CustomLaneRecord {
+  readonly id: CustomLaneId;
+  readonly label: string;
+  readonly anchor: CustomLaneAnchor;
+  readonly position: number;
+  readonly onDrop: CustomLaneDropAction;
+  readonly instruction: string;
+}
+
+export interface BoardLaneView {
+  readonly id: AnyLaneId;
+  readonly label: string;
+  readonly kind: "system" | "custom";
+  readonly anchor?: CustomLaneAnchor;
+  readonly onDrop?: CustomLaneDropAction;
+  readonly instruction?: string;
+}
+
+export type TransitionInstructions = Readonly<Partial<Record<TransitionKey, string>>>;
+
 export type TrackerKind = "github" | "memory";
 
 export type DependencyVerificationState = "verified" | "unknown";
@@ -121,7 +147,10 @@ export interface CardExecution {
 }
 
 export interface BoardCardView extends TrackerIssue {
+  /** Authoritative derived system lane (`queue` | `in_progress` | `in_review` | `done`). */
   readonly lane: BoardLane;
+  /** Presentation lane (either `lane` or an eligible local custom column ID). */
+  readonly displayLane: AnyLaneId;
   readonly attention: AttentionBucket;
   readonly priorityRank: number | null;
   readonly execution: CardExecution;
