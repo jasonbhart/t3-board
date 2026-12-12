@@ -68,6 +68,24 @@ Open any project in T3 Code and click **▶ T3 Board** in the top bar:
 
 ---
 
+## Workflow Assumptions & Organizing Projects (Code & Non-Code)
+
+T3 Board is deliberately opinionated so it works cleanly on GitHub without custom labels, bots, or config files:
+
+- **One GitHub repository = one board:** Each board, SQLite database, and worktree set maps 1:1 to a single `owner/repo`.
+  - **Software projects:** One board per code repository (auto-detected from `git remote origin`).
+  - **Consultants, agencies & non-code projects** *(research, audits, strategy docs, proposals, content ops)*: Create **one private GitHub repository per client or major engagement** holding your Markdown docs, specs, notes, and deliverables. T3 Board's multi-project hub gives every client its own isolated Kanban board and agent history in one dropdown—with cross-project attention counts.
+- **Issue-centric (`1 issue = 1 task or deliverable`):** Every card on the board is a **GitHub Issue** (standalone PRs without a linked issue aren't shown). Because the issue body becomes the agent's initial brief for **Plan** and **Build**, writing a clear goal and acceptance criteria directly improves output quality.
+- **Native dependencies & linking:** Use GitHub's native **"Blocked by"** issue dependencies when tasks must run in order (T3 Board enforces them automatically before **Build**), and link PRs with `Closes #N` in the PR description so cards flow smoothly across lanes.
+- **Derived lanes (no manual label choreography):**
+  - **Queue:** Open issues not yet started (drag vertically to prioritize locally).
+  - **In Progress:** Active/paused local agent runs, or issues with an open **draft** PR (WIP).
+  - **In Review:** Issues with a **ready** open PR. *(For non-code/doc repos, PRs work great as a clean review diff for Markdown reports or specs—or skip PRs and drag finished tasks straight to **Done** to close the issue.)*
+  - **Done:** Closed issues or merged closing PRs (filtered to **Today** by default).
+- **Human-in-the-loop & team-safe:** Agents plan, write on isolated branches, and open PRs—**you** approve plans, mark drafts ready, and merge PRs. Because T3 Board never writes proprietary `stage:*` labels or hidden body metadata, teammates who don't use T3 Code or T3 Board never see bot clutter on GitHub.
+
+---
+
 ## Using the Board
 
 ### Adaptive Views (`Auto | Now | Board`)
