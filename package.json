@@ -2,6 +2,15 @@
   "name": "t3-board",
   "version": "0.1.0",
   "description": "Zero-fork multi-project Kanban & agent Mission Control for T3 Code backed by GitHub Issues",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jasonbhart/t3-board.git"
+  },
+  "homepage": "https://github.com/jasonbhart/t3-board#readme",
+  "bugs": {
+    "url": "https://github.com/jasonbhart/t3-board/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=22.13.0"
@@ -11,6 +20,7 @@
   },
   "files": [
     "dist",
+    "LICENSE",
     "README.md",
     "DESIGN.md",
     "t3.json"

@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a reproducible bug in T3 Board
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues before filing a new one. Do not include tokens, cookies, or private repo secrets.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows (native)
+        - WSL2
+        - macOS
+        - Remote Linux
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Node.js & T3 Code versions
+      placeholder: "e.g., Node v24.x, T3 Code v0.1.16"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Exact commands or UI clicks needed to reproduce the bug.
+      placeholder: |
+        1. Run `node ~/t3-board/dist/cli.js ...`
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: Include relevant error text (with any tokens redacted) or screenshots.
+    validations:
+      required: true

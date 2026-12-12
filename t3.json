@@ -3,7 +3,7 @@
   "scripts": [
     {
       "name": "T3 Board",
-      "command": "node dist/cli.js serve --tracker auto --port 7840",
+      "command": "node dist/cli.js open --tracker auto --port 7840",
       "icon": "play",
       "previewUrl": "http://127.0.0.1:7840",
       "autoOpenPreview": true

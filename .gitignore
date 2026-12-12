@@ -2,5 +2,9 @@ node_modules/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+*.log
+.env
+.env.*
+auth.json
 .DS_Store
 Thumbs.db

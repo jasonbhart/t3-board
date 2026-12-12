@@ -154,7 +154,7 @@ t3-board open      [--tracker auto|github|memory] [--repo owner/name]
                    Attach a repository to the running hub (or start the detached hub daemon if cold)
 
 t3-board serve     [--tracker auto|github|memory] [--repo owner/name]
-                   [--project-dir path] [--sync-interval 30] [--port 7840]
+                   [--project-dir path] [--sync-interval 60] [--port 7840]
                    Run the shared multi-project hub in the foreground
 
 t3-board pair      [pairing-url] [--server http://127.0.0.1:3773]
@@ -174,7 +174,7 @@ t3-board status    [--project-dir path] [--port 7840]
 - **MCP shows `Unreachable` in Settings → Tools:** Make sure the T3 Board hub is running on that environment (click **▶ T3 Board** in any project on that machine), then click **Check again**.
 - **`gh auth` / GitHub sync error:** Run `gh auth status` on the host running T3 Board and sign in with `gh auth login` (or export `GITHUB_TOKEN`).
 - **Model selection error when dispatching:** Ensure at least one provider is authenticated and `ready` in T3 Code (T3 Board checks per-project `defaultModelSelection`, global `settings.defaultModelSelection`, `settings.fallbackModelSelection`, and the first ready provider's default model).
-- **Changes didn't take effect after `git pull`:** Run `node ~/t3-board/dist/cli.js stop` (or `pkill -f "t3-board/dist/cli.js"` if upgrading from an older commit) before re-launching **▶ T3 Board**.
+- **Changes didn't take effect after `git pull`:** Run `node ~/t3-board/dist/cli.js restart` (or `pkill -f "t3-board/dist/cli.js"` if upgrading from an older commit).
 
 ---
 
@@ -188,3 +188,11 @@ npm run typecheck
 npm run build
 npm test
 ```
+
+---
+
+## Contributing, Security & License
+
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) — T3 Board uses an **issue-first** workflow (open an issue before submitting a PR).
+- **Security:** See [SECURITY.md](SECURITY.md) for the loopback threat model and private vulnerability reporting.
+- **License:** [MIT](LICENSE)
