@@ -76,16 +76,21 @@ interface GraphQlSyncResponse {
 }
 
 const API_BASE = "https://api.github.com";
+let cachedGhCliToken: string | null = null;
 
 export function resolveGitHubToken(explicit?: string): string {
   const fromEnv = explicit ?? process.env["GITHUB_TOKEN"] ?? process.env["GH_TOKEN"];
   if (fromEnv && fromEnv.trim().length > 0) return fromEnv.trim();
+  if (cachedGhCliToken) return cachedGhCliToken;
   try {
     const out = execFileSync("gh", ["auth", "token"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    if (out.length > 0) return out;
+    if (out.length > 0) {
+      cachedGhCliToken = out;
+      return out;
+    }
   } catch {
     // Fall through
   }

@@ -347,7 +347,12 @@ export class BoardServer {
     // Global Streamable HTTP MCP endpoint (routes across ALL projects by `stepToken`)
     if (url.pathname === "/mcp") {
       if (method === "GET") {
-        res.writeHead(405, { Allow: "POST" });
+        res.writeHead(405, { Allow: "POST, DELETE" });
+        res.end();
+        return;
+      }
+      if (method === "DELETE") {
+        res.writeHead(204, { "Cache-Control": "no-store" });
         res.end();
         return;
       }

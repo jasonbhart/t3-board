@@ -207,16 +207,12 @@ async function main() {
             process.on("SIGTERM", stopKeepAlive);
             return;
         }
-        // Start the shared Multi-Project T3 Board Hub
+        // Start the shared Multi-Project T3 Board Hub — register primary project & bind HTTP port IMMEDIATELY
+        // so T3 Code's autoOpenPreview never races slow background discovery or gh auth lookups!
         const registryPath = flags.get("no-registry") === "true"
             ? null
             : join(homedir(), ".t3-board", "projects.json");
         const hub = new BoardHub({ registryPath });
-        hub.loadPersistedProjects();
-        // Auto-pair with local T3 Code (zero copy-paste!) and discover all registered GitHub projects
-        const startupBridge = new LiveT3Bridge();
-        await startupBridge.ensureValidCredential().catch(() => { });
-        await hub.discoverT3Projects(startupBridge).catch(() => { });
         const primary = hub.addProject({
             projectDir: envInfo.projectDir,
             tracker: requestedTracker,
@@ -263,12 +259,18 @@ async function main() {
         const bound = await server.listen(port, host);
         hub.startSmartSync(syncIntervalSec * 1000);
         void primary.control.syncNow().catch(() => { });
-        const allProjects = await hub.listProjects();
+        // Hydrate persisted projects + auto-discover T3 Code projects AFTER the port is already accepting connections
+        void (async () => {
+            hub.loadPersistedProjects();
+            const startupBridge = new LiveT3Bridge();
+            await startupBridge.ensureValidCredential().catch(() => { });
+            await hub.discoverT3Projects(startupBridge).catch(() => { });
+        })();
         const projectAuthUrl = `${bound.authUrl}&project=${encodeURIComponent(primary.info.id)}`;
         console.log(`T3 Board Hub running (${primary.info.kind === "memory" ? "DEMO + MULTI-PROJECT HUB" : "LIVE GITHUB MULTI-PROJECT HUB"})`);
-        console.log(`  Open UI  : ${projectAuthUrl}`);
-        console.log(`  Projects : ${allProjects.map((p) => p.id).join(", ")}`);
-        console.log(`  MCP      : ${bound.url}/mcp (shared across all projects)`);
+        console.log(`  Open UI : ${projectAuthUrl}`);
+        console.log(`  Primary : ${primary.info.id}`);
+        console.log(`  MCP     : ${bound.url}/mcp (shared across all projects)`);
         const shutdown = async () => {
             hub.stopSmartSync();
             await server.close();
