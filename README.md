@@ -2,40 +2,54 @@
 
 Zero-fork multi-project Kanban & agent Mission Control for **T3 Code**, backed read-first by **GitHub Issues & Pull Requests** with local-only SQLite execution state (`node:sqlite`, zero runtime npm dependencies).
 
-## Features
-- **Zero GitHub pollution:** Reads issues, closing PRs, CI checks, review state, and dependencies in a single batched GraphQL query — never writes proprietary labels or comment footers.
-- **Single Multi-Project Hub (`127.0.0.1:7840`):** One loopback daemon, one browser session, and one global `/mcp` endpoint serving all your repositories concurrently with isolated per-repo SQLite DBs and git worktrees.
-- **Zero-copy-paste T3 Code integration:** Auto-pairs with your local T3 Code server via the official `t3 pair` CLI, silently rotates Bearer tokens before expiry, launches isolated `existing_worktree` threads via orchestration protocol v2, interrupts threads via `orchestration.forceStopThread`, and installs a **▶ T3 Board** preview script across all your T3 Code projects in one command.
-- **Adaptive Mission Control UI:** Switches automatically between a narrow **Now** attention queue (for T3 Code's split preview pane) and a 4-lane **Board** (`Queue`, `In Progress`, `In Review`, `Done`) with semantic drag-and-drop, per-column reordering, plan approval gates, and keyboard triage (`j`/`k`/`Enter`/`/`/`n`/`Esc`).
-
-## Requirements
-- **Node.js `>= 22.13`** (tested on Node 24 & Node 26)
-- **Git** and **GitHub CLI (`gh auth login`)** or `GITHUB_TOKEN` / `GH_TOKEN`
-- **T3 Code** (`v0.1.16+`)
+## Why T3 Board?
+- **Zero fork required:** Runs alongside stock **T3 Code** (`v0.1.16+`) using its official Project Scripts, in-app Browser surface, OAuth + WebSocket orchestration protocol v2, and Streamable HTTP MCP.
+- **Zero GitHub pollution:** Reads issues, closing PRs, CI check rollups, review decisions, inline review threads, and issue dependencies via batched GraphQL — never writes proprietary `stage:*` labels, hidden comment footers, or bot spam to shared team repositories.
+- **Single Multi-Project Hub (`127.0.0.1:7840`):** One loopback daemon, one browser session, and one global `/mcp` endpoint serving all your repositories concurrently with isolated per-repo SQLite databases and git worktrees.
+- **Zero-copy-paste setup:** Auto-pairs with your local T3 Code server via `t3 pair`, silently rotates Bearer tokens before expiry, auto-discovers your GitHub-backed T3 Code projects, and installs a **▶ T3 Board** preview button across all of them in one command.
 
 ---
 
-## Install & Run (Windows, WSL2, macOS, Remote Linux)
+## Requirements
+- **Node.js `>= 22.13`** (tested on Node 24 & Node 26)
+- **Git** (modern Git or older Linux Git `< 2.31`)
+- **GitHub auth:** [`gh auth login`](https://cli.github.com/) (recommended) or `GITHUB_TOKEN` / `GH_TOKEN`
+- **T3 Code** (`v0.1.16+`) running on the machine where your repositories live
 
-### Option 1 — Quick global install (recommended on all platforms)
+---
+
+## Quick Start (2 Minutes)
+
+Run these commands **on the same machine/environment where your T3 Code server and repositories live** (Windows native, WSL2, macOS, or your remote Linux host).
+
+### 1. Install T3 Board
+**Option A — Clone & run directly (zero `npm install` needed, `dist/` is prebuilt):**
+```bash
+# macOS / WSL2 / Remote Linux
+git clone https://github.com/jasonbhart/t3-board.git ~/t3-board
+node ~/t3-board/dist/cli.js install
+```
+```powershell
+# Windows PowerShell
+git clone https://github.com/jasonbhart/t3-board.git "$HOME\t3-board"
+node "$HOME\t3-board\dist\cli.js" install
+```
+
+**Option B — Global npm install:**
 ```bash
 npm install -g github:jasonbhart/t3-board
 t3-board install
 ```
 
-### Option 2 — Clone & run directly (zero `npm install` needed!)
-```bash
-git clone https://github.com/jasonbhart/t3-board.git ~/t3-board
-node ~/t3-board/dist/cli.js install
-```
-*(Or on Windows PowerShell:)*
-```powershell
-git clone https://github.com/jasonbhart/t3-board.git "$HOME\t3-board"
-node "$HOME\t3-board\dist\cli.js" install
-```
+`install` automatically:
+1. Pairs with your running T3 Code server via the official `t3 pair` CLI (least-privilege scopes: `orchestration:read`, `orchestration:operate`, `settings:write`) and saves the token (`0600`).
+2. Adds a **▶ T3 Board** script with seamless auto-unlock (`previewUrl` + `autoOpenPreview: true`) to every active project in T3 Code, preserving all of your existing project scripts.
 
-### Register the 2-tool MCP server once in T3 Code
-In T3 Code (**Settings → Tools**), add:
+> **Tip:** Pass `--all false` (`t3-board install --all false`) if you only want to install into projects that have a GitHub `origin` remote and skip scratch/local-only projects.
+
+### 2. Register the MCP Server Once in T3 Code
+In T3 Code, open **Settings → Tools** (make sure the environment dropdown matches the machine where you installed T3 Board) and add:
+
 ```json
 {
   "t3-board": {
@@ -43,32 +57,128 @@ In T3 Code (**Settings → Tools**), add:
   }
 }
 ```
-This single MCP server routes agent callbacks across **all** projects managed by the hub via per-step capability tokens.
+
+This single MCP server handles agent callbacks (`board_get_task`, `board_report_status`) across **all** projects concurrently using per-step capability tokens.
+
+### 3. Open T3 Board
+Open any project in T3 Code and click **▶ T3 Board** in the top bar:
+- T3 Board binds `127.0.0.1:7840` immediately and auto-opens inside T3 Code's Browser surface, already unlocked to that project's live GitHub issues and PRs.
+- Use the **project dropdown** in the header to switch between any of your repos, or click **`+`** to add a local repo path / **Import from T3 Code**.
+- Return to **Settings → Tools** and click **Check again** to verify `t3-board` shows **Connected (2 tools)**.
+
+---
+
+## Using the Board
+
+### Adaptive Views (`Auto | Now | Board`)
+- **Now** (automatic below `940px`, ideal for T3 Code's narrow split panel): Attention-first vertical list grouped by **Needs You → Running → In Review → Queue → collapsed Done**.
+- **Board** (automatic at `≥ 940px`): 4 derived-state lanes (**Queue**, **In Progress**, **In Review**, **Done**) with an overlay/split detail drawer that preserves scroll position and Markdown formatting.
+
+### Agent Workflow
+| Action | What It Does |
+|---|---|
+| **Plan** | Launches a T3 Code thread in `plan` mode (`approval-required`). Agent drafts a Markdown plan and calls `board_report_status(status: "plan_ready")`. |
+| **Approve & Build** | Atomically locks the exact displayed plan revision (`expectedPlanRevision`), verifies GitHub issue dependencies (fail-closed), provisions an isolated git worktree branched from the default branch, and launches a verified `existing_worktree` T3 thread. |
+| **Build** | Provisions an isolated worktree and dispatches a `build` thread directly (respecting fail-closed dependency checks; use **Build anyway** with inline confirmation to override). |
+| **Fix PR** | Targets a specific open PR, checks out its exact `headRef` (verifying `headSha` and worktree cleanliness), and injects failing CI check names, top-level reviews, and unresolved inline diff `reviewThreads` into the prompt. |
+| **Stop** | Calls T3 Code's `orchestration.forceStopThread` and confirms `killed` / `released` (marking `orphaned` with **Retry Stop** if interruption isn't confirmed). |
+| **Discard worktree** | Two-click inline confirmation (`Confirm delete?`) to remove a stopped/failed/done card's local git worktree on disk (blocked on running or orphaned cards). |
+
+> T3 Board **never** auto-merges pull requests and **never** auto-spawns background agents without explicit human action.
+
+### Semantic Drag-and-Drop (Board View)
+| Drag | Action |
+|---|---|
+| **Within any single column** | Reorders cards locally in SQLite (zero GitHub writes; persists per column). |
+| **`Queue` → `In Progress`** | Dispatches a **Build** agent (respects dependency gates). |
+| **`In Review` → `In Progress`** | Dispatches **Fix PR** targeting the card's open PR. |
+| **`In Progress` → `In Review`** | Stops an active `Fix PR` run (if running) and returns the open PR card to `In Review`. |
+| **`In Progress` → `Queue`** | Stops a running agent or returns a stopped/failed/plan-ready card to `Queue` (blocked if `orphaned`). |
+| **Any lane → `Done`** | Opens a confirmation dialog (`Close #N?`), then closes the issue on GitHub (blocked while an agent is running). |
+| **`Done` → `Queue`** | Reopens the issue on GitHub. |
+
+### Keyboard Shortcuts & Filtering
+- `/` — focus search filter (matches `#number`, title, labels, assignees)
+- `Mine` / `Active` — filter to issues assigned to your GitHub login or active work
+- `j` / `k` — move focus through visible cards
+- `Enter` / `Space` — open the focused card's detail drawer (never hijacks buttons or links)
+- `n` — open **New Issue** modal (`Ctrl/Cmd+Enter` submits **Create & Plan**)
+- `Esc` — close active modal, blur search, or close detail drawer
+
+---
+
+## Multi-Project Concurrency & Updates
+
+- **Multiple projects at once:** When the hub is already running on `:7840`, clicking **▶ T3 Board** in a second project attaches that repository to the live hub instead of hitting `EADDRINUSE`. Open as many T3 Code preview tabs as you want — each stays pinned to its own `?project=owner/repo` URL.
+- **Updating after `git pull`:** Because the hub stays resident in memory, stop the old daemon before re-opening:
+  ```bash
+  git -C ~/t3-board pull
+  node ~/t3-board/dist/cli.js stop
+  ```
+  Then click **▶ T3 Board** in T3 Code to start the updated build.
+- **Optional 24/7 background hub (Linux / WSL / macOS):**
+  ```bash
+  nohup node ~/t3-board/dist/cli.js serve --tracker memory --port 7840 >/tmp/t3-board.log 2>&1 &
+  ```
+  The hub auto-discovers all your GitHub-backed T3 Code projects in the background and keeps `http://127.0.0.1:7840/mcp` permanently reachable.
 
 ---
 
 ## Platform Notes
 
-- **Windows (native):** Automatically resolves `t3.cmd` to T3 Code's direct executable (`shell: false`, zero `cmd.exe` metacharacter expansion). Credentials live in `%APPDATA%\t3-board\auth.json`; per-repo DBs and worktrees live under `%USERPROFILE%\.t3-board\`.
-- **WSL2 (latest):** Install/run inside WSL (`~/t3-board`) so Linux Git worktrees, `t3` CLI discovery (`~/.t3/bin/t3`, `~/.local/bin/t3`), and Node run natively with fast filesystem I/O. Windows browsers and T3 Code Desktop reach WSL's `127.0.0.1:7840` transparently.
-- **macOS:** Auto-discovers `t3` across `~/.t3/bin`, `/opt/homebrew/bin`, and `/usr/local/bin`, and normalizes `/var` → `/private/var` symlinks for verified worktree isolation.
-- **Remote Linux:** Runs cleanly on headless Linux (Node 24+, Git `<2.31` fallback included). When connected through T3 Code's remote environment, the `▶ T3 Board` script launches the hub on the remote host and opens directly in T3 Code's preview pane.
+| Platform | Details |
+|---|---|
+| **Windows (native)** | Parses `t3.cmd` and spawns T3 Code's executable directly (`shell: false`, zero `cmd.exe` `%VAR%` expansion). Auth stored in `%APPDATA%\t3-board\auth.json`; hub state & worktrees under `%USERPROFILE%\.t3-board\`. |
+| **WSL2 (latest)** | Clone and run inside WSL (`~/t3-board`) for native Linux Git/worktree performance. Unix `LF` endings and `+x` bit on `dist/cli.js` are enforced via `.gitattributes`. |
+| **macOS** | Auto-discovers `t3` on `PATH`, `~/.t3/bin/t3`, `/opt/homebrew/bin/t3`, and `/usr/local/bin/t3`. Normalizes `/var` → `/private/var` symlinks via `realpathSync` for verified worktree matching. |
+| **Remote Linux** | Passes `--base-dir ~/.t3` to `t3 pair` (works even inside worktrees with local `.t3/` folders), prefers local server origin over public/Tailscale URLs to avoid hairpin issues, and includes a `git rev-parse --git-common-dir` fallback for Git `< 2.31`. |
 
 ---
 
-## Commands
+## CLI Reference
 
 ```text
-t3-board install   [--port 7840]           Auto-pair & add the T3 Board script to all T3 Code projects
-t3-board uninstall                         Remove only the T3 Board script from T3 Code projects
-t3-board serve     [--tracker auto|github|memory] [--repo owner/name] [--project-dir path] [--port 7840]
-t3-board open      [--project-dir path]    Attach a repo to a running hub (or start the hub)
-t3-board pair      [pairing-url]           Auto-pair locally (or pass a remote pairing URL)
-t3-board init      [--port 7840]           Write a secret-free t3.json into the current repo
-t3-board status    [--port 7840]           Inspect pairing, remote detection, and running hub projects
+t3-board install   [--port 7840] [--all true|false]
+                   Auto-pair & add the T3 Board script to all active T3 Code projects
+
+t3-board uninstall Remove only the T3 Board script from all T3 Code projects
+
+t3-board serve     [--tracker auto|github|memory] [--repo owner/name]
+                   [--project-dir path] [--sync-interval 30] [--port 7840]
+                   Start the shared multi-project hub (or attach to an already-running hub)
+
+t3-board open      [--tracker auto|github|memory] [--repo owner/name]
+                   [--project-dir path] [--port 7840]
+                   Attach a repository to the running hub and exit (or start the hub)
+
+t3-board stop      [--port 7840]
+                   Gracefully stop the running T3 Board hub daemon
+
+t3-board pair      [pairing-url] [--server http://127.0.0.1:3773]
+                   Auto-pair locally (or pass an explicit remote pairing URL)
+
+t3-board init      [--port 7840]
+                   Write a secret-free t3.json into the current repository
+
+t3-board status    [--project-dir path] [--port 7840]
+                   Show pairing status, detected GitHub remote, and active hub projects
 ```
 
-## Development
+---
+
+## Troubleshooting
+
+- **MCP shows `Unreachable` in Settings → Tools:** Make sure the T3 Board hub is running on that environment (click **▶ T3 Board** in any project on that machine), then click **Check again**.
+- **`gh auth` / GitHub sync error:** Run `gh auth status` on the host running T3 Board and sign in with `gh auth login` (or export `GITHUB_TOKEN`).
+- **Model selection error when dispatching:** Ensure at least one provider is authenticated and `ready` in T3 Code (T3 Board checks per-project `defaultModelSelection`, global `settings.defaultModelSelection`, `settings.fallbackModelSelection`, and the first ready provider's default model).
+- **Changes didn't take effect after `git pull`:** Run `node ~/t3-board/dist/cli.js stop` (or `pkill -f "t3-board/dist/cli.js"` if upgrading from an older commit) before re-launching **▶ T3 Board**.
+
+---
+
+## Architecture & Development
+
+See [DESIGN.md](DESIGN.md) for the full architecture, state machine, security model, and T3 Code `v0.1.16` wire protocol details.
+
 ```bash
 npm install
 npm run typecheck
