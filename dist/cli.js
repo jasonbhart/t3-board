@@ -110,7 +110,7 @@ async function main() {
         const bridge = new LiveT3Bridge();
         const cred = await bridge.ensureValidCredential();
         if (!cred) {
-            console.error("Could not auto-pair with T3 Code. Make sure T3 Code Desktop is running, or pass a URL to `t3-board pair <url>`.");
+            console.error(`Could not auto-pair with T3 Code${bridge.lastAuthError ? ` (${bridge.lastAuthError})` : ""}. Make sure T3 Code is running on this host, or run \`t3-board pair <url>\`.`);
             process.exit(1);
         }
         const cliEntryPath = fileURLToPath(import.meta.url);

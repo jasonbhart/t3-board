@@ -242,17 +242,39 @@ export async function refreshPairingCredential(
   return rotated;
 }
 
+/**
+ * Parse pairing info from `t3 pair` CLI output:
+ * - `Pairing URL: https://.../pair#token=...`
+ * - `Pairing with <label> (<localOrigin>).` + `Token: <token>` (crucial fallback on remote Linux/Tailscale hosts!)
+ */
+export function parsePairCliOutput(output: string): {
+  readonly pairingUrl: string | null;
+  readonly localOrigin: string | null;
+  readonly token: string | null;
+} {
+  const clean = output.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "");
+  const urlMatch =
+    /Pairing URL:\s*(https?:\/\/[^\s"'<>]+)/i.exec(clean) ??
+    /(https?:\/\/[^\s"'<>]+(?:#[^\s"'<>]*token=|[^\s"'<>]*[?&]token=)[^\s"'<>]+)/i.exec(clean);
+  const originMatch = /Pairing with .+?\((https?:\/\/[^\s)]+)\)/i.exec(clean);
+  const tokenMatch = /^Token:\s*(\S+)/im.exec(clean);
+  return {
+    pairingUrl: urlMatch?.[1] ?? null,
+    localOrigin: originMatch?.[1] ?? null,
+    token: tokenMatch?.[1] ?? null,
+  };
+}
+
 /** Extract a T3 pairing URL (`http(s)://.../pair#token=...` or `?token=...`) from `t3 pair` CLI output. */
 export function extractPairingUrlFromCliOutput(output: string): string | null {
-  // Strip ANSI escape codes first
-  const clean = output.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "");
-  const m = /https?:\/\/[^\s"'<>]+(?:#[^\s"'<>]*token=|[^\s"'<>]*[?&]token=)[^\s"'<>]+/i.exec(clean);
-  return m?.[0] ?? null;
+  return parsePairCliOutput(output).pairingUrl;
 }
 
 /**
  * Zero-copy-paste local auto-pairing via the official `t3 pair` CLI command
- * (`shell: false`, least-privilege `orchestration:read` + `orchestration:operate` scopes).
+ * (`shell: false`, least-privilege `orchestration:read`, `orchestration:operate`, `settings:write`).
+ * On remote Linux / Tailscale hosts where the public Pairing URL may not hairpin locally,
+ * automatically falls back to the server's local `origin` + `token` printed by `t3 pair`!
  */
 export async function autoPairWithLocalT3Code(options?: {
   readonly fetchImpl?: typeof fetch;
@@ -262,13 +284,26 @@ export async function autoPairWithLocalT3Code(options?: {
   const cliOut = options?.runPairCli
     ? await options.runPairCli()
     : await runOfficialT3PairCli();
-  const pairUrl = extractPairingUrlFromCliOutput(cliOut);
-  if (!pairUrl) {
+  const parsed = parsePairCliOutput(cliOut);
+  if (!parsed.pairingUrl && !(parsed.localOrigin && parsed.token)) {
     throw new Error(
-      "Could not extract a pairing URL from `t3 pair` output. Make sure T3 Code Desktop is running.",
+      "Could not extract a pairing URL or token from `t3 pair` output. Make sure T3 Code is running on this host.",
     );
   }
-  return pairWithT3Code(pairUrl, undefined, {
+
+  // Prefer direct localOrigin + token on this host when available (avoids Tailscale/LAN hairpin failures on remote Linux!)
+  if (parsed.localOrigin && parsed.token) {
+    try {
+      return await pairWithT3Code(parsed.token, parsed.localOrigin, {
+        fetchImpl: options?.fetchImpl,
+        authPath: options?.authPath,
+      });
+    } catch (localErr) {
+      if (!parsed.pairingUrl) throw localErr;
+    }
+  }
+
+  return pairWithT3Code(parsed.pairingUrl!, undefined, {
     fetchImpl: options?.fetchImpl,
     authPath: options?.authPath,
   });
@@ -301,14 +336,26 @@ async function runOfficialT3PairCli(): Promise<string> {
       env,
     });
     let out = "";
+    let err = "";
     child.stdout.on("data", (d) => { out += String(d); });
-    child.stderr.resume();
-    child.on("error", () => rejectOut(new Error("Failed to launch `t3 pair` CLI.")));
+    child.stderr.on("data", (d) => { err += String(d); });
+    child.on("error", (e) =>
+      rejectOut(new Error(`Failed to run \`${command} pair\`: ${e.message}`)),
+    );
     child.on("close", (code) => {
       if (code !== 0) {
-        rejectOut(new Error(`\`t3 pair\` exited with status code ${code ?? "unknown"}.`));
+        const cleanErr = err
+          .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "")
+          .replace(/token[=:]\s*\S+/gi, "token=[REDACTED]")
+          .trim()
+          .slice(0, 240);
+        rejectOut(
+          new Error(
+            `\`${command} pair\` exited with code ${code ?? "unknown"}${cleanErr ? `: ${cleanErr}` : ""}`,
+          ),
+        );
       } else {
-        resolveOut(out);
+        resolveOut(out + (err ? `\n${err}` : ""));
       }
     });
   });
@@ -333,15 +380,6 @@ export function normalizeFsPath(p: string): string {
 export function resolvePosixT3Executable(): string {
   const envPath = process.env["T3CODE_CLI_PATH"];
   if (envPath && existsSync(envPath)) return envPath;
-  const knownLocations = [
-    join(homedir(), ".t3", "bin", "t3"),
-    join(homedir(), ".local", "bin", "t3"),
-    "/opt/homebrew/bin/t3",
-    "/usr/local/bin/t3",
-  ];
-  for (const loc of knownLocations) {
-    if (existsSync(loc)) return loc;
-  }
   try {
     const found = execFileSync("which", ["t3"], {
       encoding: "utf8",
@@ -349,7 +387,17 @@ export function resolvePosixT3Executable(): string {
     }).trim();
     if (found) return found;
   } catch {
-    // Fall through to PATH lookup
+    // Check standard install paths next
+  }
+  const knownLocations = [
+    join(homedir(), ".t3", "bin", "t3"),
+    join(homedir(), ".t3", "current", "t3"),
+    join(homedir(), ".local", "bin", "t3"),
+    "/opt/homebrew/bin/t3",
+    "/usr/local/bin/t3",
+  ];
+  for (const loc of knownLocations) {
+    if (existsSync(loc)) return loc;
   }
   return "t3";
 }
@@ -455,6 +503,7 @@ export class LiveT3Bridge implements T3Bridge {
   private readonly autoPairEnabled: boolean;
   private readonly runPairCli?: () => Promise<string>;
   private authRefreshInFlight: Promise<T3PairingCredential | null> | null = null;
+  lastAuthError: string | null = null;
 
   constructor(options?: {
     readonly credential?: T3PairingCredential | null;
@@ -516,12 +565,15 @@ export class LiveT3Bridge implements T3Bridge {
         }
         if (!this.autoPairEnabled) return current;
         try {
-          return await autoPairWithLocalT3Code({
+          const fresh = await autoPairWithLocalT3Code({
             fetchImpl: this.fetchImpl,
             authPath: this.authPath,
             runPairCli: this.runPairCli,
           });
-        } catch {
+          this.lastAuthError = null;
+          return fresh;
+        } catch (err) {
+          this.lastAuthError = err instanceof Error ? err.message : String(err);
           return current;
         }
       } finally {
