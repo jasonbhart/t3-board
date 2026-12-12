@@ -448,10 +448,12 @@ async function main() {
             process.exit(0);
         };
         server = new BoardServer({ hub, mcp, uiSessionToken: hubToken, onShutdown: () => void shutdown() });
-        const syncIntervalSec = Math.max(15, Number.parseInt(flags.get("sync-interval") ?? "30", 10));
+        const syncIntervalSec = Math.max(15, Number.parseInt(flags.get("sync-interval") ?? "60", 10));
         const bound = await server.listen(port, host);
         hub.startSmartSync(syncIntervalSec * 1000);
-        void primary.control.syncNow().catch(() => { });
+        if (primary.info.kind === "github") {
+            void primary.control.syncNow().catch(() => { });
+        }
         // Hydrate persisted projects + auto-discover T3 Code projects AFTER the port is already accepting connections
         void (async () => {
             hub.loadPersistedProjects();

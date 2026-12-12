@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { deriveCardLane } from "../src/domain/stages.ts";
 import { RuntimeStore } from "../src/runtime/RuntimeStore.ts";
-import { GitHubTrackerAdapter } from "../src/tracker/GitHubTrackerAdapter.ts";
+import { GitHubTrackerAdapter, resetGitHubRateLimitBreaker } from "../src/tracker/GitHubTrackerAdapter.ts";
 
 describe("GitHubTrackerAdapter v1 correctness, isolation & pinning", () => {
   it("distinguishes closing PRs, isolates pinned active cards by repo, and preserves fresher dependencies across concurrent sync", async () => {
@@ -133,6 +133,51 @@ describe("GitHubTrackerAdapter v1 correctness, isolation & pinning", () => {
       assert.equal(verified?.dependencyStatus, "unknown");
       assert.equal(runtime.loadSnapshot("acme/app")[0]?.dependencyStatus, "unknown");
     } finally {
+      runtime.close();
+    }
+  });
+
+  it("pauses GraphQL sync cleanly until reset when GitHub reports rate limit exceeded", async () => {
+    resetGitHubRateLimitBreaker();
+    const runtime = new RuntimeStore(":memory:");
+    let calls = 0;
+    const futureResetEpoch = Math.floor((Date.now() + 15 * 60_000) / 1000);
+
+    const fakeFetch: typeof fetch = async () => {
+      calls++;
+      return new Response(
+        JSON.stringify({
+          errors: [{ type: "RATE_LIMITED", message: "API rate limit already exceeded for user ID 123." }],
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "x-ratelimit-reset": String(futureResetEpoch),
+          },
+        },
+      );
+    };
+
+    try {
+      const adapter = new GitHubTrackerAdapter({
+        owner: "acme",
+        repo: "app",
+        token: "gho_test",
+        runtimeStore: runtime,
+        fetchImpl: fakeFetch,
+      });
+
+      const first = await adapter.sync();
+      assert.equal(calls, 1);
+      assert.match(first.health.lastError ?? "", /auto-sync paused until/i);
+
+      // Second sync while paused MUST NOT hit the network again!
+      const second = await adapter.sync();
+      assert.equal(calls, 1);
+      assert.match(second.health.lastError ?? "", /auto-sync paused until/i);
+    } finally {
+      resetGitHubRateLimitBreaker();
       runtime.close();
     }
   });

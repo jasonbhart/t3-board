@@ -211,6 +211,16 @@ export class RuntimeStore {
          ON CONFLICT(scope) DO UPDATE SET last_error = excluded.last_error`)
             .run(scope, errorMessage);
     }
+    recordRateLimit(scope, remaining, resetAt, errorMessage) {
+        this.db
+            .prepare(`INSERT INTO sync_state (scope, last_error, rate_limit_remaining, rate_limit_reset_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(scope) DO UPDATE SET
+           last_error = excluded.last_error,
+           rate_limit_remaining = excluded.rate_limit_remaining,
+           rate_limit_reset_at = excluded.rate_limit_reset_at`)
+            .run(scope, errorMessage, remaining, resetAt);
+    }
     loadSnapshot(scope) {
         const rows = this.db
             .prepare(`SELECT payload_json FROM cached_issues WHERE scope = ? ORDER BY updated_at DESC`)

@@ -48,6 +48,7 @@ export class BoardHub {
                         projectDir: item.projectDir,
                         tracker: "github",
                         repo: item.owner && item.repo ? `${item.owner}/${item.repo}` : item.id,
+                        eagerSync: false,
                     });
                 }
                 catch {
@@ -90,6 +91,7 @@ export class BoardHub {
                     projectDir: proj.workspaceRoot,
                     tracker: "github",
                     repo: scope,
+                    eagerSync: false,
                 });
                 if (!alreadyExists) {
                     discovered.push(managed.info.id);
@@ -114,7 +116,9 @@ export class BoardHub {
     registerManagedProject(input) {
         const existing = this.projects.get(input.info.id);
         if (existing) {
-            existing.lastViewedAt = Date.now();
+            if ((input.initialLastViewedAt ?? 0) > 0) {
+                existing.lastViewedAt = Date.now();
+            }
             return existing;
         }
         const unsubscribe = input.control.subscribe((ev) => {
@@ -132,7 +136,7 @@ export class BoardHub {
             tracker: input.tracker,
             control: input.control,
             ownsRuntime: input.ownsRuntime ?? false,
-            lastViewedAt: Date.now(),
+            lastViewedAt: input.initialLastViewedAt ?? 0,
             unsubscribe,
         };
         this.projects.set(input.info.id, managed);
@@ -176,9 +180,11 @@ export class BoardHub {
                 throw new Error(`Could not determine GitHub owner/repo for ${absDir}.`);
             }
             const id = `${target.owner}/${target.repo}`;
+            const eager = input.eagerSync !== false;
             const existing = this.projects.get(id);
             if (existing) {
-                existing.lastViewedAt = Date.now();
+                if (eager)
+                    existing.lastViewedAt = Date.now();
                 return existing;
             }
             const scopeHash = createHash("sha256").update(id).digest("hex").slice(0, 12);
@@ -215,9 +221,12 @@ export class BoardHub {
                     tracker,
                     control,
                     ownsRuntime: true,
+                    initialLastViewedAt: eager ? Date.now() : 0,
                 });
                 this.persistRegistry();
-                void control.syncNow().catch(() => { });
+                if (eager) {
+                    void control.syncNow().catch(() => { });
+                }
                 return managed;
             }
             catch (err) {
@@ -295,7 +304,16 @@ export class BoardHub {
                 : this.projects.values().next().value;
         if (!found)
             return null;
-        found.lastViewedAt = Date.now();
+        const now = Date.now();
+        found.lastViewedAt = now;
+        // Lazy first/stale sync when the user opens a project that was registered in the background
+        if (found.info.kind === "github") {
+            const health = found.control.getSyncHealth();
+            const lastMs = health.lastSyncedAt ? Date.parse(health.lastSyncedAt) : 0;
+            if (!lastMs || now - lastMs > 60_000) {
+                void found.control.syncNow().catch(() => { });
+            }
+        }
         return found;
     }
     setDefaultProject(projectId) {
@@ -320,18 +338,18 @@ export class BoardHub {
         return summaries;
     }
     /**
-     * Demand-driven smart sync: polls ONLY projects with active local agents OR viewed in the last 5 minutes,
-     * so registering many repos never wastes GitHub rate limit on idle boards.
+     * Demand-driven smart sync: polls ONLY projects with live running/needs_you agents OR viewed
+     * in the last 5 minutes, so registering many repos never wastes GitHub rate limit on idle boards.
      */
-    startSmartSync(intervalMs = 30_000) {
+    startSmartSync(intervalMs = 60_000) {
         if (this.syncTimer)
             return;
         this.syncTimer = setInterval(() => {
             const now = Date.now();
             for (const managed of this.projects.values()) {
-                const hasActive = managed.runtime.listActiveCardIds(managed.tracker.scope).length > 0;
-                const recentlyViewed = now - managed.lastViewedAt <= ACTIVE_VIEW_WINDOW_MS;
-                if (hasActive || recentlyViewed) {
+                const hasLiveAgent = managed.runtime.listLiveThreadExecutions(managed.tracker.scope).length > 0;
+                const recentlyViewed = managed.lastViewedAt > 0 && now - managed.lastViewedAt <= ACTIVE_VIEW_WINDOW_MS;
+                if (hasLiveAgent || recentlyViewed) {
                     void managed.control.syncNow().catch(() => { });
                 }
             }

@@ -76,7 +76,31 @@ interface GraphQlSyncResponse {
 }
 
 const API_BASE = "https://api.github.com";
+const RATE_LIMIT_FLOOR = 50;
 let cachedGhCliToken: string | null = null;
+/** Process-wide GitHub GraphQL circuit breaker shared across all repos using the same token. */
+let globalRateLimitResetMs = 0;
+
+/** Reset process-wide rate-limit breaker (primarily for unit tests). */
+export function resetGitHubRateLimitBreaker(): void {
+  globalRateLimitResetMs = 0;
+}
+
+function formatResetTime(resetIso: string): string {
+  const ms = Date.parse(resetIso);
+  if (!Number.isFinite(ms)) return resetIso;
+  const mins = Math.max(1, Math.ceil((ms - Date.now()) / 60_000));
+  return `${new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} (~${mins}m)`;
+}
+
+function parseRateLimitResetIso(headers: Headers): string {
+  const raw = headers.get("x-ratelimit-reset");
+  const epochSec = raw ? Number.parseInt(raw, 10) : Number.NaN;
+  if (Number.isFinite(epochSec) && epochSec > 0) {
+    return new Date(epochSec * 1000).toISOString();
+  }
+  return new Date(Date.now() + 5 * 60_000).toISOString();
+}
 
 export function resolveGitHubToken(explicit?: string): string {
   const fromEnv = explicit ?? process.env["GITHUB_TOKEN"] ?? process.env["GH_TOKEN"];
@@ -170,6 +194,22 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
   }
 
   async sync(): Promise<SyncOutcome> {
+    // 1. Respect process-wide AND persisted SQLite rate-limit circuit breaker before hitting GitHub!
+    const storedSync = this.runtime.getSyncState(this.scope);
+    const storedResetMs = storedSync.rateLimitResetAt ? Date.parse(storedSync.rateLimitResetAt) : 0;
+    const activeResetMs = Math.max(
+      globalRateLimitResetMs,
+      storedSync.rateLimitRemaining !== null && storedSync.rateLimitRemaining <= RATE_LIMIT_FLOOR
+        ? storedResetMs
+        : 0,
+    );
+    if (activeResetMs > Date.now()) {
+      const resetIso = new Date(activeResetMs).toISOString();
+      const msg = `GitHub API rate limit reached — auto-sync paused until ${formatResetTime(resetIso)} (showing cached issues).`;
+      this.runtime.recordRateLimit(this.scope, 0, resetIso, msg);
+      return { changed: false, issues: [...this.issuesById.values()], health: this.getSyncHealth() };
+    }
+
     try {
       const res = await this.fetchImpl(`${API_BASE}/graphql`, {
         method: "POST",
@@ -180,15 +220,42 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
         }),
       });
       if (!res.ok) {
-        throw new Error(`GitHub GraphQL sync failed (${res.status}): ${await res.text()}`);
+        const bodyText = await res.text();
+        if (res.status === 403 || res.status === 429 || /rate limit/i.test(bodyText)) {
+          const resetIso = parseRateLimitResetIso(res.headers);
+          globalRateLimitResetMs = Math.max(globalRateLimitResetMs, Date.parse(resetIso));
+          const msg = `GitHub API rate limit reached — auto-sync paused until ${formatResetTime(resetIso)} (showing cached issues).`;
+          this.runtime.recordRateLimit(this.scope, 0, resetIso, msg);
+          return { changed: false, issues: [...this.issuesById.values()], health: this.getSyncHealth() };
+        }
+        throw new Error(`GitHub GraphQL sync failed (${res.status}): ${bodyText}`);
       }
       const payload = (await res.json()) as GraphQlSyncResponse;
       if (payload.errors && payload.errors.length > 0) {
-        throw new Error(`GitHub GraphQL error: ${payload.errors.map((e) => e.message).join("; ")}`);
+        const combined = payload.errors.map((e) => e.message).join("; ");
+        const isRateLimit = payload.errors.some(
+          (e) => e.type === "RATE_LIMITED" || /rate limit/i.test(e.message),
+        );
+        if (isRateLimit) {
+          const resetIso =
+            payload.data?.rateLimit?.resetAt ?? parseRateLimitResetIso(res.headers);
+          globalRateLimitResetMs = Math.max(globalRateLimitResetMs, Date.parse(resetIso));
+          const msg = `GitHub API rate limit reached — auto-sync paused until ${formatResetTime(resetIso)} (showing cached issues).`;
+          this.runtime.recordRateLimit(this.scope, 0, resetIso, msg);
+          return { changed: false, issues: [...this.issuesById.values()], health: this.getSyncHealth() };
+        }
+        throw new Error(`GitHub GraphQL error: ${combined}`);
       }
 
       const rateLimitRemaining = payload.data?.rateLimit?.remaining ?? null;
       const rateLimitResetAt = payload.data?.rateLimit?.resetAt ?? null;
+      if (
+        rateLimitRemaining !== null &&
+        rateLimitRemaining <= RATE_LIMIT_FLOOR &&
+        rateLimitResetAt
+      ) {
+        globalRateLimitResetMs = Math.max(globalRateLimitResetMs, Date.parse(rateLimitResetAt));
+      }
       const viewerLogin = payload.data?.viewer?.login ?? null;
       const repo = payload.data?.repository;
 
@@ -653,12 +720,12 @@ const ISSUE_FIELDS_FRAGMENT = `
   createdAt
   updatedAt
   repository { nameWithOwner }
-  labels(first: 20) { nodes { name } }
-  assignees(first: 10) { nodes { login } }
-  closedByPullRequestsReferences(last: 20, includeClosedPrs: true) {
+  labels(first: 10) { nodes { name } }
+  assignees(first: 5) { nodes { login } }
+  closedByPullRequestsReferences(last: 5, includeClosedPrs: true) {
     nodes { ${PR_FIELDS_FRAGMENT} }
   }
-  timelineItems(last: 20, itemTypes: [CROSS_REFERENCED_EVENT]) {
+  timelineItems(last: 5, itemTypes: [CROSS_REFERENCED_EVENT]) {
     nodes {
       ... on CrossReferencedEvent {
         source {
@@ -669,17 +736,42 @@ const ISSUE_FIELDS_FRAGMENT = `
   }
 `;
 
+const CLOSED_ISSUE_FIELDS_FRAGMENT = `
+  id
+  number
+  title
+  body
+  state
+  url
+  createdAt
+  updatedAt
+  repository { nameWithOwner }
+  labels(first: 5) { nodes { name } }
+  assignees(first: 3) { nodes { login } }
+  closedByPullRequestsReferences(last: 2, includeClosedPrs: true) {
+    nodes {
+      id
+      number
+      url
+      title
+      state
+      isDraft
+      repository { nameWithOwner }
+    }
+  }
+`;
+
 const BATCHED_ISSUES_QUERY = `
 query($owner: String!, $repo: String!) {
   viewer { login }
   rateLimit { remaining resetAt }
   repository(owner: $owner, name: $repo) {
     id
-    openIssues: issues(first: 100, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+    openIssues: issues(first: 50, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
       nodes { ${ISSUE_FIELDS_FRAGMENT} }
     }
-    closedIssues: issues(first: 25, states: [CLOSED], orderBy: { field: UPDATED_AT, direction: DESC }) {
-      nodes { ${ISSUE_FIELDS_FRAGMENT} }
+    closedIssues: issues(first: 15, states: [CLOSED], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes { ${CLOSED_ISSUE_FIELDS_FRAGMENT} }
     }
   }
 }
