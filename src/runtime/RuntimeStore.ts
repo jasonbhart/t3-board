@@ -1,0 +1,1001 @@
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type {
+  CardExecution,
+  ExecutionEvent,
+  ExecutionMode,
+  ExecutionStatus,
+  TrackerIssue,
+} from "../domain/types.ts";
+
+export interface ClaimStepInput {
+  readonly scope: string;
+  readonly cardId: string;
+  readonly cardLabel?: string;
+  readonly mode: ExecutionMode;
+  readonly targetPrId?: string | null;
+  readonly targetPrNumber?: number | null;
+  /** When approving a plan for build, require this exact planRevision atomically. */
+  readonly requirePlanRevision?: number;
+}
+
+export interface ClaimedStep {
+  readonly stepId: string;
+  readonly stepToken: string;
+  readonly attempt: number;
+}
+
+export interface VerifiedStepToken {
+  readonly cardId: string;
+  readonly stepId: string;
+  readonly mode: ExecutionMode;
+  readonly status: ExecutionStatus;
+}
+
+export interface StoredReceipt {
+  readonly cardId: string;
+  readonly stepId: string;
+  readonly reportedStatus: string;
+  readonly payloadHash: string;
+  readonly responseJson: string;
+}
+
+export function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function constantTimeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "hex");
+  const bufB = Buffer.from(b, "hex");
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Local-first SQLite store (`node:sqlite`) with strict state-machine & repository isolation:
+ * - Scopes execution claims, crash recovery, active card pinning, and local queue priorities per repository (`scope`).
+ * - Claims steps BEFORE worktree provisioning and clears stale `active_thread_id` on new claim.
+ * - Step-conditional `setStepWorktree`, `attachLaunchedThread`, `finishStop`, and `reconcileThreadStatus`.
+ * - Enforces plan-mode-only plan mutations and atomic `planRevision === approvedPlanRevision`.
+ * - Stores payload-fingerprinted immutable receipts in `step_receipts` for safe idempotent MCP retries.
+ */
+export class RuntimeStore {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string = ":memory:") {
+    if (dbPath !== ":memory:") {
+      mkdirSync(dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS cached_issues (
+        scope TEXT NOT NULL,
+        card_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (scope, card_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS sync_state (
+        scope TEXT PRIMARY KEY,
+        validator TEXT,
+        last_synced_at TEXT,
+        last_error TEXT,
+        rate_limit_remaining INTEGER,
+        rate_limit_reset_at TEXT,
+        viewer_login TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS card_execution (
+        card_id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'idle',
+        mode TEXT,
+        step_id TEXT,
+        step_token_hash TEXT,
+        attempt INTEGER NOT NULL DEFAULT 0,
+        summary TEXT,
+        plan_markdown TEXT,
+        plan_revision INTEGER NOT NULL DEFAULT 0,
+        approved_plan_revision INTEGER,
+        active_thread_id TEXT,
+        active_thread_url TEXT,
+        worktree_path TEXT,
+        branch_name TEXT,
+        base_sha TEXT,
+        target_pr_id TEXT,
+        target_pr_number INTEGER,
+        reported_pr_url TEXT,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        started_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS execution_events (
+        id TEXT PRIMARY KEY,
+        card_id TEXT NOT NULL,
+        at TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        summary TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_execution_events_card ON execution_events(card_id, at DESC);
+
+      CREATE TABLE IF NOT EXISTS step_receipts (
+        step_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        card_id TEXT NOT NULL,
+        token_hash TEXT NOT NULL,
+        reported_status TEXT NOT NULL,
+        payload_hash TEXT NOT NULL DEFAULT '',
+        response_json TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (step_id, idempotency_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS card_priorities (
+        scope TEXT NOT NULL,
+        card_id TEXT NOT NULL,
+        rank INTEGER NOT NULL,
+        PRIMARY KEY (scope, card_id)
+      );
+    `);
+
+    // Backwards-compatible column additions for existing databases
+    this.ensureColumn("card_execution", "scope", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("card_execution", "target_pr_id", "TEXT");
+    this.ensureColumn("step_receipts", "payload_hash", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("step_receipts", "response_json", "TEXT NOT NULL DEFAULT ''");
+  }
+
+  private ensureColumn(table: string, col: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!cols.some((c) => c.name === col)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${definition}`);
+    }
+  }
+
+  // ── Snapshot + Scoped Active Card Preservation ────────────────────────────
+
+  /** Return active card IDs strictly scoped to this repository. */
+  listActiveCardIds(scope: string): readonly string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT card_id FROM card_execution
+         WHERE scope = ? AND (status != 'idle' OR worktree_path IS NOT NULL)`,
+      )
+      .all(scope) as { card_id: string }[];
+    return rows.map((r) => r.card_id);
+  }
+
+  /** Return executions in `running` or `needs_you` with a live T3 thread for reconciliation. */
+  listLiveThreadExecutions(
+    scope: string,
+  ): readonly { readonly cardId: string; readonly stepId: string; readonly threadId: string; readonly status: ExecutionStatus }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT card_id, step_id, active_thread_id, status FROM card_execution
+         WHERE scope = ? AND status IN ('running', 'needs_you') AND active_thread_id IS NOT NULL AND step_id IS NOT NULL`,
+      )
+      .all(scope) as { card_id: string; step_id: string; active_thread_id: string; status: string }[];
+    return rows.map((r) => ({
+      cardId: r.card_id,
+      stepId: r.step_id,
+      threadId: r.active_thread_id,
+      status: r.status as ExecutionStatus,
+    }));
+  }
+
+  saveSnapshot(
+    scope: string,
+    issues: readonly TrackerIssue[],
+    meta: {
+      readonly validator?: string | null;
+      readonly rateLimitRemaining?: number | null;
+      readonly rateLimitResetAt?: string | null;
+      readonly viewerLogin?: string | null;
+      readonly preserveIds?: ReadonlySet<string>;
+    },
+  ): void {
+    const now = new Date().toISOString();
+    const incomingIds = new Set(issues.map((i) => i.id));
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existingRows = this.db
+        .prepare(`SELECT card_id, payload_json, updated_at FROM cached_issues WHERE scope = ?`)
+        .all(scope) as { card_id: string; payload_json: string; updated_at: string }[];
+
+      const existingById = new Map<string, TrackerIssue>();
+      const preserved: { card_id: string; payload_json: string; updated_at: string }[] = [];
+      for (const row of existingRows) {
+        try {
+          existingById.set(row.card_id, JSON.parse(row.payload_json) as TrackerIssue);
+        } catch {
+          // Ignore malformed row
+        }
+        if (meta.preserveIds?.has(row.card_id) && !incomingIds.has(row.card_id)) {
+          preserved.push(row);
+        }
+      }
+
+      this.db.prepare(`DELETE FROM cached_issues WHERE scope = ?`).run(scope);
+      const insert = this.db.prepare(
+        `INSERT INTO cached_issues (scope, card_id, payload_json, updated_at) VALUES (?, ?, ?, ?)`,
+      );
+      for (const issue of issues) {
+        // Re-merge any fresher dependency verification persisted concurrently while sync was in flight
+        const existing = existingById.get(issue.id);
+        const merged =
+          existing &&
+          existing.dependenciesCheckedAt &&
+          (!issue.dependenciesCheckedAt || existing.dependenciesCheckedAt > issue.dependenciesCheckedAt)
+            ? {
+                ...issue,
+                dependencyStatus: existing.dependencyStatus,
+                dependenciesCheckedAt: existing.dependenciesCheckedAt,
+                dependencies: existing.dependencies,
+              }
+            : issue;
+        insert.run(scope, merged.id, JSON.stringify(merged), merged.updatedAt);
+      }
+      for (const row of preserved) {
+        insert.run(scope, row.card_id, row.payload_json, row.updated_at);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO sync_state (scope, validator, last_synced_at, last_error, rate_limit_remaining, rate_limit_reset_at, viewer_login)
+           VALUES (?, ?, ?, NULL, ?, ?, ?)
+           ON CONFLICT(scope) DO UPDATE SET
+             validator = COALESCE(excluded.validator, sync_state.validator),
+             last_synced_at = excluded.last_synced_at,
+             last_error = NULL,
+             rate_limit_remaining = COALESCE(excluded.rate_limit_remaining, sync_state.rate_limit_remaining),
+             rate_limit_reset_at = COALESCE(excluded.rate_limit_reset_at, sync_state.rate_limit_reset_at),
+             viewer_login = COALESCE(excluded.viewer_login, sync_state.viewer_login)`,
+        )
+        .run(
+          scope,
+          meta.validator ?? null,
+          now,
+          meta.rateLimitRemaining ?? null,
+          meta.rateLimitResetAt ?? null,
+          meta.viewerLogin ?? null,
+        );
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  upsertCachedIssue(scope: string, issue: TrackerIssue): void {
+    this.db
+      .prepare(
+        `INSERT INTO cached_issues (scope, card_id, payload_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(scope, card_id) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(scope, issue.id, JSON.stringify(issue), issue.updatedAt);
+  }
+
+  recordSyncError(scope: string, errorMessage: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO sync_state (scope, last_error)
+         VALUES (?, ?)
+         ON CONFLICT(scope) DO UPDATE SET last_error = excluded.last_error`,
+      )
+      .run(scope, errorMessage);
+  }
+
+  loadSnapshot(scope: string): readonly TrackerIssue[] {
+    const rows = this.db
+      .prepare(`SELECT payload_json FROM cached_issues WHERE scope = ? ORDER BY updated_at DESC`)
+      .all(scope) as { payload_json: string }[];
+    return rows.map((r) => JSON.parse(r.payload_json) as TrackerIssue);
+  }
+
+  getSyncState(scope: string): {
+    readonly validator: string | null;
+    readonly lastSyncedAt: string | null;
+    readonly lastError: string | null;
+    readonly rateLimitRemaining: number | null;
+    readonly rateLimitResetAt: string | null;
+    readonly viewerLogin: string | null;
+  } {
+    const row = this.db
+      .prepare(`SELECT * FROM sync_state WHERE scope = ?`)
+      .get(scope) as Record<string, unknown> | undefined;
+    return {
+      validator: row?.["validator"] ? String(row["validator"]) : null,
+      lastSyncedAt: row?.["last_synced_at"] ? String(row["last_synced_at"]) : null,
+      lastError: row?.["last_error"] ? String(row["last_error"]) : null,
+      rateLimitRemaining:
+        typeof row?.["rate_limit_remaining"] === "number" ? row["rate_limit_remaining"] : null,
+      rateLimitResetAt: row?.["rate_limit_reset_at"] ? String(row["rate_limit_reset_at"]) : null,
+      viewerLogin: row?.["viewer_login"] ? String(row["viewer_login"]) : null,
+    };
+  }
+
+  // ── Local Queue Priority Ordering (Drag-and-Drop) ─────────────────────────
+
+  getPriorities(scope: string): ReadonlyMap<string, number> {
+    const rows = this.db
+      .prepare(`SELECT card_id, rank FROM card_priorities WHERE scope = ? ORDER BY rank ASC`)
+      .all(scope) as { card_id: string; rank: number }[];
+    return new Map(rows.map((r) => [r.card_id, r.rank]));
+  }
+
+  setPriorityOrder(scope: string, orderedCardIds: readonly string[]): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const upsert = this.db.prepare(
+        `INSERT INTO card_priorities (scope, card_id, rank)
+         VALUES (?, ?, ?)
+         ON CONFLICT(scope, card_id) DO UPDATE SET rank = excluded.rank`,
+      );
+      orderedCardIds.forEach((id, idx) => upsert.run(scope, id, idx));
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  // ── Scoped Startup Crash Recovery ─────────────────────────────────────────
+
+  reconcileAfterRestart(scope: string): readonly string[] {
+    const now = new Date().toISOString();
+    const affected: string[] = [];
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const stale = this.db
+        .prepare(
+          `SELECT card_id, status FROM card_execution
+           WHERE scope = ? AND status IN ('starting', 'stopping')`,
+        )
+        .all(scope) as { card_id: string; status: string }[];
+      for (const row of stale) {
+        this.db
+          .prepare(
+            `UPDATE card_execution
+             SET status = 'orphaned', step_token_hash = NULL,
+                 summary = ?, updated_at = ?
+             WHERE card_id = ? AND scope = ?`,
+          )
+          .run(
+            `Server restarted while ${row.status}; verify thread state before retrying.`,
+            now,
+            row.card_id,
+            scope,
+          );
+        this.appendEventInTx(row.card_id, "orphaned", `Quarantined after restart (was ${row.status})`);
+        affected.push(row.card_id);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return affected;
+  }
+
+  // ── Transactional Step Lifecycle ──────────────────────────────────────────
+
+  getExecution(cardId: string): CardExecution {
+    const row = this.db
+      .prepare(`SELECT * FROM card_execution WHERE card_id = ?`)
+      .get(cardId) as Record<string, unknown> | undefined;
+    const events = this.getEvents(cardId);
+    if (!row) {
+      return {
+        cardId,
+        status: "idle",
+        mode: null,
+        stepId: null,
+        attempt: 0,
+        summary: null,
+        planMarkdown: null,
+        planRevision: 0,
+        approvedPlanRevision: null,
+        activeThreadId: null,
+        activeThreadUrl: null,
+        worktreePath: null,
+        branchName: null,
+        baseSha: null,
+        targetPrId: null,
+        targetPrNumber: null,
+        reportedPrUrl: null,
+        costUsd: 0,
+        startedAt: null,
+        updatedAt: new Date(0).toISOString(),
+        events,
+      };
+    }
+    return {
+      cardId: String(row["card_id"]),
+      status: String(row["status"]) as ExecutionStatus,
+      mode: row["mode"] ? (String(row["mode"]) as ExecutionMode) : null,
+      stepId: row["step_id"] ? String(row["step_id"]) : null,
+      attempt: Number(row["attempt"] ?? 0),
+      summary: row["summary"] ? String(row["summary"]) : null,
+      planMarkdown: row["plan_markdown"] ? String(row["plan_markdown"]) : null,
+      planRevision: Number(row["plan_revision"] ?? 0),
+      approvedPlanRevision:
+        typeof row["approved_plan_revision"] === "number" ? row["approved_plan_revision"] : null,
+      activeThreadId: row["active_thread_id"] ? String(row["active_thread_id"]) : null,
+      activeThreadUrl: row["active_thread_url"] ? String(row["active_thread_url"]) : null,
+      worktreePath: row["worktree_path"] ? String(row["worktree_path"]) : null,
+      branchName: row["branch_name"] ? String(row["branch_name"]) : null,
+      baseSha: row["base_sha"] ? String(row["base_sha"]) : null,
+      targetPrId: row["target_pr_id"] ? String(row["target_pr_id"]) : null,
+      targetPrNumber: typeof row["target_pr_number"] === "number" ? row["target_pr_number"] : null,
+      reportedPrUrl: row["reported_pr_url"] ? String(row["reported_pr_url"]) : null,
+      costUsd: Number(row["cost_usd"] ?? 0),
+      startedAt: row["started_at"] ? String(row["started_at"]) : null,
+      updatedAt: String(row["updated_at"]),
+      events,
+    };
+  }
+
+  /**
+   * Atomically claim a card into `starting` BEFORE worktree provisioning.
+   * Rejects if `starting`, `running`, `stopping`, or `orphaned` (must confirm stop first!).
+   * Clears stale `active_thread_id`, `active_thread_url`, and `reported_pr_url` so a Stop during
+   * startup can NEVER hit a previous attempt's thread!
+   */
+  claimStep(input: ClaimStepInput): ClaimedStep {
+    const now = new Date().toISOString();
+    const stepId = `step_${randomUUID().slice(0, 12)}`;
+    const stepToken = randomBytes(24).toString("base64url");
+    const tokenHash = sha256Hex(stepToken);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.db
+        .prepare(
+          `SELECT status, attempt, plan_markdown, plan_revision, approved_plan_revision
+           FROM card_execution WHERE card_id = ?`,
+        )
+        .get(input.cardId) as Record<string, unknown> | undefined;
+
+      const curStatus = existing ? String(existing["status"]) : "idle";
+      const label = input.cardLabel ?? input.cardId;
+      if (
+        curStatus === "starting" ||
+        curStatus === "running" ||
+        curStatus === "stopping" ||
+        curStatus === "orphaned"
+      ) {
+        throw new Error(
+          curStatus === "orphaned"
+            ? `${label} has an unconfirmed orphaned thread. Confirm stop before starting a new run.`
+            : `${label} already has an active step (${curStatus}).`,
+        );
+      }
+
+      const curPlanRev = Number(existing?.["plan_revision"] ?? 0);
+      let nextApprovedRev: number | null =
+        typeof existing?.["approved_plan_revision"] === "number"
+          ? existing["approved_plan_revision"]
+          : null;
+
+      if (input.requirePlanRevision !== undefined) {
+        const hasPlan = Boolean(existing?.["plan_markdown"]);
+        if (!hasPlan || curStatus !== "plan_ready" || curPlanRev !== input.requirePlanRevision) {
+          throw new Error(
+            `Cannot approve plan for ${input.cardId}: no matching proposed plan (expected revision ${input.requirePlanRevision}, found status=${curStatus} rev=${curPlanRev}).`,
+          );
+        }
+        nextApprovedRev = curPlanRev;
+      }
+
+      const nextAttempt = Number(existing?.["attempt"] ?? 0) + 1;
+
+      this.db
+        .prepare(
+          `INSERT INTO card_execution (
+            card_id, scope, status, mode, step_id, step_token_hash, attempt, summary,
+            plan_revision, approved_plan_revision,
+            active_thread_id, active_thread_url, reported_pr_url,
+            target_pr_id, target_pr_number, started_at, updated_at
+          ) VALUES (?, ?, 'starting', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)
+          ON CONFLICT(card_id) DO UPDATE SET
+            scope = excluded.scope,
+            status = 'starting',
+            mode = excluded.mode,
+            step_id = excluded.step_id,
+            step_token_hash = excluded.step_token_hash,
+            attempt = excluded.attempt,
+            summary = excluded.summary,
+            approved_plan_revision = excluded.approved_plan_revision,
+            active_thread_id = NULL,
+            active_thread_url = NULL,
+            reported_pr_url = NULL,
+            target_pr_id = excluded.target_pr_id,
+            target_pr_number = excluded.target_pr_number,
+            started_at = excluded.started_at,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.cardId,
+          input.scope,
+          input.mode,
+          stepId,
+          tokenHash,
+          nextAttempt,
+          `Starting ${input.mode} agent (attempt ${nextAttempt})…`,
+          curPlanRev,
+          nextApprovedRev,
+          input.targetPrId ?? null,
+          input.targetPrNumber ?? null,
+          now,
+          now,
+        );
+
+      if (input.requirePlanRevision !== undefined) {
+        this.appendEventInTx(input.cardId, "approved", `Approved plan revision #${curPlanRev}`);
+      }
+      this.appendEventInTx(input.cardId, "dispatched", `Dispatched ${input.mode} (attempt #${nextAttempt})`);
+      this.db.exec("COMMIT");
+      return { stepId, stepToken, attempt: nextAttempt };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /** Attach provisioned worktree metadata strictly to an active `starting` step. */
+  setStepWorktree(
+    cardId: string,
+    stepId: string,
+    wt: { readonly worktreePath: string; readonly branchName: string; readonly baseSha: string },
+  ): boolean {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE card_execution
+         SET worktree_path = ?, branch_name = ?, base_sha = ?, updated_at = ?
+         WHERE card_id = ? AND step_id = ? AND status = 'starting'`,
+      )
+      .run(wt.worktreePath, wt.branchName, wt.baseSha, now, cardId, stepId);
+    return Number(res.changes) > 0;
+  }
+
+  /**
+   * Conditional transition `starting -> running` after T3 thread launches.
+   * Returns `false` if Stop fired while launch was in flight (recording the late thread ID if still on the same step).
+   */
+  attachLaunchedThread(
+    cardId: string,
+    stepId: string,
+    threadId: string,
+    threadUrl: string | null,
+  ): boolean {
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare(`SELECT status, step_id, mode FROM card_execution WHERE card_id = ?`)
+        .get(cardId) as { status?: string; step_id?: string; mode?: string } | undefined;
+
+      if (!row || row.step_id !== stepId || row.status !== "starting") {
+        // Record late thread ID onto the same step so Stop/Orphan recovery never loses it!
+        if (row && row.step_id === stepId) {
+          this.db
+            .prepare(
+              `UPDATE card_execution
+               SET active_thread_id = ?, active_thread_url = ?, updated_at = ?
+               WHERE card_id = ? AND step_id = ?`,
+            )
+            .run(threadId, threadUrl, now, cardId, stepId);
+        }
+        this.db.exec("COMMIT");
+        return false;
+      }
+
+      this.db
+        .prepare(
+          `UPDATE card_execution
+           SET status = 'running',
+               active_thread_id = ?,
+               active_thread_url = ?,
+               summary = ?,
+               updated_at = ?
+           WHERE card_id = ? AND step_id = ? AND status = 'starting'`,
+        )
+        .run(threadId, threadUrl, `${row.mode ?? "agent"} running`, now, cardId, stepId);
+      this.db.exec("COMMIT");
+      return true;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /** If stopping a late-launched thread fails, quarantine that exact step as `orphaned` with its thread ID preserved. */
+  markOrphanedLateLaunch(
+    cardId: string,
+    stepId: string,
+    threadId: string,
+    threadUrl: string | null,
+    summary: string,
+  ): void {
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          `UPDATE card_execution
+           SET status = 'orphaned',
+               step_token_hash = NULL,
+               active_thread_id = ?,
+               active_thread_url = ?,
+               summary = ?,
+               updated_at = ?
+           WHERE card_id = ? AND step_id = ?`,
+        )
+        .run(threadId, threadUrl, summary, now, cardId, stepId);
+      this.appendEventInTx(cardId, "orphaned", summary);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  markLaunchFailed(cardId: string, stepId: string, sanitizedMessage: string): void {
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const res = this.db
+        .prepare(
+          `UPDATE card_execution
+           SET status = 'failed', step_token_hash = NULL, summary = ?, updated_at = ?
+           WHERE card_id = ? AND step_id = ? AND status = 'starting'`,
+        )
+        .run(sanitizedMessage, now, cardId, stepId);
+      if (Number(res.changes) > 0) {
+        this.appendEventInTx(cardId, "error", `Launch failed: ${sanitizedMessage}`);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /** Begin stopping: transitions step into `stopping`, revokes token, returns stepId + threadId. */
+  beginStop(
+    scope: string,
+    cardId: string,
+  ): { readonly stepId: string | null; readonly threadId: string | null; readonly previousStatus: ExecutionStatus } {
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare(`SELECT status, step_id, active_thread_id FROM card_execution WHERE card_id = ?`)
+        .get(cardId) as { status?: string; step_id?: string | null; active_thread_id?: string | null } | undefined;
+
+      const prev = (row?.status as ExecutionStatus | undefined) ?? "idle";
+      this.db
+        .prepare(
+          `INSERT INTO card_execution (card_id, scope, status, step_token_hash, summary, updated_at)
+           VALUES (?, ?, 'stopping', NULL, 'Stopping agent…', ?)
+           ON CONFLICT(card_id) DO UPDATE SET
+             status = 'stopping',
+             step_token_hash = NULL,
+             summary = 'Stopping agent…',
+             updated_at = excluded.updated_at`,
+        )
+        .run(cardId, scope, now);
+      this.db.exec("COMMIT");
+      return {
+        stepId: row?.step_id ?? null,
+        threadId: row?.active_thread_id ?? null,
+        previousStatus: prev,
+      };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /** Step-conditional completion of Stop so a stale stop can NEVER overwrite a newer attempt. */
+  finishStop(
+    cardId: string,
+    stepId: string | null,
+    finalStatus: "stopped" | "orphaned",
+    summary: string,
+  ): CardExecution {
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const res =
+        stepId !== null
+          ? this.db
+              .prepare(
+                `UPDATE card_execution
+                 SET status = ?, step_token_hash = NULL, summary = ?, updated_at = ?
+                 WHERE card_id = ? AND step_id = ? AND status = 'stopping'`,
+              )
+              .run(finalStatus, summary, now, cardId, stepId)
+          : this.db
+              .prepare(
+                `UPDATE card_execution
+                 SET status = ?, step_token_hash = NULL, summary = ?, updated_at = ?
+                 WHERE card_id = ? AND step_id IS NULL AND status = 'stopping'`,
+              )
+              .run(finalStatus, summary, now, cardId);
+      if (Number(res.changes) > 0) {
+        this.appendEventInTx(cardId, finalStatus === "orphaned" ? "orphaned" : "stopped", summary);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return this.getExecution(cardId);
+  }
+
+  /** Live thread reconciliation update (step-conditional). */
+  reconcileThreadStatus(
+    cardId: string,
+    stepId: string,
+    nextStatus: "needs_you" | "failed" | "stopped",
+    summary: string,
+  ): boolean {
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const keepToken = nextStatus === "needs_you";
+      const res = this.db
+        .prepare(
+          `UPDATE card_execution
+           SET status = ?,
+               step_token_hash = CASE WHEN ? = 1 THEN step_token_hash ELSE NULL END,
+               summary = ?,
+               updated_at = ?
+           WHERE card_id = ? AND step_id = ? AND status IN ('running', 'needs_you')`,
+        )
+        .run(nextStatus, keepToken ? 1 : 0, summary, now, cardId, stepId);
+      if (Number(res.changes) > 0) {
+        this.appendEventInTx(
+          cardId,
+          nextStatus === "failed" ? "error" : nextStatus === "stopped" ? "stopped" : "status_report",
+          summary,
+        );
+      }
+      this.db.exec("COMMIT");
+      return Number(res.changes) > 0;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /** Dismiss a non-active card (`stopped`/`failed`/`plan_ready`/`needs_you`) back to `idle` / Queue. */
+  dismissToQueue(cardId: string): CardExecution {
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare(`SELECT status FROM card_execution WHERE card_id = ?`)
+        .get(cardId) as { status?: string } | undefined;
+      const st = row?.status ?? "idle";
+      if (st === "starting" || st === "running" || st === "stopping" || st === "orphaned") {
+        throw new Error(`Cannot return card to Queue while status is ${st}.`);
+      }
+      this.db
+        .prepare(
+          `UPDATE card_execution
+           SET status = 'idle',
+               step_token_hash = NULL,
+               summary = NULL,
+               reported_pr_url = NULL,
+               updated_at = ?
+           WHERE card_id = ?`,
+        )
+        .run(now, cardId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return this.getExecution(cardId);
+  }
+
+  clearWorktreeMetadata(cardId: string): CardExecution {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE card_execution
+         SET worktree_path = NULL, branch_name = NULL, base_sha = NULL,
+             status = CASE WHEN status IN ('stopped', 'failed') THEN 'idle' ELSE status END,
+             updated_at = ?
+         WHERE card_id = ?`,
+      )
+      .run(now, cardId);
+    return this.getExecution(cardId);
+  }
+
+  /** Verify a per-step capability token across `starting`, `running`, and `needs_you`. */
+  verifyStepToken(rawToken: string): VerifiedStepToken | null {
+    if (!rawToken || rawToken.length < 16) return null;
+    const candidateHash = sha256Hex(rawToken);
+    const rows = this.db
+      .prepare(
+        `SELECT card_id, step_id, mode, status, step_token_hash FROM card_execution
+         WHERE status IN ('starting', 'running', 'needs_you') AND step_token_hash IS NOT NULL`,
+      )
+      .all() as { card_id: string; step_id: string; mode: string; status: string; step_token_hash: string }[];
+
+    for (const row of rows) {
+      if (constantTimeHexEqual(candidateHash, row.step_token_hash)) {
+        return {
+          cardId: row.card_id,
+          stepId: row.step_id,
+          mode: (row.mode as ExecutionMode) || "build",
+          status: row.status as ExecutionStatus,
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Look up a prior completion receipt by `(rawToken, idempotencyKey)`.
+   * Caller MUST verify `receipt.payloadHash === incomingPayloadHash` and return ONLY `receipt.responseJson`!
+   */
+  findMatchingReceipt(rawToken: string, idempotencyKey: string): StoredReceipt | null {
+    if (!rawToken || rawToken.length < 16) return null;
+    const candidateHash = sha256Hex(rawToken);
+    const rows = this.db
+      .prepare(
+        `SELECT card_id, step_id, token_hash, reported_status, payload_hash, response_json
+         FROM step_receipts WHERE idempotency_key = ?`,
+      )
+      .all(idempotencyKey) as {
+      card_id: string;
+      step_id: string;
+      token_hash: string;
+      reported_status: string;
+      payload_hash: string;
+      response_json: string;
+    }[];
+    for (const row of rows) {
+      if (constantTimeHexEqual(candidateHash, row.token_hash)) {
+        return {
+          cardId: row.card_id,
+          stepId: row.step_id,
+          reportedStatus: row.reported_status,
+          payloadHash: row.payload_hash,
+          responseJson: row.response_json,
+        };
+      }
+    }
+    return null;
+  }
+
+  recordStepReport(input: {
+    readonly cardId: string;
+    readonly stepId: string;
+    readonly rawToken: string;
+    readonly idempotencyKey: string;
+    readonly payloadHash: string;
+    readonly responseJson: string;
+    readonly nextStatus: "plan_ready" | "needs_you" | "idle" | "failed";
+    readonly summary: string;
+    readonly planMarkdown?: string | null;
+    readonly prUrl?: string | null;
+  }): { readonly applied: boolean; readonly execution: CardExecution } {
+    const now = new Date().toISOString();
+    const tokenHash = sha256Hex(input.rawToken);
+    const nextTokenHash = input.nextStatus === "needs_you" ? tokenHash : null;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const dup = this.db
+        .prepare(`SELECT 1 as found FROM step_receipts WHERE step_id = ? AND idempotency_key = ?`)
+        .get(input.stepId, input.idempotencyKey) as { found?: number } | undefined;
+      if (dup?.found === 1) {
+        this.db.exec("COMMIT");
+        return { applied: false, execution: this.getExecution(input.cardId) };
+      }
+
+      const current = this.db
+        .prepare(`SELECT step_id, mode, status, plan_revision FROM card_execution WHERE card_id = ?`)
+        .get(input.cardId) as { step_id?: string; mode?: string; status?: string; plan_revision?: number } | undefined;
+      if (
+        !current ||
+        current.step_id !== input.stepId ||
+        (current.status !== "starting" && current.status !== "running" && current.status !== "needs_you")
+      ) {
+        this.db.exec("COMMIT");
+        return { applied: false, execution: this.getExecution(input.cardId) };
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO step_receipts (step_id, idempotency_key, card_id, token_hash, reported_status, payload_hash, response_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.stepId,
+          input.idempotencyKey,
+          input.cardId,
+          tokenHash,
+          input.nextStatus,
+          input.payloadHash,
+          input.responseJson,
+          now,
+        );
+
+      // STRICT INVARIANT: ONLY a `plan` step reporting `plan_ready` may mutate `plan_markdown`!
+      const allowPlanMutation =
+        current.mode === "plan" && input.nextStatus === "plan_ready" && Boolean(input.planMarkdown?.trim());
+      const nextPlanRev = allowPlanMutation
+        ? Number(current.plan_revision ?? 0) + 1
+        : Number(current.plan_revision ?? 0);
+
+      this.db
+        .prepare(
+          `UPDATE card_execution
+           SET status = ?,
+               step_token_hash = ?,
+               summary = ?,
+               plan_markdown = CASE WHEN ? = 1 THEN ? ELSE plan_markdown END,
+               plan_revision = ?,
+               approved_plan_revision = CASE WHEN ? = 1 THEN NULL ELSE approved_plan_revision END,
+               reported_pr_url = COALESCE(?, reported_pr_url),
+               updated_at = ?
+           WHERE card_id = ? AND step_id = ?`,
+        )
+        .run(
+          input.nextStatus,
+          nextTokenHash,
+          input.summary,
+          allowPlanMutation ? 1 : 0,
+          allowPlanMutation ? (input.planMarkdown ?? null) : null,
+          nextPlanRev,
+          allowPlanMutation ? 1 : 0,
+          input.prUrl ?? null,
+          now,
+          input.cardId,
+          input.stepId,
+        );
+
+      this.appendEventInTx(input.cardId, "status_report", `[${input.nextStatus}] ${input.summary}`);
+      this.db.exec("COMMIT");
+      return { applied: true, execution: this.getExecution(input.cardId) };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  private appendEventInTx(cardId: string, kind: ExecutionEvent["kind"], summary: string): void {
+    this.db
+      .prepare(`INSERT INTO execution_events (id, card_id, at, kind, summary) VALUES (?, ?, ?, ?, ?)`)
+      .run(randomUUID(), cardId, new Date().toISOString(), kind, summary);
+  }
+
+  private getEvents(cardId: string): readonly ExecutionEvent[] {
+    return this.db
+      .prepare(`SELECT id, at, kind, summary FROM execution_events WHERE card_id = ? ORDER BY at DESC LIMIT 30`)
+      .all(cardId) as { id: string; at: string; kind: ExecutionEvent["kind"]; summary: string }[];
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

@@ -1,0 +1,139 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { deriveCardLane } from "../src/domain/stages.ts";
+import { RuntimeStore } from "../src/runtime/RuntimeStore.ts";
+import { GitHubTrackerAdapter } from "../src/tracker/GitHubTrackerAdapter.ts";
+
+describe("GitHubTrackerAdapter v1 correctness, isolation & pinning", () => {
+  it("distinguishes closing PRs, isolates pinned active cards by repo, and preserves fresher dependencies across concurrent sync", async () => {
+    const runtime = new RuntimeStore(":memory:");
+    let syncCount = 0;
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+
+      if (url.endsWith("/graphql") && bodyStr.includes("openIssues:")) {
+        // Ensure includeClosedPrs: true is passed so historical merged closing PRs are returned
+        assert.match(bodyStr, /includeClosedPrs:\s*true/);
+        syncCount++;
+        const nodes =
+          syncCount === 1
+            ? [
+                {
+                  id: "I_issue7",
+                  number: 7,
+                  title: "Open issue mentioned by unrelated merged PR",
+                  body: "Still open!",
+                  state: "OPEN",
+                  url: "https://github.com/acme/app/issues/7",
+                  createdAt: "2026-12-10T00:00:00Z",
+                  updatedAt: "2026-12-12T00:00:00Z",
+                  repository: { nameWithOwner: "acme/app" },
+                  labels: { nodes: [] },
+                  assignees: { nodes: [{ login: "jason" }] },
+                  closedByPullRequestsReferences: { nodes: [] },
+                  timelineItems: {
+                    nodes: [
+                      {
+                        source: {
+                          id: "PR_mention_99",
+                          number: 99,
+                          url: "https://github.com/acme/app/pull/99",
+                          title: "chore: mentions #7 in passing",
+                          state: "MERGED",
+                          isDraft: false,
+                          headRefName: "chore/unrelated",
+                          headRefOid: "aaa",
+                          repository: { nameWithOwner: "acme/app" },
+                          reviewDecision: "APPROVED",
+                          mergeable: "MERGEABLE",
+                          commits: { nodes: [] },
+                        },
+                      },
+                    ],
+                  },
+                },
+              ]
+            : [];
+
+        return new Response(
+          JSON.stringify({
+            data: {
+              viewer: { login: "jason" },
+              rateLimit: { remaining: 4990, resetAt: "2026-12-12T18:00:00Z" },
+              repository: {
+                id: "R_repo123",
+                openIssues: { nodes },
+                closedIssues: { nodes: [] },
+              },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url.endsWith("/graphql") && bodyStr.includes("nodes(ids:")) {
+        // Return a node from a DIFFERENT repository -> MUST be rejected!
+        return new Response(
+          JSON.stringify({
+            data: {
+              nodes: [
+                {
+                  id: "I_foreign",
+                  number: 1,
+                  title: "Foreign repo issue",
+                  body: "",
+                  state: "OPEN",
+                  url: "https://github.com/other/repo/issues/1",
+                  createdAt: "2026-12-10T00:00:00Z",
+                  updatedAt: "2026-12-12T00:00:00Z",
+                  repository: { nameWithOwner: "other/repo" },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url.includes("/dependencies/blocked_by")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    try {
+      const adapter = new GitHubTrackerAdapter({
+        owner: "acme",
+        repo: "app",
+        token: "gho_test",
+        runtimeStore: runtime,
+        fetchImpl: fakeFetch,
+      });
+
+      // Plant an active card in ANOTHER scope -> must NEVER leak into acme/app!
+      runtime.claimStep({ scope: "other/repo", cardId: "I_foreign", mode: "build" });
+
+      await adapter.sync();
+      const issue = await adapter.getIssue("I_issue7");
+      assert.ok(issue);
+      assert.equal(issue.pullRequests[0]?.isClosingPr, false);
+      assert.notEqual(deriveCardLane(issue, runtime.getExecution(issue.id)), "done");
+      assert.equal(await adapter.getIssue("I_foreign"), null);
+
+      // Mark #7 active in acme/app -> second sync preserves #7 and still rejects foreign repo
+      runtime.claimStep({ scope: "acme/app", cardId: "I_issue7", mode: "build" });
+      await adapter.sync();
+      assert.ok(await adapter.getIssue("I_issue7"));
+      assert.equal(await adapter.getIssue("I_foreign"), null);
+
+      // Dependency HTTP 403 -> fail CLOSED and persisted into SQLite
+      const verified = await adapter.verifyDependencies("I_issue7");
+      assert.equal(verified?.dependencyStatus, "unknown");
+      assert.equal(runtime.loadSnapshot("acme/app")[0]?.dependencyStatus, "unknown");
+    } finally {
+      runtime.close();
+    }
+  });
+});

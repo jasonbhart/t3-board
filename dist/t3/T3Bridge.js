@@ -1,0 +1,812 @@
+import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+const ORCHESTRATION_PROTOCOL_VERSION = "2";
+const ORCHESTRATION_PROTOCOL_HEADER = "x-t3-orchestration-protocol";
+const DEFAULT_T3_SCOPES = "orchestration:read orchestration:operate settings:write";
+export function defaultAuthPath() {
+    const base = process.platform === "win32"
+        ? (process.env["APPDATA"] ?? join(homedir(), "AppData", "Roaming"))
+        : (process.env["XDG_CONFIG_HOME"] ?? join(homedir(), ".config"));
+    return join(base, "t3-board", "auth.json");
+}
+export function loadPairingCredential(path = defaultAuthPath()) {
+    if (!existsSync(path))
+        return null;
+    try {
+        return JSON.parse(readFileSync(path, "utf8"));
+    }
+    catch {
+        return null;
+    }
+}
+export function savePairingCredential(cred, path = defaultAuthPath()) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(cred, null, 2), { encoding: "utf8", mode: 0o600 });
+    try {
+        chmodSync(path, 0o600);
+    }
+    catch {
+        // Windows ignores POSIX chmod
+    }
+}
+/**
+ * RFC 8693 OAuth token exchange matching T3 Code v0.1.16 (`POST /oauth/token`, `application/x-www-form-urlencoded`).
+ */
+export async function pairWithT3Code(pairUrlOrToken, explicitServerUrl, options) {
+    const fetchImpl = options?.fetchImpl ?? fetch;
+    let serverUrl = explicitServerUrl ?? "http://127.0.0.1:3773";
+    let token = pairUrlOrToken.trim();
+    if (token.startsWith("http://") || token.startsWith("https://")) {
+        const parsed = new URL(token);
+        serverUrl = `${parsed.protocol}//${parsed.host}`;
+        const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ""));
+        token = hashParams.get("token") ?? parsed.searchParams.get("token") ?? "";
+    }
+    if (!token) {
+        throw new Error("Pairing token not found. Pass a full T3 Code pairing URL (`.../pair#token=...`).");
+    }
+    const descRes = await fetchImpl(`${serverUrl}/.well-known/t3/environment`);
+    if (!descRes.ok) {
+        throw new Error(`T3 Code server unreachable at ${serverUrl} (${descRes.status})`);
+    }
+    const desc = (await descRes.json());
+    const form = new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+        subject_token: token,
+        subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
+        requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
+        scope: DEFAULT_T3_SCOPES,
+        client_label: "t3-board",
+        client_device_type: "desktop",
+        client_os: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "darwin" : "linux",
+    });
+    const tokenRes = await fetchImpl(`${serverUrl}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+    });
+    if (!tokenRes.ok) {
+        throw new Error(`T3 Code token exchange failed (${tokenRes.status}).`);
+    }
+    const exchanged = (await tokenRes.json());
+    const accessToken = exchanged.access_token ?? exchanged.accessToken;
+    if (!accessToken) {
+        throw new Error("T3 Code token exchange did not return an access token.");
+    }
+    const nowMs = Date.now();
+    const expiresAt = typeof exchanged.expires_in === "number" && exchanged.expires_in > 0
+        ? new Date(nowMs + exchanged.expires_in * 1000).toISOString()
+        : undefined;
+    const cred = {
+        serverUrl,
+        accessToken,
+        environmentLabel: desc.label,
+        serverVersion: desc.serverVersion,
+        scope: exchanged.scope ?? DEFAULT_T3_SCOPES,
+        ...(expiresAt ? { expiresAt } : {}),
+        pairedAt: new Date(nowMs).toISOString(),
+    };
+    savePairingCredential(cred, options?.authPath);
+    return cred;
+}
+/**
+ * Silently rotate an existing T3 Code access token before expiry via RFC 8693 self-exchange
+ * (`subject_token_type: urn:ietf:params:oauth:token-type:access_token`).
+ */
+export async function refreshPairingCredential(cred, options) {
+    const fetchImpl = options?.fetchImpl ?? fetch;
+    const form = new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+        subject_token: cred.accessToken,
+        subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
+        requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
+        scope: cred.scope ?? DEFAULT_T3_SCOPES,
+        client_label: "t3-board",
+        client_device_type: "desktop",
+        client_os: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "darwin" : "linux",
+    });
+    const tokenRes = await fetchImpl(`${cred.serverUrl}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+    });
+    if (!tokenRes.ok) {
+        throw new Error(`T3 Code token refresh failed (${tokenRes.status}).`);
+    }
+    const exchanged = (await tokenRes.json());
+    const accessToken = exchanged.access_token ?? exchanged.accessToken;
+    if (!accessToken) {
+        throw new Error("T3 Code token refresh did not return an access token.");
+    }
+    const nowMs = Date.now();
+    const expiresAt = typeof exchanged.expires_in === "number" && exchanged.expires_in > 0
+        ? new Date(nowMs + exchanged.expires_in * 1000).toISOString()
+        : cred.expiresAt;
+    const rotated = {
+        ...cred,
+        accessToken,
+        scope: exchanged.scope ?? cred.scope,
+        ...(expiresAt ? { expiresAt } : {}),
+        pairedAt: new Date(nowMs).toISOString(),
+    };
+    savePairingCredential(rotated, options?.authPath);
+    return rotated;
+}
+/** Extract a T3 pairing URL (`http(s)://.../pair#token=...` or `?token=...`) from `t3 pair` CLI output. */
+export function extractPairingUrlFromCliOutput(output) {
+    // Strip ANSI escape codes first
+    const clean = output.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "");
+    const m = /https?:\/\/[^\s"'<>]+(?:#[^\s"'<>]*token=|[^\s"'<>]*[?&]token=)[^\s"'<>]+/i.exec(clean);
+    return m?.[0] ?? null;
+}
+/**
+ * Zero-copy-paste local auto-pairing via the official `t3 pair` CLI command
+ * (`shell: false`, least-privilege `orchestration:read` + `orchestration:operate` scopes).
+ */
+export async function autoPairWithLocalT3Code(options) {
+    const cliOut = options?.runPairCli
+        ? await options.runPairCli()
+        : await runOfficialT3PairCli();
+    const pairUrl = extractPairingUrlFromCliOutput(cliOut);
+    if (!pairUrl) {
+        throw new Error("Could not extract a pairing URL from `t3 pair` output. Make sure T3 Code Desktop is running.");
+    }
+    return pairWithT3Code(pairUrl, undefined, {
+        fetchImpl: options?.fetchImpl,
+        authPath: options?.authPath,
+    });
+}
+async function runOfficialT3PairCli() {
+    const cliArgs = [
+        "pair",
+        "--scope",
+        "orchestration:read",
+        "--scope",
+        "orchestration:operate",
+        "--scope",
+        "settings:write",
+        "--label",
+        "T3 Board",
+    ];
+    const launcher = resolveT3CliLauncher();
+    if (!launcher) {
+        throw new Error("Could not locate the `t3` CLI executable. Ensure T3 Code is installed.");
+    }
+    const command = launcher.command;
+    const fullArgs = [...launcher.prefixArgs, ...cliArgs];
+    const env = launcher.env;
+    return new Promise((resolveOut, rejectOut) => {
+        const child = spawn(command, fullArgs, {
+            stdio: ["ignore", "pipe", "pipe"],
+            shell: false,
+            env,
+        });
+        let out = "";
+        child.stdout.on("data", (d) => { out += String(d); });
+        child.stderr.resume();
+        child.on("error", () => rejectOut(new Error("Failed to launch `t3 pair` CLI.")));
+        child.on("close", (code) => {
+            if (code !== 0) {
+                rejectOut(new Error(`\`t3 pair\` exited with status code ${code ?? "unknown"}.`));
+            }
+            else {
+                resolveOut(out);
+            }
+        });
+    });
+}
+export function normalizeFsPath(p) {
+    let abs = resolve(p);
+    if (existsSync(abs)) {
+        try {
+            abs = realpathSync(abs);
+        }
+        catch {
+            // Keep resolved path if realpath fails
+        }
+    }
+    return process.platform === "win32" ? abs.toLowerCase() : abs;
+}
+/**
+ * Resolve the `t3` CLI across Windows, WSL, macOS, and remote Linux (even in non-login shells
+ * where `~/.t3/bin`, `~/.local/bin`, or `/opt/homebrew/bin` may not be in PATH).
+ */
+export function resolvePosixT3Executable() {
+    const envPath = process.env["T3CODE_CLI_PATH"];
+    if (envPath && existsSync(envPath))
+        return envPath;
+    const knownLocations = [
+        join(homedir(), ".t3", "bin", "t3"),
+        join(homedir(), ".local", "bin", "t3"),
+        "/opt/homebrew/bin/t3",
+        "/usr/local/bin/t3",
+    ];
+    for (const loc of knownLocations) {
+        if (existsSync(loc))
+            return loc;
+    }
+    try {
+        const found = execFileSync("which", ["t3"], {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        if (found)
+            return found;
+    }
+    catch {
+        // Fall through to PATH lookup
+    }
+    return "t3";
+}
+export function resolveT3CliLauncher() {
+    if (process.platform === "win32") {
+        return resolveWindowsT3Launcher();
+    }
+    return {
+        command: resolvePosixT3Executable(),
+        prefixArgs: [],
+        env: { ...process.env },
+    };
+}
+/**
+ * Resolve Windows `t3.cmd` wrapper into a direct executable + entrypoint (`shell: false`),
+ * eliminating `cmd.exe` shell metacharacter / `%VAR%` expansion on issue titles.
+ */
+export function resolveWindowsT3Launcher() {
+    if (process.platform !== "win32")
+        return null;
+    const candidates = [];
+    try {
+        const out = execFileSync("where.exe", ["t3"], {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "ignore"],
+        });
+        for (const line of out.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (trimmed)
+                candidates.push(trimmed);
+        }
+    }
+    catch {
+        // Fallback to standard desktop install location
+    }
+    const defaultCmd = join(homedir(), ".t3", "bin", "t3.cmd");
+    if (existsSync(defaultCmd))
+        candidates.push(defaultCmd);
+    for (const cmdPath of candidates) {
+        if (!cmdPath.toLowerCase().endsWith(".cmd") && !cmdPath.toLowerCase().endsWith(".bat")) {
+            return { command: cmdPath, prefixArgs: [], env: { ...process.env } };
+        }
+        if (!existsSync(cmdPath))
+            continue;
+        try {
+            const text = readFileSync(cmdPath, "utf8");
+            // Matches `"C:\...\T3 Code (Beta).exe" "C:\...\bin.mjs" %*`
+            const m = /^"([^"]+\.exe)"\s+"([^"]+\.m?js)"\s+%\*/im.exec(text);
+            if (m?.[1] && m[2] && existsSync(m[1])) {
+                return {
+                    command: m[1],
+                    prefixArgs: [m[2]],
+                    env: {
+                        ...process.env,
+                        T3CODE_CLI_PATH: cmdPath,
+                        T3CODE_HOME: process.env["T3CODE_HOME"] ?? join(homedir(), ".t3"),
+                        ELECTRON_RUN_AS_NODE: "1",
+                        T3CODE_DESKTOP_CLI_LAUNCHER: "1",
+                    },
+                };
+            }
+        }
+        catch {
+            // Try next candidate
+        }
+    }
+    return null;
+}
+/**
+ * Live T3 Code v0.1.16 bridge:
+ * 1. Paired mode (`auth.json` present):
+ *    - Resolves project + default model via `GET /api/orchestration/shell` (`x-t3-orchestration-protocol: 2`).
+ *    - Mints RPC ticket via `POST /api/auth/websocket-ticket` (`{ use: "rpc" }`) and connects to `/ws?ticket=...&orchestrationProtocol=2`.
+ *    - Dispatches `orchestration.launchThread` with `commandId`, `modelSelection`, `runtimeMode`, `interactionMode`,
+ *      `workspaceStrategy: { type: "existing_worktree", worktreePath, branch }`, and `initialMessage: { text, attachments: [] }`.
+ *    - Verifies `projection.thread.worktreePath` from the response (never trusts unverified paths).
+ *    - Interrupts threads via `orchestration.forceStopThread` and confirms `outcome` is `"killed"` or `"released"`.
+ *    - Polls thread status via `GET /api/orchestration/threads/:threadId` (`x-t3-orchestration-protocol: 2`).
+ * 2. Unpaired CLI fallback:
+ *    - Refuses worktree builds (cannot bind `existing_worktree` safely without pairing).
+ *    - Spawns the direct T3 binary with `shell: false` (zero `cmd.exe` expansion!) and passes prompt via stdin (`-`).
+ */
+const REFRESH_SKEW_MS = 5 * 60 * 1000;
+export class LiveT3Bridge {
+    explicitCred;
+    authPath;
+    fetchImpl;
+    defaultModelSelection;
+    autoPairEnabled;
+    runPairCli;
+    authRefreshInFlight = null;
+    constructor(options) {
+        this.explicitCred = options?.credential;
+        this.authPath = options?.authPath ?? defaultAuthPath();
+        this.fetchImpl = options?.fetchImpl ?? fetch;
+        this.defaultModelSelection = options?.defaultModelSelection;
+        this.autoPairEnabled = options?.autoPair ?? options?.credential === undefined;
+        this.runPairCli = options?.runPairCli;
+    }
+    getCred() {
+        if (this.explicitCred !== undefined)
+            return this.explicitCred;
+        return loadPairingCredential(this.authPath);
+    }
+    isNearExpiry(cred) {
+        if (!cred.expiresAt)
+            return false;
+        const expMs = Date.parse(cred.expiresAt);
+        return Number.isFinite(expMs) && expMs - Date.now() <= REFRESH_SKEW_MS;
+    }
+    hasRequiredScopes(cred) {
+        if (!cred.scope)
+            return false;
+        const granted = new Set(cred.scope.split(/\s+/).filter(Boolean));
+        return DEFAULT_T3_SCOPES.split(" ").every((s) => granted.has(s));
+    }
+    /**
+     * Ensure we hold a valid, non-expired T3 Code Bearer token with all required scopes:
+     * 1. Rotates silently via `/oauth/token` if near expiry.
+     * 2. Auto-pairs via the official local `t3 pair` CLI if missing, expired, or missing scopes.
+     */
+    async ensureValidCredential(forceRefresh = false) {
+        if (this.explicitCred !== undefined)
+            return this.explicitCred;
+        const current = loadPairingCredential(this.authPath);
+        const needsScopeUpgrade = current !== null && !this.hasRequiredScopes(current);
+        if (current && !forceRefresh && !needsScopeUpgrade && !this.isNearExpiry(current)) {
+            return current;
+        }
+        if (this.authRefreshInFlight)
+            return this.authRefreshInFlight;
+        this.authRefreshInFlight = (async () => {
+            try {
+                if (current && !needsScopeUpgrade) {
+                    try {
+                        return await refreshPairingCredential(current, {
+                            fetchImpl: this.fetchImpl,
+                            authPath: this.authPath,
+                        });
+                    }
+                    catch {
+                        // Fall through to local auto-pair if refresh failed (e.g. token expired while offline)
+                    }
+                }
+                if (!this.autoPairEnabled)
+                    return current;
+                try {
+                    return await autoPairWithLocalT3Code({
+                        fetchImpl: this.fetchImpl,
+                        authPath: this.authPath,
+                        runPairCli: this.runPairCli,
+                    });
+                }
+                catch {
+                    return current;
+                }
+            }
+            finally {
+                this.authRefreshInFlight = null;
+            }
+        })();
+        return this.authRefreshInFlight;
+    }
+    get mode() {
+        return this.getCred() ? "paired" : "cli";
+    }
+    get serverUrl() {
+        return this.getCred()?.serverUrl ?? null;
+    }
+    async launchThread(input) {
+        const cred = await this.ensureValidCredential();
+        if (cred) {
+            return this.launchViaWsRpc(cred, input);
+        }
+        if (input.worktreePath) {
+            throw new Error("Isolated worktree builds require T3 Code pairing (`t3-board pair`) so the thread binds explicitly to `existing_worktree`.");
+        }
+        return this.launchViaStdinCli(input);
+    }
+    async stopThread(threadId) {
+        const cred = await this.ensureValidCredential();
+        if (!cred) {
+            return {
+                stopped: false,
+                detail: "Not paired with T3 Code — cannot remotely interrupt the running thread. Stop it in T3 Code directly.",
+            };
+        }
+        try {
+            const res = (await this.callWsRpc(cred, "orchestration.forceStopThread", { threadId }));
+            const outcome = res?.outcome ?? "unknown";
+            if (outcome === "killed" || outcome === "released") {
+                return { stopped: true, outcome };
+            }
+            return {
+                stopped: false,
+                outcome,
+                detail: outcome === "shared"
+                    ? `Thread ${threadId} shares a runtime session with ${(res?.sharedWithThreadIds ?? []).join(", ")}; stop not confirmed.`
+                    : `Thread ${threadId} returned stop outcome "${outcome}"; interruption not yet confirmed.`,
+            };
+        }
+        catch (err) {
+            return {
+                stopped: false,
+                detail: `Failed to interrupt T3 thread ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+            };
+        }
+    }
+    async getThreadStatus(threadId) {
+        const cred = await this.ensureValidCredential();
+        if (!cred)
+            return "unknown";
+        try {
+            let res = await this.fetchImpl(`${cred.serverUrl}/api/orchestration/threads/${encodeURIComponent(threadId)}`, {
+                headers: {
+                    Authorization: `Bearer ${cred.accessToken}`,
+                    [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION,
+                },
+            });
+            if (res.status === 401) {
+                const refreshed = await this.ensureValidCredential(true);
+                if (!refreshed)
+                    return "unknown";
+                res = await this.fetchImpl(`${refreshed.serverUrl}/api/orchestration/threads/${encodeURIComponent(threadId)}`, {
+                    headers: {
+                        Authorization: `Bearer ${refreshed.accessToken}`,
+                        [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION,
+                    },
+                });
+            }
+            if (res.status === 404)
+                return "not_found";
+            if (!res.ok)
+                return "unknown";
+            const snap = (await res.json());
+            const proj = snap.projection;
+            if (!proj)
+                return "unknown";
+            if ((proj.runtimeRequests ?? []).some((r) => r.blocking !== false)) {
+                return "waiting_input";
+            }
+            const runs = proj.runs ?? [];
+            const latestRun = runs[runs.length - 1];
+            if (!latestRun?.status)
+                return "idle";
+            switch (latestRun.status) {
+                case "preparing":
+                case "queued":
+                case "starting":
+                case "running":
+                    return "running";
+                case "waiting":
+                    return "waiting_input";
+                case "failed":
+                    return "failed";
+                case "completed":
+                case "interrupted":
+                case "cancelled":
+                case "rolled_back":
+                    return "idle";
+                default:
+                    return "unknown";
+            }
+        }
+        catch {
+            return "unknown";
+        }
+    }
+    /** List all non-archived projects registered in the paired T3 Code instance. */
+    async listProjects() {
+        const cred = await this.ensureValidCredential();
+        if (!cred)
+            return [];
+        let res = await this.fetchImpl(`${cred.serverUrl}/api/orchestration/shell`, {
+            headers: {
+                Authorization: `Bearer ${cred.accessToken}`,
+                [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION,
+            },
+        });
+        if (res.status === 401) {
+            const refreshed = await this.ensureValidCredential(true);
+            if (!refreshed)
+                return [];
+            res = await this.fetchImpl(`${refreshed.serverUrl}/api/orchestration/shell`, {
+                headers: {
+                    Authorization: `Bearer ${refreshed.accessToken}`,
+                    [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION,
+                },
+            });
+        }
+        if (!res.ok) {
+            throw new Error(`Failed to fetch T3 Code projects (${res.status}).`);
+        }
+        const snap = (await res.json());
+        const out = [];
+        for (const p of snap.projects ?? []) {
+            if (!p.id || !p.workspaceRoot)
+                continue;
+            out.push({
+                id: p.id,
+                title: p.title ?? p.workspaceRoot,
+                workspaceRoot: p.workspaceRoot,
+                scripts: Array.isArray(p.scripts) ? p.scripts : [],
+                archived: Boolean(p.archivedAt),
+            });
+        }
+        return out;
+    }
+    /** Upsert a project script via T3 Code v0.1.16 `projects.mutate` (`project.update`). */
+    async upsertProjectScript(projectId, script, existingScripts) {
+        const cred = await this.ensureValidCredential();
+        if (!cred) {
+            throw new Error("Could not pair with T3 Code. Make sure T3 Code Desktop is running or run `t3-board pair <url>`.");
+        }
+        const filtered = existingScripts.filter((s) => s.id !== script.id && s.name !== script.name);
+        await this.callWsRpc(cred, "projects.mutate", {
+            type: "project.update",
+            commandId: `cmd-${randomUUID()}`,
+            projectId,
+            scripts: [...filtered, script],
+        });
+    }
+    /** Remove a script by ID via T3 Code v0.1.16 `projects.mutate` (`project.update`). */
+    async removeProjectScript(projectId, scriptId, existingScripts) {
+        const cred = await this.ensureValidCredential();
+        if (!cred) {
+            throw new Error("Could not pair with T3 Code. Make sure T3 Code Desktop is running or run `t3-board pair <url>`.");
+        }
+        const remaining = existingScripts.filter((s) => s.id !== scriptId);
+        if (remaining.length === existingScripts.length)
+            return;
+        await this.callWsRpc(cred, "projects.mutate", {
+            type: "project.update",
+            commandId: `cmd-${randomUUID()}`,
+            projectId,
+            scripts: remaining,
+        });
+    }
+    async resolveProject(cred, projectRoot) {
+        const res = await this.fetchImpl(`${cred.serverUrl}/api/orchestration/shell`, {
+            headers: {
+                Authorization: `Bearer ${cred.accessToken}`,
+                [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION,
+            },
+        });
+        if (!res.ok) {
+            throw new Error(`Failed to fetch T3 Code shell snapshot (${res.status}).`);
+        }
+        const snap = (await res.json());
+        const target = normalizeFsPath(projectRoot);
+        const match = (snap.projects ?? []).find((p) => p.workspaceRoot && normalizeFsPath(p.workspaceRoot) === target);
+        if (!match) {
+            throw new Error(`Project ${projectRoot} is not registered in T3 Code. Open it in T3 Code first.`);
+        }
+        let modelSelection = match.defaultModelSelection ?? this.defaultModelSelection ?? null;
+        if (!modelSelection) {
+            // Fallback: inspect server.getConfig for first ready provider + model
+            const cfg = (await this.callWsRpc(cred, "server.getConfig", {}).catch(() => null));
+            const readyProv = (cfg?.providers ?? []).find((p) => p.ready && p.instanceId && p.models?.[0]?.id);
+            if (readyProv?.instanceId && readyProv.models?.[0]?.id) {
+                modelSelection = { instanceId: readyProv.instanceId, model: readyProv.models[0].id };
+            }
+        }
+        if (!modelSelection) {
+            throw new Error(`Project ${projectRoot} has no default model selection configured in T3 Code. Select a default model in T3 Code first.`);
+        }
+        return { id: match.id, modelSelection };
+    }
+    async launchViaWsRpc(cred, input) {
+        const project = await this.resolveProject(cred, input.projectRoot);
+        const mode = input.mode ?? "build";
+        const payload = {
+            commandId: `cmd-${randomUUID()}`,
+            projectId: project.id,
+            title: input.title,
+            modelSelection: project.modelSelection,
+            runtimeMode: mode === "plan" ? "approval-required" : "auto-accept-edits",
+            interactionMode: mode === "plan" ? "plan" : "default",
+            workspaceStrategy: input.worktreePath
+                ? {
+                    type: "existing_worktree",
+                    worktreePath: input.worktreePath,
+                    ...(input.branchName ? { branch: input.branchName } : {}),
+                }
+                : { type: "root" },
+            initialMessage: {
+                text: input.prompt,
+                attachments: [],
+            },
+        };
+        const result = (await this.callWsRpc(cred, "orchestration.launchThread", payload));
+        const threadId = result?.threadId ?? result?.projection?.thread?.id;
+        if (!threadId) {
+            throw new Error("T3 Code RPC orchestration.launchThread did not return a threadId.");
+        }
+        // NEVER substitute `input.worktreePath` — return ONLY the path T3 Code confirmed in projection!
+        const verifiedWorktreePath = result?.projection?.thread?.worktreePath ?? null;
+        return {
+            threadId,
+            url: `${cred.serverUrl}/threads/${threadId}`,
+            verifiedWorktreePath,
+        };
+    }
+    async callWsRpc(cred, tag, payload) {
+        let activeCred = cred;
+        let ticketRes = await this.fetchImpl(`${activeCred.serverUrl}/api/auth/websocket-ticket`, {
+            method: "POST",
+            headers: {
+                Authorization: `Bearer ${activeCred.accessToken}`,
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ use: "rpc" }),
+        });
+        if (ticketRes.status === 401) {
+            const refreshed = await this.ensureValidCredential(true);
+            if (refreshed) {
+                activeCred = refreshed;
+                ticketRes = await this.fetchImpl(`${activeCred.serverUrl}/api/auth/websocket-ticket`, {
+                    method: "POST",
+                    headers: {
+                        Authorization: `Bearer ${activeCred.accessToken}`,
+                        "Content-Type": "application/json",
+                    },
+                    body: JSON.stringify({ use: "rpc" }),
+                });
+            }
+        }
+        if (!ticketRes.ok) {
+            throw new Error(`Failed to mint T3 WebSocket ticket (${ticketRes.status}).`);
+        }
+        const { ticket } = (await ticketRes.json());
+        if (!ticket)
+            throw new Error("T3 WebSocket ticket response missing ticket.");
+        const wsBase = activeCred.serverUrl.replace(/^http/i, "ws");
+        const wsUrl = `${wsBase}/ws?wsTicket=${encodeURIComponent(ticket)}&orchestrationProtocol=${ORCHESTRATION_PROTOCOL_VERSION}`;
+        return new Promise((resolvePromise, rejectPromise) => {
+            const ws = new WebSocket(wsUrl);
+            const reqId = randomUUID();
+            const timeout = setTimeout(() => {
+                ws.close();
+                rejectPromise(new Error(`T3 WS RPC ${tag} timed out.`));
+            }, 15_000);
+            ws.addEventListener("open", () => {
+                ws.send(JSON.stringify({ _tag: "Request", id: reqId, tag, payload, headers: [] }));
+            });
+            ws.addEventListener("message", (event) => {
+                try {
+                    const msg = JSON.parse(String(event.data));
+                    if ((msg.id ?? msg.requestId) !== reqId)
+                        return;
+                    clearTimeout(timeout);
+                    ws.close();
+                    if (msg.exit?._tag === "Success")
+                        return resolvePromise(msg.exit.value);
+                    if (msg.exit?._tag === "Failure") {
+                        const detail = msg.exit.cause ? `: ${JSON.stringify(msg.exit.cause).slice(0, 300)}` : "";
+                        return rejectPromise(new Error(`T3 WS RPC ${tag} failed${detail}`));
+                    }
+                    resolvePromise(msg.value ?? msg);
+                }
+                catch {
+                    // Ignore non-matching frames
+                }
+            });
+            ws.addEventListener("error", () => {
+                clearTimeout(timeout);
+                rejectPromise(new Error(`T3 WebSocket connection failed for ${tag}.`));
+            });
+        });
+    }
+    /**
+     * Direct-exec stdin CLI fallback (`shell: false`, zero `cmd.exe` expansion, sanitized errors).
+     */
+    async launchViaStdinCli(input) {
+        const cliArgs = ["thread", "start", input.projectRoot, "-", "--title", input.title, "--json"];
+        const launcher = resolveT3CliLauncher();
+        if (!launcher) {
+            throw new Error("Could not locate T3 Code executable. Pair with T3 Code (`t3-board pair`) instead.");
+        }
+        const command = launcher.command;
+        const fullArgs = [...launcher.prefixArgs, ...cliArgs];
+        const env = launcher.env;
+        const stdout = await new Promise((resolveOut, rejectOut) => {
+            const child = spawn(command, fullArgs, {
+                stdio: ["pipe", "pipe", "pipe"],
+                shell: false,
+                env,
+            });
+            let out = "";
+            child.stdout.on("data", (d) => { out += String(d); });
+            child.stderr.resume(); // Drain stderr without forwarding potentially sensitive subprocess text
+            child.on("error", () => rejectOut(new Error("Failed to start T3 CLI executable.")));
+            child.on("close", (code) => {
+                if (code !== 0) {
+                    rejectOut(new Error(`T3 CLI exited with status code ${code ?? "unknown"}.`));
+                }
+                else {
+                    resolveOut(out);
+                }
+            });
+            child.stdin.write(input.prompt, "utf8");
+            child.stdin.end();
+        });
+        const parsed = JSON.parse(stdout);
+        const threadId = parsed.threadId ?? parsed.id;
+        if (!threadId)
+            throw new Error("T3 CLI did not return a threadId.");
+        return {
+            threadId,
+            url: parsed.url ?? null,
+            verifiedWorktreePath: null,
+        };
+    }
+}
+/** Deterministic in-memory bridge for demo mode and automated tests. */
+export class MockT3Bridge {
+    mode = "mock";
+    serverUrl = "http://127.0.0.1:3773";
+    launchedThreads = [];
+    stoppedThreadIds = [];
+    failNextLaunchWith = null;
+    failNextStopWith = null;
+    omitVerifiedWorktree = false;
+    launchDelayMs = 0;
+    threadStatuses = new Map();
+    mockProjects = [];
+    mutatedScripts = [];
+    async listProjects() {
+        return this.mockProjects;
+    }
+    async upsertProjectScript(projectId, script, existingScripts) {
+        const next = [...existingScripts.filter((s) => s.id !== script.id && s.name !== script.name), script];
+        this.mutatedScripts.push({ projectId, scripts: next });
+        this.mockProjects = this.mockProjects.map((p) => (p.id === projectId ? { ...p, scripts: next } : p));
+    }
+    async removeProjectScript(projectId, scriptId, existingScripts) {
+        const next = existingScripts.filter((s) => s.id !== scriptId);
+        this.mutatedScripts.push({ projectId, scripts: next });
+        this.mockProjects = this.mockProjects.map((p) => (p.id === projectId ? { ...p, scripts: next } : p));
+    }
+    async launchThread(input) {
+        if (this.launchDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, this.launchDelayMs));
+        }
+        if (this.failNextLaunchWith) {
+            const msg = this.failNextLaunchWith;
+            this.failNextLaunchWith = null;
+            throw new Error(msg);
+        }
+        const threadId = `thr_${randomUUID().slice(0, 8)}`;
+        this.launchedThreads.push({ ...input, threadId });
+        this.threadStatuses.set(threadId, "running");
+        return {
+            threadId,
+            url: `${this.serverUrl}/threads/${threadId}`,
+            verifiedWorktreePath: this.omitVerifiedWorktree ? null : input.worktreePath,
+        };
+    }
+    async stopThread(threadId) {
+        if (this.failNextStopWith) {
+            const detail = this.failNextStopWith;
+            this.failNextStopWith = null;
+            return { stopped: false, outcome: "releasing", detail };
+        }
+        this.stoppedThreadIds.push(threadId);
+        this.threadStatuses.set(threadId, "idle");
+        return { stopped: true, outcome: "killed" };
+    }
+    async getThreadStatus(threadId) {
+        return this.threadStatuses.get(threadId) ?? "running";
+    }
+}

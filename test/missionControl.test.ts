@@ -1,0 +1,280 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { describe, it } from "node:test";
+import { MissionControl } from "../src/runtime/MissionControl.ts";
+import { RuntimeStore } from "../src/runtime/RuntimeStore.ts";
+import { GitWorktreeProvisioner, MockWorktreeProvisioner } from "../src/runtime/WorktreeManager.ts";
+import { MockT3Bridge } from "../src/t3/T3Bridge.ts";
+import { MemoryTrackerAdapter } from "../src/tracker/MemoryTrackerAdapter.ts";
+
+describe("MissionControl v1 hardened lifecycle & invariants", () => {
+  it("prevents double-launch, claims before provisioning, catches late launch + failed stop as orphaned, and reconciles threads", async () => {
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    const bridge = new MockT3Bridge();
+    const worktrees = new MockWorktreeProvisioner();
+    const control = new MissionControl({
+      tracker,
+      runtime,
+      bridge,
+      worktrees,
+      projectDir: process.cwd(),
+    });
+
+    try {
+      const issue = await tracker.createIssue({ title: "Stop & race test", body: "Test" });
+
+      // Simulate slow launch interrupted by Stop while in `starting`
+      bridge.launchDelayMs = 60;
+      const launchPromise = control.dispatch(issue.id, "build");
+      await new Promise((r) => setTimeout(r, 15));
+      // Second overlapping dispatch MUST reject BEFORE provisioning a second worktree!
+      const wtCountBefore = worktrees.provisioned.length;
+      await assert.rejects(() => control.dispatch(issue.id, "build"), /already has an active step/);
+      assert.equal(worktrees.provisioned.length, wtCountBefore);
+
+      const stoppedDuringStart = await control.stop(issue.id);
+      assert.equal(stoppedDuringStart.execution.status, "stopped");
+      await assert.rejects(() => launchPromise, /cancelled before startup completed/);
+
+      // Late thread was immediately interrupted and NEVER overwrote `stopped`
+      assert.equal(bridge.stoppedThreadIds.length, 1);
+      const afterRace = await control.getCard(issue.id);
+      assert.equal(afterRace?.execution.status, "stopped");
+      assert.equal(afterRace?.lane, "in_progress");
+
+      // Late launch where late interruption FAILS -> quarantined as `orphaned` WITH late threadId preserved!
+      bridge.launchDelayMs = 60;
+      bridge.failNextStopWith = "Late stop unconfirmed";
+      const lateOrphanLaunch = control.dispatch(issue.id, "build");
+      await new Promise((r) => setTimeout(r, 15));
+      await control.stop(issue.id);
+      await assert.rejects(() => lateOrphanLaunch, /cancelled before startup completed/);
+      const lateOrphan = await control.getCard(issue.id);
+      assert.equal(lateOrphan?.execution.status, "orphaned");
+      assert.ok(lateOrphan?.execution.activeThreadId);
+
+      // Orphaned card refuses new dispatch AND refuses discardWorktree until stop is confirmed!
+      await assert.rejects(() => control.dispatch(issue.id, "build"), /orphaned thread/);
+      await assert.rejects(() => control.discardWorktree(issue.id), /Confirm stop/);
+
+      // Retry Stop succeeds -> now card is `stopped` and can be dismissed to Queue!
+      const confirmedStop = await control.stop(issue.id);
+      assert.equal(confirmedStop.execution.status, "stopped");
+      const dismissed = await control.dismissCard(issue.id);
+      assert.equal(dismissed.execution.status, "idle");
+      assert.equal(dismissed.lane, "queue");
+
+      // Unverified worktree path from T3 Bridge -> fails closed and interrupts the thread!
+      bridge.launchDelayMs = 0;
+      bridge.omitVerifiedWorktree = true;
+      await assert.rejects(() => control.dispatch(issue.id, "build"), /did not confirm isolated worktree/);
+      bridge.omitVerifiedWorktree = false;
+
+      // Live thread reconciliation: running thread transitions to `waiting_input` -> `needs_you`, then `idle` -> `stopped`
+      const runRes = await control.dispatch(issue.id, "build");
+      const threadId = runRes.card.execution.activeThreadId!;
+      bridge.threadStatuses.set(threadId, "waiting_input");
+      await control.syncNow();
+      assert.equal((await control.getCard(issue.id))?.execution.status, "needs_you");
+
+      // Scoped startup crash recovery ONLY affects matching scope
+      const otherScopeId = "other:repo#1";
+      runtime.claimStep({ scope: "other/repo", cardId: otherScopeId, mode: "plan" });
+      const recovered = runtime.reconcileAfterRestart(tracker.scope);
+      assert.deepEqual(recovered, []);
+      assert.equal(runtime.getExecution(otherScopeId).status, "starting");
+    } finally {
+      runtime.close();
+    }
+  });
+
+  it("enforces immutable approved plans, payload-checked MCP receipts, and Queue/Done drag-and-drop semantics", async () => {
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    const bridge = new MockT3Bridge();
+    const worktrees = new MockWorktreeProvisioner();
+    const control = new MissionControl({
+      tracker,
+      runtime,
+      bridge,
+      worktrees,
+      projectDir: process.cwd(),
+    });
+
+    try {
+      const issue1 = await tracker.createIssue({ title: "Approval & receipt test", body: "Brief" });
+      const issue2 = await tracker.createIssue({ title: "Second queue card", body: "Brief 2" });
+
+      // Queue reorder persists local priority ranks
+      await control.reorderQueue([issue2.id, issue1.id]);
+      const listed = await control.listCards();
+      assert.equal(listed.find((c) => c.id === issue2.id)?.priorityRank, 0);
+      assert.equal(listed.find((c) => c.id === issue1.id)?.priorityRank, 1);
+
+      // Cannot approve when no plan exists
+      await assert.rejects(() => control.approvePlanAndBuild(issue1.id), /no proposed plan/);
+
+      // Plan run -> needs_you -> plan_ready with SAME token
+      const { stepToken: planToken } = await control.dispatch(issue1.id, "plan");
+      await control.reportStatusFromAgent({
+        stepToken: planToken,
+        status: "needs_you",
+        summary: "Keep backward compat?",
+        idempotencyKey: "q-1",
+      });
+      const planned = await control.reportStatusFromAgent({
+        stepToken: planToken,
+        status: "plan_ready",
+        summary: "Plan ready",
+        idempotencyKey: "plan-1",
+        planMarkdown: "1. Original approved plan",
+      });
+      assert.equal(planned.applied, true);
+
+      // Exact retry of terminal report succeeds idempotently with immutable receipt
+      const replay = await control.reportStatusFromAgent({
+        stepToken: planToken,
+        status: "plan_ready",
+        summary: "Plan ready",
+        idempotencyKey: "plan-1",
+        planMarkdown: "1. Original approved plan",
+      });
+      assert.equal(replay.applied, false);
+      assert.equal(replay.replayed, true);
+      assert.equal(replay.summary, "Plan ready");
+
+      // Reusing same idempotencyKey with a DIFFERENT payload MUST reject!
+      await assert.rejects(
+        () =>
+          control.reportStatusFromAgent({
+            stepToken: planToken,
+            status: "failed",
+            summary: "Different payload",
+            idempotencyKey: "plan-1",
+          }),
+        /different report payload/,
+      );
+
+      // Stale planRevision approval MUST reject
+      await assert.rejects(
+        () => control.approvePlanAndBuild(issue1.id, { expectedPlanRevision: 99 }),
+        /Plan revision changed/,
+      );
+
+      // Approve exact revision #1 -> launches build with Approved Plan
+      await control.approvePlanAndBuild(issue1.id, { expectedPlanRevision: 1 });
+      const buildExec = runtime.getExecution(issue1.id);
+      assert.equal(buildExec.approvedPlanRevision, 1);
+
+      // A failed build supplying replacement `planMarkdown` MUST NOT overwrite the approved plan!
+      const buildToken = (await control.stop(issue1.id)) && (await control.dispatch(issue1.id, "build")).stepToken;
+      await control.reportStatusFromAgent({
+        stepToken: buildToken,
+        status: "failed",
+        summary: "Tests failed",
+        idempotencyKey: "fail-1",
+        planMarkdown: "MALICIOUS REPLACEMENT PLAN",
+      });
+      assert.equal(runtime.getExecution(issue1.id).planMarkdown, "1. Original approved plan");
+
+      // Drag to Done (close) + back to Queue (reopen)
+      const closed = await control.setIssueState(issue1.id, "closed");
+      assert.equal(closed.lane, "done");
+      const reopened = await control.setIssueState(issue1.id, "open");
+      assert.equal(reopened.state, "open");
+    } finally {
+      runtime.close();
+    }
+  });
+
+  it("requires a real open PR for Fix PR, checks out its headRef, and injects failing CI + review context", async () => {
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    const bridge = new MockT3Bridge();
+    const worktrees = new MockWorktreeProvisioner();
+    const control = new MissionControl({
+      tracker,
+      runtime,
+      bridge,
+      worktrees,
+      projectDir: process.cwd(),
+    });
+
+    try {
+      const issue = await tracker.createIssue({ title: "Fix PR test", body: "Brief" });
+      await assert.rejects(() => control.dispatch(issue.id, "fix"), /no matching open pull request/);
+
+      tracker.attachPullRequest(issue.id, {
+        id: "PR_55",
+        number: 55,
+        repository: tracker.scope,
+        url: "https://github.com/demo/t3-board/pull/55",
+        title: "fix: retry logic",
+        state: "open",
+        isDraft: false,
+        isClosingPr: true,
+        headRef: "feat/custom-pr-branch",
+        headSha: "1234567890abcdef",
+        checksState: "failing",
+        reviewState: "changes_requested",
+        mergeable: "mergeable",
+      });
+
+      const fixed = await control.dispatch(issue.id, "fix", {
+        targetPrId: "PR_55",
+        extraInstruction: "Focus on Windows test",
+      });
+      assert.equal(fixed.card.execution.branchName, "feat/custom-pr-branch");
+      assert.equal(fixed.card.execution.targetPrId, "PR_55");
+      assert.match(bridge.launchedThreads[0]!.prompt, /Target Pull Request to Fix \(#55\)/);
+      assert.match(bridge.launchedThreads[0]!.prompt, /windows-unit-tests \(FAILURE\)/);
+      assert.match(bridge.launchedThreads[0]!.prompt, /Focus on Windows test/);
+    } finally {
+      runtime.close();
+    }
+  });
+
+  it("provisions a real git worktree branched from default branch (not WIP HEAD) and refuses dirty branch switch", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "t3-board-wt-"));
+    const repoDir = join(tmp, "repo");
+    const wtBase = join(tmp, "worktrees");
+    try {
+      execFileSync("git", ["init", "-b", "main", repoDir]);
+      execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"]);
+      execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"]);
+      writeFileSync(join(repoDir, "README.md"), "# main\n", "utf8");
+      execFileSync("git", ["-C", repoDir, "add", "."]);
+      execFileSync("git", ["-C", repoDir, "commit", "-m", "main commit"]);
+      const mainSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+
+      execFileSync("git", ["-C", repoDir, "checkout", "-b", "wip/unrelated"]);
+      writeFileSync(join(repoDir, "wip.txt"), "wip\n", "utf8");
+      execFileSync("git", ["-C", repoDir, "add", "."]);
+      execFileSync("git", ["-C", repoDir, "commit", "-m", "wip commit"]);
+
+      const provisioner = new GitWorktreeProvisioner(wtBase);
+      const wt = await provisioner.provision({ repoDir, scope: "acme/repo", cardKey: "#42" });
+
+      assert.equal(isAbsolute(wt.worktreePath), true);
+      assert.equal(existsSync(wt.worktreePath), true);
+      assert.equal(wt.branchName, "t3-board/42");
+      assert.equal(wt.baseSha, mainSha);
+
+      // Dirty worktree refuses switching to another branch!
+      writeFileSync(join(wt.worktreePath, "dirty.txt"), "uncommitted\n", "utf8");
+      await assert.rejects(
+        () => provisioner.provision({ repoDir, scope: "acme/repo", cardKey: "#42", targetBranch: "main" }),
+        /uncommitted changes/,
+      );
+
+      await provisioner.remove(repoDir, wt.worktreePath);
+      assert.equal(existsSync(wt.worktreePath), false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

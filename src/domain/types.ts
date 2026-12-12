@@ -1,0 +1,132 @@
+import type { AttentionBucket, BoardLane } from "./stages.ts";
+
+export type TrackerKind = "github" | "memory";
+
+export type DependencyVerificationState = "verified" | "unknown";
+
+export interface IssueDependency {
+  readonly id: string;
+  readonly key: string;
+  readonly repository: string;
+  readonly title?: string;
+  readonly state: "open" | "closed" | "unknown";
+  readonly met: boolean;
+}
+
+export interface IssuePullRequest {
+  /** Globally unique PR node ID (prevents cross-repo `#number` collisions). */
+  readonly id: string;
+  readonly number: number;
+  readonly repository: string;
+  readonly url: string;
+  readonly title: string;
+  readonly state: "open" | "closed" | "merged";
+  readonly isDraft: boolean;
+  /** True only when GitHub marks this PR as closing the issue (`closedByPullRequestsReferences`). */
+  readonly isClosingPr: boolean;
+  readonly headRef: string | null;
+  readonly headSha: string | null;
+  readonly checksState: "pending" | "passing" | "failing" | "unknown";
+  readonly reviewState: "pending" | "approved" | "changes_requested" | "unknown";
+  readonly mergeable: "mergeable" | "conflicting" | "unknown";
+}
+
+export interface PrFixContext {
+  readonly prNumber: number;
+  readonly prUrl: string;
+  readonly headRef: string;
+  readonly headSha: string | null;
+  readonly failingChecks: readonly string[];
+  readonly reviewComments: readonly string[];
+  readonly mergeable: IssuePullRequest["mergeable"];
+}
+
+/**
+ * Read-only truth hydrated from the issue tracker (zero proprietary writes).
+ */
+export interface TrackerIssue {
+  readonly id: string;
+  readonly repoNodeId: string;
+  readonly number: number;
+  readonly key: string;
+  readonly tracker: TrackerKind;
+  readonly scope: string;
+  readonly url: string | null;
+  readonly title: string;
+  readonly body: string;
+  readonly state: "open" | "closed";
+  readonly labels: readonly string[];
+  readonly assignees: readonly string[];
+  readonly projectStatus: string | null;
+  readonly parentKey: string | null;
+  readonly subIssueProgress: { readonly completed: number; readonly total: number } | null;
+  readonly dependencyStatus: DependencyVerificationState;
+  readonly dependenciesCheckedAt: string | null;
+  readonly dependencies: readonly IssueDependency[];
+  readonly pullRequests: readonly IssuePullRequest[];
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export type ExecutionMode = "plan" | "build" | "fix";
+
+export type ExecutionStatus =
+  | "idle"
+  | "starting"
+  | "running"
+  | "stopping"
+  | "plan_ready"
+  | "needs_you"
+  | "failed"
+  | "stopped"
+  | "orphaned";
+
+export interface ExecutionEvent {
+  readonly id: string;
+  readonly at: string;
+  readonly kind: "dispatched" | "status_report" | "stopped" | "approved" | "error" | "orphaned";
+  readonly summary: string;
+}
+
+/**
+ * Local-only Mission Control execution state persisted in SQLite.
+ */
+export interface CardExecution {
+  readonly cardId: string;
+  readonly status: ExecutionStatus;
+  readonly mode: ExecutionMode | null;
+  readonly stepId: string | null;
+  readonly attempt: number;
+  readonly summary: string | null;
+  readonly planMarkdown: string | null;
+  readonly planRevision: number;
+  readonly approvedPlanRevision: number | null;
+  readonly activeThreadId: string | null;
+  readonly activeThreadUrl: string | null;
+  readonly worktreePath: string | null;
+  readonly branchName: string | null;
+  readonly baseSha: string | null;
+  readonly targetPrId: string | null;
+  readonly targetPrNumber: number | null;
+  readonly reportedPrUrl: string | null;
+  readonly costUsd: number;
+  readonly startedAt: string | null;
+  readonly updatedAt: string;
+  readonly events: readonly ExecutionEvent[];
+}
+
+export interface BoardCardView extends TrackerIssue {
+  readonly lane: BoardLane;
+  readonly attention: AttentionBucket;
+  readonly priorityRank: number | null;
+  readonly execution: CardExecution;
+}
+
+export interface SyncHealth {
+  readonly lastSyncedAt: string | null;
+  readonly lastError: string | null;
+  readonly rateLimitRemaining: number | null;
+  readonly rateLimitResetAt: string | null;
+  readonly issueCount: number;
+  readonly viewerLogin: string | null;
+}

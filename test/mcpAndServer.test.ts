@@ -1,0 +1,116 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { BoardMcpServer } from "../src/mcp/McpServer.ts";
+import { MissionControl } from "../src/runtime/MissionControl.ts";
+import { RuntimeStore } from "../src/runtime/RuntimeStore.ts";
+import { MockWorktreeProvisioner } from "../src/runtime/WorktreeManager.ts";
+import { BoardServer } from "../src/server/BoardServer.ts";
+import { MockT3Bridge } from "../src/t3/T3Bridge.ts";
+import { MemoryTrackerAdapter } from "../src/tracker/MemoryTrackerAdapter.ts";
+
+describe("BoardServer loopback auth + Streamable HTTP MCP + drag-and-drop API E2E", () => {
+  it("enforces loopback, port-scoped cookies, URL token paste, expired redirect, MCP compliance, and reorder/state routes", async () => {
+    const tracker = new MemoryTrackerAdapter({ seed: true });
+    const runtime = new RuntimeStore(":memory:");
+    const bridge = new MockT3Bridge();
+    const worktrees = new MockWorktreeProvisioner();
+    const control = new MissionControl({
+      tracker,
+      runtime,
+      bridge,
+      worktrees,
+      projectDir: process.cwd(),
+    });
+    const mcp = new BoardMcpServer(control);
+    const server = new BoardServer({ tracker, control, mcp });
+
+    await assert.rejects(() => server.listen(0, "0.0.0.0"), /non-loopback/);
+
+    const { port, url, authUrl } = await server.listen(0, "127.0.0.1");
+    try {
+      // 1. Unauthenticated GET / serves lock screen and NEVER leaks uiSessionToken!
+      const lockRes = await fetch(url);
+      assert.equal(lockRes.status, 200);
+      assert.equal(lockRes.headers.get("referrer-policy"), "no-referrer");
+      const lockHtml = await lockRes.text();
+      assert.match(lockHtml, /Unlock T3 Board/);
+      assert.equal(lockHtml.includes(server.uiSessionToken), false);
+
+      // 2. Expired GET /auth?token=bad redirects cleanly to /?expired=1 (not raw JSON!)
+      const expiredRes = await fetch(`${url}/auth?token=stale`, { redirect: "manual" });
+      assert.equal(expiredRes.status, 302);
+      assert.equal(expiredRes.headers.get("location"), "/?expired=1");
+
+      // 3. POST /auth accepts a pasted full `/auth?token=...` URL!
+      const postAuthRes = await fetch(`${url}/auth`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: authUrl }),
+      });
+      assert.equal(postAuthRes.status, 200);
+      const setCookie = postAuthRes.headers.get("set-cookie") ?? "";
+      assert.match(setCookie, new RegExp(`^t3_board_session_${port}=`));
+      assert.match(setCookie, /HttpOnly/i);
+      assert.match(setCookie, /SameSite=Lax/i);
+      assert.match(setCookie, /Max-Age=/i);
+      const cookiePair = setCookie.split(";")[0]!;
+
+      // 4. Unauthenticated /api/* rejected; Cross-origin rejected
+      assert.equal((await fetch(`${url}/api/board`)).status, 401);
+      assert.equal((await fetch(`${url}/api/events`)).status, 401);
+      assert.equal((await fetch(`${url}/api/board`, { headers: { Origin: "https://evil.example" } })).status, 403);
+
+      // 5. Cookie unlocks GET / and drag-and-drop endpoints (/api/queue/reorder, /api/cards/:id/state)
+      const boardRes = await fetch(`${url}/api/board`, { headers: { Cookie: cookiePair } });
+      assert.equal(boardRes.status, 200);
+      const boardData = (await boardRes.json()) as { readonly cards: readonly { readonly id: string; readonly lane: string }[] };
+      const queueCards = boardData.cards.filter((c) => c.lane === "queue");
+      assert.ok(queueCards.length >= 1);
+
+      const reorderRes = await fetch(`${url}/api/queue/reorder`, {
+        method: "POST",
+        headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+        body: JSON.stringify({ orderedCardIds: [...queueCards.map((c) => c.id)].reverse() }),
+      });
+      assert.equal(reorderRes.status, 200);
+
+      const closeRes = await fetch(`${url}/api/cards/${encodeURIComponent(queueCards[0]!.id)}/state`, {
+        method: "POST",
+        headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+        body: JSON.stringify({ state: "closed" }),
+      });
+      assert.equal(closeRes.status, 200);
+      const closedCard = (await closeRes.json()) as { readonly lane: string };
+      assert.equal(closedCard.lane, "done");
+
+      // 6. MCP Streamable HTTP compliance
+      assert.equal((await fetch(`${url}/mcp`)).status, 405);
+      const notifRes = await fetch(`${url}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      });
+      assert.equal(notifRes.status, 202);
+      assert.equal(await notifRes.text(), "");
+
+      const badCall = await fetch(`${url}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "board_get_task", arguments: { stepToken: "wrong-token" } },
+        }),
+      });
+      const badJson = (await badCall.json()) as {
+        readonly result?: { readonly isError?: boolean; readonly content?: readonly { readonly text: string }[] };
+      };
+      assert.equal(badJson.result?.isError, true);
+      assert.match(badJson.result?.content?.[0]?.text ?? "", /Unauthorized/);
+    } finally {
+      await server.close();
+      runtime.close();
+    }
+  });
+});

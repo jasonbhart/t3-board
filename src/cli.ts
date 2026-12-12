@@ -1,0 +1,345 @@
+#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { BoardMcpServer } from "./mcp/McpServer.ts";
+import { BoardHub } from "./runtime/BoardHub.ts";
+import { sha256Hex } from "./runtime/RuntimeStore.ts";
+import { BoardServer, loadOrCreateHubSessionToken } from "./server/BoardServer.ts";
+import {
+  autoPairWithLocalT3Code,
+  defaultAuthPath,
+  LiveT3Bridge,
+  loadPairingCredential,
+  pairWithT3Code,
+} from "./t3/T3Bridge.ts";
+import { installT3BoardIntoProjects, uninstallT3BoardFromProjects } from "./t3/install.ts";
+import { detectProjectEnvironment } from "./tracker/autoDetect.ts";
+import { MemoryTrackerAdapter } from "./tracker/MemoryTrackerAdapter.ts";
+
+function parseArgs(argv: readonly string[]): {
+  readonly cmd: string;
+  readonly flags: Map<string, string>;
+  readonly positionals: string[];
+} {
+  const cmd = argv[0] ?? "help";
+  const flags = new Map<string, string>();
+  const positionals: string[] = [];
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg.startsWith("--")) {
+      const key = arg.slice(2);
+      const next = argv[i + 1];
+      if (next && !next.startsWith("--")) {
+        flags.set(key, next);
+        i++;
+      } else {
+        flags.set(key, "true");
+      }
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { cmd, flags, positionals };
+}
+
+/** Check if a T3 Board hub is already running on host:port and attach this project to it. */
+async function tryAttachToRunningHub(input: {
+  readonly host: string;
+  readonly port: number;
+  readonly hubToken: string;
+  readonly projectDir: string;
+  readonly tracker: "auto" | "github" | "memory";
+  readonly repo?: string;
+}): Promise<{ readonly id: string; readonly name: string } | null> {
+  const baseUrl = `http://${input.host}:${input.port}`;
+  try {
+    const probe = await fetch(`${baseUrl}/api/projects`, {
+      headers: { "X-T3-Board-Token": input.hubToken },
+    });
+    if (!probe.ok) return null;
+
+    const addRes = await fetch(`${baseUrl}/api/projects`, {
+      method: "POST",
+      headers: {
+        "X-T3-Board-Token": input.hubToken,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        projectDir: input.projectDir,
+        tracker: input.tracker,
+        ...(input.repo ? { repo: input.repo } : {}),
+      }),
+    });
+    if (!addRes.ok) {
+      const errData = (await addRes.json().catch(() => ({}))) as { readonly error?: string };
+      throw new Error(errData.error ?? `Failed to register project on running hub (${addRes.status})`);
+    }
+    const data = (await addRes.json()) as { readonly project?: { readonly id: string; readonly name: string } };
+    return data.project ?? null;
+  } catch (err) {
+    // Connection refused -> hub is not running yet; propagate actual API registration errors
+    if (err instanceof TypeError || (err instanceof Error && /ECONNREFUSED|fetch failed/i.test(err.message))) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function main(): Promise<void> {
+  const { cmd, flags, positionals } = parseArgs(process.argv.slice(2));
+
+  if (cmd === "pair") {
+    const input = positionals[0];
+    const cred = input
+      ? await pairWithT3Code(input, flags.get("server"))
+      : await autoPairWithLocalT3Code();
+    console.log(
+      `Paired with T3 Code at ${cred.serverUrl} (${cred.environmentLabel ?? "unnamed"}, v${cred.serverVersion ?? "?"}).`,
+    );
+    console.log(`Saved credential to ${defaultAuthPath()}`);
+    return;
+  }
+
+  if (cmd === "status") {
+    const envInfo = detectProjectEnvironment(flags.get("project-dir"));
+    const cred = loadPairingCredential();
+    const port = Number.parseInt(flags.get("port") ?? "7840", 10);
+    const hubToken = loadOrCreateHubSessionToken(port);
+    let runningProjects: readonly { readonly id: string; readonly kind: string }[] | null = null;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/projects`, {
+        headers: { "X-T3-Board-Token": hubToken },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { readonly projects?: readonly { readonly id: string; readonly kind: string }[] };
+        runningProjects = data.projects ?? [];
+      }
+    } catch {
+      runningProjects = null;
+    }
+    console.log("Project dir     :", envInfo.projectDir);
+    console.log("T3 Code pairing :", cred ? `${cred.serverUrl} (paired ${cred.pairedAt})` : "not paired");
+    console.log(
+      "Detected remote :",
+      envInfo.remote ? `${envInfo.remote.forge} (${envInfo.remote.owner}/${envInfo.remote.repo})` : "none",
+    );
+    console.log(
+      `Hub (:${port})     :`,
+      runningProjects ? `running (${runningProjects.map((p) => p.id).join(", ") || "0 projects"})` : "stopped",
+    );
+    return;
+  }
+
+  if (cmd === "install") {
+    const port = Number.parseInt(flags.get("port") ?? "7840", 10);
+    const bridge = new LiveT3Bridge();
+    const cred = await bridge.ensureValidCredential();
+    if (!cred) {
+      console.error("Could not auto-pair with T3 Code. Make sure T3 Code Desktop is running, or pass a URL to `t3-board pair <url>`.");
+      process.exit(1);
+    }
+    const cliEntryPath = fileURLToPath(import.meta.url);
+    const hubToken = loadOrCreateHubSessionToken(port);
+    const res = await installT3BoardIntoProjects(bridge, {
+      cliEntryPath,
+      port,
+      hubToken,
+      includeNonGitHub: flags.get("all") !== "false",
+    });
+    console.log(`Installed T3 Board script into ${res.updated.length} T3 Code project(s):`);
+    for (const p of res.updated) {
+      console.log(`  ✔ ${p.title} -> ${p.scope}`);
+    }
+    if (res.skipped.length > 0) {
+      console.log(`Skipped ${res.skipped.length} project(s): ${res.skipped.map((s) => `${s.title} (${s.reason})`).join(", ")}`);
+    }
+    return;
+  }
+
+  if (cmd === "uninstall") {
+    const bridge = new LiveT3Bridge();
+    const cred = await bridge.ensureValidCredential();
+    if (!cred) {
+      console.error("Could not connect to T3 Code. Make sure T3 Code Desktop is running.");
+      process.exit(1);
+    }
+    const removed = await uninstallT3BoardFromProjects(bridge);
+    console.log(
+      removed.length > 0
+        ? `Removed T3 Board script from ${removed.length} project(s): ${removed.join(", ")}`
+        : "No T3 Board scripts were installed in T3 Code projects.",
+    );
+    return;
+  }
+
+  if (cmd === "init") {
+    const port = Number.parseInt(flags.get("port") ?? "7840", 10);
+    const envInfo = detectProjectEnvironment(flags.get("project-dir"));
+    const scope =
+      envInfo.remote?.forge === "github"
+        ? `${envInfo.remote.owner}/${envInfo.remote.repo}`
+        : "demo/t3-board";
+    const hubToken = loadOrCreateHubSessionToken(port);
+    const t3JsonPath = join(process.cwd(), "t3.json");
+    const existing = existsSync(t3JsonPath)
+      ? (JSON.parse(readFileSync(t3JsonPath, "utf8")) as { scripts?: Record<string, unknown>[] })
+      : {};
+    const scripts = Array.isArray(existing.scripts) ? [...existing.scripts] : [];
+    if (!scripts.some((s) => s["name"] === "T3 Board")) {
+      scripts.push({
+        name: "T3 Board",
+        command: `npx t3-board serve --tracker auto --port ${port}`,
+        icon: "play",
+        previewUrl: `http://127.0.0.1:${port}/?project=${encodeURIComponent(scope)}`,
+        autoOpenPreview: true,
+      });
+    }
+    writeFileSync(t3JsonPath, JSON.stringify({ ...existing, scripts }, null, 2) + "\n", "utf8");
+    console.log(`Updated ${t3JsonPath} (secret-free for git).`);
+    console.log("\nFor seamless zero-click unlock in T3 Code's local project script settings, set Preview URL to:");
+    console.log(
+      `  http://127.0.0.1:${port}/auth?token=${encodeURIComponent(hubToken)}&project=${encodeURIComponent(scope)}`,
+    );
+    console.log("\nRegister the single global MCP server once in T3 Code (Settings -> Tools):");
+    console.log(JSON.stringify({ "t3-board": { url: `http://127.0.0.1:${port}/mcp` } }, null, 2));
+    return;
+  }
+
+  if (cmd === "serve" || cmd === "open") {
+    const port = Number.parseInt(flags.get("port") ?? "7840", 10);
+    const host = flags.get("host") ?? "127.0.0.1";
+    const envInfo = detectProjectEnvironment(flags.get("project-dir"));
+    const requestedTrackerRaw = flags.get("tracker") ?? envInfo.repoConfig?.tracker ?? "auto";
+    const requestedTracker: "auto" | "github" | "memory" =
+      requestedTrackerRaw === "github" || requestedTrackerRaw === "memory" ? requestedTrackerRaw : "auto";
+    const explicitRepoStr = flags.get("repo") ?? envInfo.repoConfig?.repo;
+    const hubToken = loadOrCreateHubSessionToken(port);
+
+    // If a T3 Board hub is already running on host:port, seamlessly attach this project to it!
+    const attached = await tryAttachToRunningHub({
+      host,
+      port,
+      hubToken,
+      projectDir: envInfo.projectDir,
+      tracker: requestedTracker,
+      repo: explicitRepoStr,
+    });
+
+    if (attached) {
+      const authUrl = `http://${host}:${port}/auth?token=${encodeURIComponent(hubToken)}&project=${encodeURIComponent(attached.id)}`;
+      console.log(`Attached "${attached.name}" to running T3 Board hub on http://${host}:${port}`);
+      console.log(`  Open UI : ${authUrl}`);
+      console.log(`  MCP     : http://${host}:${port}/mcp (shared across all projects)`);
+      if (cmd === "open" || flags.get("detach") === "true") {
+        return;
+      }
+      // Keep the script terminal alive while attached so T3 Code's script runner stays green
+      const keepAlive = setInterval(() => {}, 60_000);
+      const stopKeepAlive = () => {
+        clearInterval(keepAlive);
+        process.exit(0);
+      };
+      process.on("SIGINT", stopKeepAlive);
+      process.on("SIGTERM", stopKeepAlive);
+      return;
+    }
+
+    // Start the shared Multi-Project T3 Board Hub
+    const registryPath =
+      flags.get("no-registry") === "true"
+        ? null
+        : join(homedir(), ".t3-board", "projects.json");
+    const hub = new BoardHub({ registryPath });
+    hub.loadPersistedProjects();
+    // Auto-pair with local T3 Code (zero copy-paste!) and discover all registered GitHub projects
+    const startupBridge = new LiveT3Bridge();
+    await startupBridge.ensureValidCredential().catch(() => {});
+    await hub.discoverT3Projects(startupBridge).catch(() => {});
+
+    const primary = hub.addProject({
+      projectDir: envInfo.projectDir,
+      tracker: requestedTracker,
+      repo: explicitRepoStr,
+      seedDemo: true,
+    });
+    hub.setDefaultProject(primary.info.id);
+
+    // Seed one proposed plan in offline demo mode so Approve & Build is immediately testable
+    if (primary.info.kind === "memory" && primary.tracker instanceof MemoryTrackerAdapter) {
+      const issues = await primary.tracker.listIssues();
+      const planCard = issues.find((i) => i.number === 4);
+      if (planCard && primary.runtime.getExecution(planCard.id).planRevision === 0) {
+        const planMd =
+          "### Implementation Plan\n1. Bind `j` / `k` to cycle visible cards\n2. Bind `Enter` to open the detail pane and `Esc` to close\n3. Ignore keys when `Ctrl`/`Cmd`/`Alt` or an input is active";
+        const summary = "Proposed keyboard triage shortcuts ready for your approval.";
+        const claimed = primary.runtime.claimStep({
+          scope: primary.tracker.scope,
+          cardId: planCard.id,
+          cardLabel: planCard.key,
+          mode: "plan",
+        });
+        primary.runtime.recordStepReport({
+          cardId: planCard.id,
+          stepId: claimed.stepId,
+          rawToken: claimed.stepToken,
+          idempotencyKey: "seed-plan",
+          payloadHash: sha256Hex(
+            JSON.stringify({ status: "plan_ready", summary, planMarkdown: planMd, prUrl: null }),
+          ),
+          responseJson: JSON.stringify({
+            applied: true,
+            replayed: false,
+            cardId: planCard.id,
+            key: planCard.key,
+            status: "plan_ready",
+            summary,
+          }),
+          nextStatus: "plan_ready",
+          summary,
+          planMarkdown: planMd,
+        });
+      }
+    }
+
+    const mcp = new BoardMcpServer(hub);
+    const server = new BoardServer({ hub, mcp, uiSessionToken: hubToken });
+    const syncIntervalSec = Math.max(15, Number.parseInt(flags.get("sync-interval") ?? "30", 10));
+    const bound = await server.listen(port, host);
+    hub.startSmartSync(syncIntervalSec * 1000);
+    void primary.control.syncNow().catch(() => {});
+
+    const allProjects = await hub.listProjects();
+    const projectAuthUrl = `${bound.authUrl}&project=${encodeURIComponent(primary.info.id)}`;
+    console.log(
+      `T3 Board Hub running (${primary.info.kind === "memory" ? "DEMO + MULTI-PROJECT HUB" : "LIVE GITHUB MULTI-PROJECT HUB"})`,
+    );
+    console.log(`  Open UI  : ${projectAuthUrl}`);
+    console.log(`  Projects : ${allProjects.map((p) => p.id).join(", ")}`);
+    console.log(`  MCP      : ${bound.url}/mcp (shared across all projects)`);
+
+    const shutdown = async () => {
+      hub.stopSmartSync();
+      await server.close();
+      hub.close();
+      process.exit(0);
+    };
+    process.on("SIGINT", () => void shutdown());
+    process.on("SIGTERM", () => void shutdown());
+    return;
+  }
+
+  console.log(`T3 Board — Zero-fork Multi-Project Mission Control for T3 Code
+
+Commands:
+  serve     [--tracker auto|github|memory] [--repo owner/name] [--project-dir path] [--sync-interval 30] [--port 7840]
+  open      [--tracker auto|github|memory] [--repo owner/name] [--project-dir path] [--port 7840]
+  install   [--port 7840]  Add the T3 Board script to EVERY existing T3 Code project
+  uninstall                Remove the T3 Board script from all T3 Code projects
+  pair      [pairing-url]  Auto-pair with local T3 Code (or pass a remote URL)
+  init      [--port 7840]
+  status    [--project-dir path] [--port 7840]`);
+}
+
+await main();

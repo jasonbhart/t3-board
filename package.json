@@ -1,0 +1,30 @@
+{
+  "name": "t3-board",
+  "version": "0.1.0",
+  "description": "Zero-fork multi-project Kanban & agent Mission Control for T3 Code backed by GitHub Issues",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "t3-board": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "DESIGN.md",
+    "t3.json"
+  ],
+  "scripts": {
+    "start": "node dist/cli.js serve --tracker auto",
+    "demo": "node dist/cli.js serve --tracker memory",
+    "prepare": "npm run build",
+    "build": "tsc -p tsconfig.build.json && node -e \"const fs=require('fs');fs.mkdirSync('dist/server/ui',{recursive:true});fs.copyFileSync('src/server/ui/index.html','dist/server/ui/index.html');try{fs.chmodSync('dist/cli.js',0o755);}catch{}\"",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

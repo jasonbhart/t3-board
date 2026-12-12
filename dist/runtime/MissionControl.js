@@ -1,0 +1,490 @@
+import { deriveAttentionBucket, deriveCardLane } from "../domain/stages.js";
+import { normalizeFsPath } from "../t3/T3Bridge.js";
+import { sha256Hex } from "./RuntimeStore.js";
+/**
+ * Local-first Mission Control executor:
+ * - Scoped startup recovery + live T3 thread reconciliation during sync.
+ * - Exclusive transactional step claim BEFORE worktree provisioning (zero double-provision races).
+ * - Verifies `verifiedWorktreePath` returned by T3 Code before running implementation.
+ * - Step-conditional Stop + late-launch orphan quarantine preserving the late thread ID.
+ * - Immutable payload-fingerprinted MCP receipts + plan-mode-only plan mutations.
+ * - Supports semantic drag-and-drop (`reorderQueue`, `dismissCard`, `setIssueState`).
+ */
+export class MissionControl {
+    tracker;
+    runtime;
+    bridge;
+    worktrees;
+    projectDir;
+    listeners = new Set();
+    syncTimer = null;
+    syncInFlight = null;
+    constructor(options) {
+        this.tracker = options.tracker;
+        this.runtime = options.runtime;
+        this.bridge = options.bridge;
+        this.worktrees = options.worktrees;
+        this.projectDir = options.projectDir;
+        // Recover only steps belonging to THIS repository scope
+        this.runtime.reconcileAfterRestart(this.tracker.scope);
+    }
+    subscribe(listener) {
+        this.listeners.add(listener);
+        return () => this.listeners.delete(listener);
+    }
+    startAutoSync(intervalMs = 30_000) {
+        if (this.syncTimer)
+            return;
+        this.syncTimer = setInterval(() => {
+            void this.syncNow().catch(() => { });
+        }, intervalMs);
+        this.syncTimer.unref?.();
+    }
+    stopAutoSync() {
+        if (this.syncTimer) {
+            clearInterval(this.syncTimer);
+            this.syncTimer = null;
+        }
+    }
+    async syncNow() {
+        if (this.syncInFlight)
+            return this.syncInFlight;
+        this.syncInFlight = (async () => {
+            try {
+                const outcome = await this.tracker.sync();
+                const threadsChanged = await this.reconcileActiveThreads();
+                if (outcome.changed || threadsChanged) {
+                    this.emit("Tracker synced");
+                }
+                return outcome.health;
+            }
+            finally {
+                this.syncInFlight = null;
+            }
+        })();
+        return this.syncInFlight;
+    }
+    /**
+     * Poll live T3 thread status for active `running` / `needs_you` cards so threads that
+     * finished, failed, or asked for input natively in T3 Code never pulse blue forever!
+     */
+    async reconcileActiveThreads() {
+        const active = this.runtime.listLiveThreadExecutions(this.tracker.scope);
+        if (active.length === 0)
+            return false;
+        let changed = false;
+        for (const item of active) {
+            const remote = await this.bridge.getThreadStatus(item.threadId).catch(() => "unknown");
+            if (remote === "waiting_input" && item.status === "running") {
+                if (this.runtime.reconcileThreadStatus(item.cardId, item.stepId, "needs_you", "Agent is waiting for your input in T3 Code.")) {
+                    changed = true;
+                }
+            }
+            else if (remote === "failed") {
+                if (this.runtime.reconcileThreadStatus(item.cardId, item.stepId, "failed", "T3 thread failed without sending an MCP report — check the thread.")) {
+                    changed = true;
+                }
+            }
+            else if ((remote === "idle" || remote === "not_found") && item.status === "running") {
+                if (this.runtime.reconcileThreadStatus(item.cardId, item.stepId, "stopped", remote === "not_found"
+                    ? "T3 thread was removed or is no longer active."
+                    : "T3 thread finished without sending an MCP report — open thread to review.")) {
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+    async listCards() {
+        const issues = await this.tracker.listIssues();
+        const priorities = this.runtime.getPriorities(this.tracker.scope);
+        return issues.map((issue) => this.toCardView(issue, priorities));
+    }
+    async getCard(cardIdOrKey) {
+        const issue = await this.tracker.getIssue(cardIdOrKey);
+        if (!issue)
+            return null;
+        const priorities = this.runtime.getPriorities(this.tracker.scope);
+        return this.toCardView(issue, priorities);
+    }
+    async createIssue(title, body) {
+        const issue = await this.tracker.createIssue({ title, body });
+        this.emit(`Created ${issue.key}`, issue.id);
+        return this.toCardView(issue);
+    }
+    async setIssueState(cardIdOrKey, state) {
+        const issue = await this.tracker.getIssue(cardIdOrKey);
+        if (!issue)
+            throw new Error(`Issue not found: ${cardIdOrKey}`);
+        const exec = this.runtime.getExecution(issue.id);
+        if (state === "closed" &&
+            (exec.status === "starting" ||
+                exec.status === "running" ||
+                exec.status === "stopping" ||
+                exec.status === "orphaned")) {
+            throw new Error(`Stop ${issue.key} before closing it.`);
+        }
+        const updated = await this.tracker.setIssueState(issue.id, state);
+        this.emit(`${state === "closed" ? "Closed" : "Reopened"} ${updated.key}`, updated.id);
+        return this.toCardView(updated);
+    }
+    async reorderQueue(orderedCardIds) {
+        this.runtime.setPriorityOrder(this.tracker.scope, orderedCardIds);
+        this.emit("Updated queue order");
+    }
+    async dismissCard(cardIdOrKey) {
+        const issue = await this.tracker.getIssue(cardIdOrKey);
+        if (!issue)
+            throw new Error(`Issue not found: ${cardIdOrKey}`);
+        this.runtime.dismissToQueue(issue.id);
+        this.emit(`Returned ${issue.key} to Queue`, issue.id);
+        return this.toCardView(issue);
+    }
+    async dispatch(cardIdOrKey, mode, options) {
+        let issue = await this.tracker.getIssue(cardIdOrKey);
+        if (!issue)
+            throw new Error(`Issue not found: ${cardIdOrKey}`);
+        // Fail-closed dependency verification for both `build` and `fix`
+        if ((mode === "build" || mode === "fix") && !options?.forceIgnoreDependencies) {
+            const verified = await this.tracker.verifyDependencies(issue.id);
+            if (!verified)
+                throw new Error(`Issue disappeared: ${issue.id}`);
+            issue = verified;
+            if (issue.dependencyStatus !== "verified") {
+                throw new Error(`Cannot start ${mode} for ${issue.key}: failed to verify dependencies (fail-closed).`);
+            }
+            const unmet = issue.dependencies.filter((d) => !d.met);
+            if (unmet.length > 0) {
+                throw new Error(`Cannot start ${mode} for ${issue.key}: blocked by ${unmet.map((d) => d.key).join(", ")}.`);
+            }
+        }
+        // `fix` requires a specific repository-qualified open PR with a branch + live CI/review context
+        let fixContext = null;
+        let targetPr;
+        if (mode === "fix") {
+            const openPrs = issue.pullRequests.filter((p) => p.state === "open");
+            if (options?.targetPrId) {
+                targetPr = openPrs.find((p) => p.id === options.targetPrId);
+            }
+            else if (options?.targetPrNumber !== undefined) {
+                targetPr =
+                    openPrs.find((p) => p.number === options.targetPrNumber && p.repository === issue.scope) ??
+                        openPrs.find((p) => p.number === options.targetPrNumber);
+            }
+            else {
+                targetPr = openPrs.find((p) => p.repository === issue.scope) ?? openPrs[0];
+            }
+            if (!targetPr) {
+                throw new Error(`Cannot start Fix PR for ${issue.key}: no matching open pull request is linked.`);
+            }
+            if (!targetPr.headRef) {
+                throw new Error(`Cannot start Fix PR for #${targetPr.number}: PR head branch is unknown.`);
+            }
+            fixContext =
+                (await this.tracker.fetchPrFixContext(targetPr.number, targetPr.repository)) ?? {
+                    prNumber: targetPr.number,
+                    prUrl: targetPr.url,
+                    headRef: targetPr.headRef,
+                    headSha: targetPr.headSha,
+                    failingChecks: targetPr.checksState === "failing" ? ["CI checks failing"] : [],
+                    reviewComments: targetPr.reviewState === "changes_requested" ? ["Reviewer requested changes on PR"] : [],
+                    mergeable: targetPr.mergeable,
+                };
+        }
+        // 1. Acquire EXCLUSIVE transactional step claim BEFORE touching any git worktree!
+        const claimed = this.runtime.claimStep({
+            scope: this.tracker.scope,
+            cardId: issue.id,
+            cardLabel: issue.key,
+            mode,
+            targetPrId: targetPr?.id ?? null,
+            targetPrNumber: targetPr?.number ?? null,
+            requirePlanRevision: options?.requirePlanRevision,
+        });
+        try {
+            // 2. Provision real isolated git worktree ONLY while holding the exclusive claim
+            let worktreePath = null;
+            let branchName = null;
+            if (mode === "build" || mode === "fix") {
+                const wt = await this.worktrees.provision({
+                    repoDir: this.projectDir,
+                    scope: issue.scope,
+                    cardKey: issue.key,
+                    targetBranch: targetPr?.headRef ?? null,
+                    expectedHeadSha: targetPr?.headSha ?? null,
+                });
+                worktreePath = wt.worktreePath;
+                branchName = wt.branchName;
+                const boundWt = this.runtime.setStepWorktree(issue.id, claimed.stepId, wt);
+                if (!boundWt) {
+                    throw new Error(`Launch for ${issue.key} was cancelled before thread startup.`);
+                }
+            }
+            const execAfterClaim = this.runtime.getExecution(issue.id);
+            const approvedPlan = execAfterClaim.approvedPlanRevision !== null &&
+                execAfterClaim.approvedPlanRevision === execAfterClaim.planRevision
+                ? execAfterClaim.planMarkdown
+                : null;
+            const prompt = this.buildPrompt({
+                issue,
+                mode,
+                stepToken: claimed.stepToken,
+                approvedPlan,
+                fixContext,
+                extraInstruction: options?.extraInstruction,
+            });
+            // 3. Launch T3 thread
+            const launched = await this.bridge.launchThread({
+                title: `${issue.key} [${mode}] ${issue.title}`,
+                prompt,
+                mode,
+                projectRoot: this.projectDir,
+                worktreePath,
+                branchName,
+            });
+            // 4. Verify worktree isolation binding returned by T3 Code (never blindly trust request!)
+            if (worktreePath) {
+                const confirmed = launched.verifiedWorktreePath !== null &&
+                    normalizeFsPath(launched.verifiedWorktreePath) === normalizeFsPath(worktreePath);
+                if (!confirmed) {
+                    const stopRes = await this.bridge.stopThread(launched.threadId).catch(() => ({ stopped: false }));
+                    if (!stopRes.stopped) {
+                        this.runtime.markOrphanedLateLaunch(issue.id, claimed.stepId, launched.threadId, launched.url, `T3 thread ${launched.threadId} did not confirm isolated worktree binding and stop was not confirmed.`);
+                        this.emit(`Worktree unverified & orphaned for ${issue.key}`, issue.id);
+                        throw new Error(`T3 thread ${launched.threadId} did not confirm isolated worktree binding; thread marked orphaned.`);
+                    }
+                    throw new Error(`T3 thread ${launched.threadId} did not confirm isolated worktree path (${worktreePath}); thread was stopped.`);
+                }
+            }
+            // 5. Conditional `starting -> running`: if Stop fired during launch, interrupt the late thread!
+            const attached = this.runtime.attachLaunchedThread(issue.id, claimed.stepId, launched.threadId, launched.url);
+            if (!attached) {
+                const stopRes = await this.bridge
+                    .stopThread(launched.threadId)
+                    .catch(() => ({ stopped: false, detail: "Stop call threw during late-launch cleanup." }));
+                if (!stopRes.stopped) {
+                    this.runtime.markOrphanedLateLaunch(issue.id, claimed.stepId, launched.threadId, launched.url, stopRes.detail ??
+                        `Launch finished after Stop and thread ${launched.threadId} could not be confirmed stopped.`);
+                    this.emit(`Late thread orphaned for ${issue.key}`, issue.id);
+                }
+                throw new Error(`Launch for ${issue.key} was cancelled before startup completed.`);
+            }
+            this.emit(`Dispatched ${mode} for ${issue.key}`, issue.id);
+            return {
+                card: this.toCardView(issue),
+                stepId: claimed.stepId,
+                stepToken: claimed.stepToken,
+            };
+        }
+        catch (err) {
+            const msg = sanitizeErrorMessage(err, claimed.stepToken);
+            this.runtime.markLaunchFailed(issue.id, claimed.stepId, msg);
+            this.emit(`Launch failed for ${issue.key}: ${msg}`, issue.id);
+            throw new Error(msg);
+        }
+    }
+    /**
+     * Explicitly approve the current proposed plan revision and immediately dispatch `build`.
+     * Rejects if no proposed plan is waiting or if the browser's `expectedPlanRevision` is stale.
+     */
+    async approvePlanAndBuild(cardIdOrKey, options) {
+        const opts = typeof options === "string" ? { extraInstruction: options } : (options ?? {});
+        const issue = await this.tracker.getIssue(cardIdOrKey);
+        if (!issue)
+            throw new Error(`Issue not found: ${cardIdOrKey}`);
+        const exec = this.runtime.getExecution(issue.id);
+        if (exec.status !== "plan_ready" || !exec.planMarkdown || exec.planRevision < 1) {
+            throw new Error(`Cannot approve plan for ${issue.key}: no proposed plan is waiting for approval.`);
+        }
+        if (opts.expectedPlanRevision !== undefined &&
+            opts.expectedPlanRevision !== exec.planRevision) {
+            throw new Error(`Plan revision changed while you were reviewing (expected #${opts.expectedPlanRevision}, current #${exec.planRevision}). Refresh and review the latest plan.`);
+        }
+        const res = await this.dispatch(issue.id, "build", {
+            requirePlanRevision: exec.planRevision,
+            extraInstruction: opts.extraInstruction,
+        });
+        return res.card;
+    }
+    /**
+     * Honest Stop: transitions to `stopping`, immediately broadcasts SSE, interrupts the actual T3 thread,
+     * and marks `stopped` ONLY when interruption is confirmed (otherwise `orphaned` with thread preserved).
+     */
+    async stop(cardIdOrKey, reason = "Stopped by user") {
+        const issue = await this.tracker.getIssue(cardIdOrKey);
+        if (!issue)
+            throw new Error(`Issue not found: ${cardIdOrKey}`);
+        const { stepId, threadId } = this.runtime.beginStop(this.tracker.scope, issue.id);
+        this.emit(`Stopping ${issue.key}`, issue.id);
+        if (threadId) {
+            const res = await this.bridge.stopThread(threadId);
+            if (!res.stopped) {
+                this.runtime.finishStop(issue.id, stepId, "orphaned", res.detail ?? `Could not confirm stop for thread ${threadId}; check T3 Code directly.`);
+                this.emit(`Stop unconfirmed for ${issue.key}`, issue.id);
+                return this.toCardView(issue);
+            }
+        }
+        this.runtime.finishStop(issue.id, stepId, "stopped", reason);
+        this.emit(`Stopped ${issue.key}`, issue.id);
+        return this.toCardView(issue);
+    }
+    /** Remove a stopped/failed/idle card's local worktree on disk (REFUSES on active OR orphaned cards!). */
+    async discardWorktree(cardIdOrKey) {
+        const issue = await this.tracker.getIssue(cardIdOrKey);
+        if (!issue)
+            throw new Error(`Issue not found: ${cardIdOrKey}`);
+        const exec = this.runtime.getExecution(issue.id);
+        if (exec.status === "starting" ||
+            exec.status === "running" ||
+            exec.status === "stopping" ||
+            exec.status === "orphaned") {
+            throw new Error(exec.status === "orphaned"
+                ? `Confirm stop on ${issue.key} before discarding its worktree (orphaned thread may still be writing).`
+                : `Stop ${issue.key} before discarding its worktree.`);
+        }
+        if (exec.worktreePath) {
+            await this.worktrees.remove(this.projectDir, exec.worktreePath);
+        }
+        this.runtime.clearWorktreeMetadata(issue.id);
+        this.emit(`Discarded worktree for ${issue.key}`, issue.id);
+        return this.toCardView(issue);
+    }
+    /**
+     * Authenticated MCP status report:
+     * - Payload-fingerprinted idempotent retries return ONLY the immutable saved receipt (never live card data).
+     * - Enforces mode-specific status (`plan_ready` only in `plan` mode; non-plan reports cannot mutate `planMarkdown`).
+     */
+    async reportStatusFromAgent(input) {
+        const payloadHash = sha256Hex(JSON.stringify({
+            status: input.status,
+            summary: input.summary,
+            planMarkdown: input.planMarkdown ?? null,
+            prUrl: input.prUrl ?? null,
+        }));
+        // 1. Check prior completion receipt (works after terminal token revocation, requires exact payload match!)
+        const receipt = this.runtime.findMatchingReceipt(input.stepToken, input.idempotencyKey);
+        if (receipt) {
+            if (receipt.payloadHash !== payloadHash) {
+                throw new Error(`Idempotency key "${input.idempotencyKey}" was already used with a different report payload.`);
+            }
+            const saved = JSON.parse(receipt.responseJson);
+            return { ...saved, applied: false, replayed: true };
+        }
+        // 2. Verify active step token (accepts `starting`, `running`, `needs_you`)
+        const verified = this.runtime.verifyStepToken(input.stepToken);
+        if (!verified) {
+            throw new Error("Unauthorized or expired step capability token.");
+        }
+        if (input.status === "plan_ready" && verified.mode !== "plan") {
+            throw new Error(`Cannot report \`plan_ready\` during \`${verified.mode}\` mode.`);
+        }
+        const issue = await this.tracker.getIssue(verified.cardId);
+        if (!issue)
+            throw new Error(`Issue not found: ${verified.cardId}`);
+        const responseObj = {
+            applied: true,
+            replayed: false,
+            cardId: issue.id,
+            key: issue.key,
+            status: input.status,
+            summary: input.summary,
+        };
+        const mappedStatus = input.status === "ready_for_review" ? "idle" : input.status;
+        const result = this.runtime.recordStepReport({
+            cardId: verified.cardId,
+            stepId: verified.stepId,
+            rawToken: input.stepToken,
+            idempotencyKey: input.idempotencyKey,
+            payloadHash,
+            responseJson: JSON.stringify(responseObj),
+            nextStatus: mappedStatus,
+            summary: input.summary,
+            planMarkdown: verified.mode === "plan" && input.status === "plan_ready" ? (input.planMarkdown ?? null) : null,
+            prUrl: input.prUrl ?? null,
+        });
+        if (result.applied) {
+            this.emit(`${issue.key} reported ${input.status}`, issue.id);
+            if (input.status === "ready_for_review") {
+                void this.syncNow().catch(() => { });
+            }
+        }
+        return { ...responseObj, applied: result.applied };
+    }
+    async getTaskForAgent(stepToken) {
+        const verified = this.runtime.verifyStepToken(stepToken);
+        if (!verified) {
+            throw new Error("Unauthorized or expired step capability token.");
+        }
+        const issue = await this.tracker.getIssue(verified.cardId);
+        if (!issue)
+            throw new Error(`Issue not found: ${verified.cardId}`);
+        return {
+            card: this.toCardView(issue),
+            stepId: verified.stepId,
+            mode: verified.mode,
+        };
+    }
+    getSyncHealth() {
+        return this.tracker.getSyncHealth();
+    }
+    buildPrompt(input) {
+        const { issue, mode, stepToken, approvedPlan, fixContext, extraInstruction } = input;
+        const lines = [
+            `You are working on **${issue.key}: ${issue.title}** (${issue.scope}${issue.url ? ` · ${issue.url}` : ""})`,
+            `Mode: **${mode}**`,
+            "",
+            "### Issue Brief",
+            issue.body || "_No description provided._",
+        ];
+        if (approvedPlan && mode !== "plan") {
+            lines.push("", "### Approved Plan", approvedPlan);
+        }
+        if (fixContext && mode === "fix") {
+            lines.push("", `### Target Pull Request to Fix (#${fixContext.prNumber})`, `- PR: ${fixContext.prUrl}`, `- Branch: \`${fixContext.headRef}\`${fixContext.headSha ? ` (head \`${fixContext.headSha.slice(0, 8)}\`)` : ""}`, `- Mergeable: \`${fixContext.mergeable}\``);
+            if (fixContext.failingChecks.length > 0) {
+                lines.push("", "#### Failing CI Checks", ...fixContext.failingChecks.map((c) => `- ${c}`));
+            }
+            if (fixContext.reviewComments.length > 0) {
+                lines.push("", "#### Reviewer Feedback", ...fixContext.reviewComments.map((c) => `- ${c}`));
+            }
+        }
+        if (extraInstruction?.trim()) {
+            lines.push("", "### User Instruction", extraInstruction.trim());
+        }
+        lines.push("", "### Reporting Back to T3 Board", mode === "plan"
+            ? `- Draft a concrete implementation plan (do not modify files or open a PR). When ready, call \`board_report_status\` with \`status: "plan_ready"\`, \`planMarkdown\`, \`summary\`, and \`stepToken: "${stepToken}"\`.`
+            : mode === "fix"
+                ? `- Fix the failing checks / review comments / conflicts on branch \`${fixContext?.headRef ?? ""}\`, run tests, and push to the existing PR #${fixContext?.prNumber ?? ""}. Do NOT open a second PR and do NOT merge. When done or blocked, call \`board_report_status\` with \`status: "ready_for_review" | "needs_you" | "failed"\`, \`summary\`, \`prUrl: "${fixContext?.prUrl ?? ""}"\`, and \`stepToken: "${stepToken}"\`.`
+                : `- Implement the change on this worktree branch, run tests, and open/update a PR containing \`Closes ${issue.key}\`. Do NOT merge the PR. When done or blocked, call \`board_report_status\` with \`status: "ready_for_review" | "needs_you" | "failed"\`, \`summary\`, \`prUrl\`, and \`stepToken: "${stepToken}"\`.`);
+        return lines.join("\n");
+    }
+    toCardView(issue, priorities) {
+        const execution = this.runtime.getExecution(issue.id);
+        const rank = priorities ? (priorities.get(issue.id) ?? null) : null;
+        return {
+            ...issue,
+            lane: deriveCardLane(issue, execution),
+            attention: deriveAttentionBucket(issue, execution),
+            priorityRank: rank,
+            execution,
+        };
+    }
+    emit(detail, cardId) {
+        const event = {
+            type: "board_updated",
+            ...(cardId !== undefined ? { cardId } : {}),
+            detail,
+            at: new Date().toISOString(),
+        };
+        for (const listener of this.listeners)
+            listener(event);
+    }
+}
+function sanitizeErrorMessage(err, secretToken) {
+    const raw = err instanceof Error ? err.message : String(err);
+    return raw
+        .replaceAll(secretToken, "[REDACTED]")
+        .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
+        .replace(/stepToken["']?\s*[:=]\s*["']?[^\s"',}]+/gi, "stepToken: [REDACTED]")
+        .slice(0, 300);
+}
