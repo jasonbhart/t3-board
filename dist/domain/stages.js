@@ -1,3 +1,19 @@
+/**
+ * Select the primary open PR for an issue, preferring:
+ * 1. Ready (`!isDraft`) closing PR
+ * 2. Any ready (`!isDraft`) open PR
+ * 3. Draft (`isDraft`) closing PR
+ * 4. Any open PR
+ */
+export function selectPrimaryOpenPr(pullRequests) {
+    const open = pullRequests.filter((pr) => pr.state === "open");
+    if (open.length === 0)
+        return undefined;
+    return (open.find((pr) => !pr.isDraft && pr.isClosingPr) ??
+        open.find((pr) => !pr.isDraft) ??
+        open.find((pr) => pr.isClosingPr) ??
+        open[0]);
+}
 export const BOARD_LANES = ["queue", "in_progress", "in_review", "done"];
 export const LANE_DEFINITIONS = {
     queue: { id: "queue", label: "Queue" },
@@ -12,17 +28,17 @@ export function isBoardLane(value) {
  * Derive a card's lane from authoritative tracker state + local execution state:
  * 1. Closed issue OR a merged *closing* PR -> `done` (never from a casual mention PR!)
  * 2. Active local execution (`starting`, `running`, `stopping`, `plan_ready`, `needs_you`,
- *    `failed`, `stopped`, `orphaned`) -> `in_progress` (unless an open PR is already in review
- *    and the agent is idle)
- * 3. Open PR attached OR agent reported `reportedPrUrl` -> `in_review`
- * 4. Otherwise -> `queue`
+ *    `failed`, `stopped`, `orphaned`) -> `in_progress`
+ * 3. Ready (non-draft) open PR attached -> `in_review`
+ * 4. Draft open PR attached -> `in_progress` (WIP; overrides `reportedPrUrl` fallback)
+ * 5. Agent reported `reportedPrUrl` awaiting GitHub sync -> `in_review`
+ * 6. Otherwise -> `queue`
  */
 export function deriveCardLane(issue, exec) {
     if (issue.state === "closed" ||
         issue.pullRequests.some((pr) => pr.state === "merged" && pr.isClosingPr)) {
         return "done";
     }
-    const openPr = issue.pullRequests.find((pr) => pr.state === "open");
     // Any active / waiting / failed / stopped / orphaned execution stays visibly in In Progress
     // (including `fix` runs, which automatically return to `in_review` once idle!)
     if (exec.status === "starting" ||
@@ -35,7 +51,11 @@ export function deriveCardLane(issue, exec) {
         exec.status === "orphaned") {
         return "in_progress";
     }
-    if (openPr || exec.reportedPrUrl) {
+    const primaryOpenPr = selectPrimaryOpenPr(issue.pullRequests);
+    if (primaryOpenPr) {
+        return primaryOpenPr.isDraft ? "in_progress" : "in_review";
+    }
+    if (exec.reportedPrUrl) {
         return "in_review";
     }
     if (issue.projectStatus) {
@@ -65,11 +85,11 @@ export function deriveAttentionBucket(issue, exec) {
     const lane = deriveCardLane(issue, exec);
     if (lane === "done")
         return "done";
-    const openPr = issue.pullRequests.find((pr) => pr.state === "open");
-    const prNeedsAttention = openPr !== undefined &&
-        (openPr.checksState === "failing" ||
-            openPr.reviewState === "changes_requested" ||
-            openPr.mergeable === "conflicting");
+    // Draft PR CI failures / conflicts are normal WIP noise and never alarm Needs You
+    const readyOpenPrs = issue.pullRequests.filter((pr) => pr.state === "open" && !pr.isDraft);
+    const prNeedsAttention = readyOpenPrs.some((pr) => pr.checksState === "failing" ||
+        pr.reviewState === "changes_requested" ||
+        pr.mergeable === "conflicting");
     if (exec.status === "needs_you" ||
         exec.status === "plan_ready" ||
         exec.status === "failed" ||
@@ -81,6 +101,10 @@ export function deriveAttentionBucket(issue, exec) {
         return "running";
     }
     if (lane === "in_review") {
+        return "in_review";
+    }
+    // Idle draft PRs appear quietly at the bottom of Now's In Review section rather than buried in Queue
+    if (exec.status === "idle" && issue.pullRequests.some((pr) => pr.state === "open" && pr.isDraft)) {
         return "in_review";
     }
     // Intentional `stopped` stays visible in `in_progress` lane on Board without inflating the urgent Needs You badge

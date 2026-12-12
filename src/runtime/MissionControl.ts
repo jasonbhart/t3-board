@@ -1,4 +1,4 @@
-import { deriveAttentionBucket, deriveCardLane } from "../domain/stages.ts";
+import { deriveAttentionBucket, deriveCardLane, selectPrimaryOpenPr } from "../domain/stages.ts";
 import type {
   BoardCardView,
   ExecutionMode,
@@ -149,7 +149,7 @@ export class MissionControl {
           issue !== null &&
           (issue.state === "closed" ||
             issue.pullRequests.some((pr) => pr.state === "merged" && pr.isClosingPr));
-        const openPr = issue?.pullRequests.find((pr) => pr.state === "open");
+        const openPr = issue ? selectPrimaryOpenPr(issue.pullRequests) : undefined;
 
         if (isDoneOnTracker) {
           if (
@@ -240,6 +240,25 @@ export class MissionControl {
     return this.toCardView(issue);
   }
 
+  /** Mark a linked draft PR as ready for review on the tracker. */
+  async markPrReady(cardIdOrKey: string, prId?: string): Promise<BoardCardView> {
+    if (!this.tracker.markPullRequestReady) {
+      throw new Error("Current tracker does not support marking draft PRs ready for review.");
+    }
+    const issue = await this.tracker.getIssue(cardIdOrKey);
+    if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
+    const openDrafts = issue.pullRequests.filter((p) => p.state === "open" && p.isDraft);
+    const target = prId
+      ? openDrafts.find((p) => p.id === prId)
+      : (openDrafts.find((p) => p.isClosingPr) ?? openDrafts[0]);
+    if (!target) {
+      throw new Error(`No open draft pull request found on ${issue.key}.`);
+    }
+    const updated = await this.tracker.markPullRequestReady(issue.id, target.id);
+    this.emit(`Marked PR #${target.number} ready for review`, updated.id);
+    return this.toCardView(updated);
+  }
+
   async dispatch(
     cardIdOrKey: string,
     mode: ExecutionMode,
@@ -279,7 +298,9 @@ export class MissionControl {
           openPrs.find((p) => p.number === options.targetPrNumber && p.repository === issue.scope) ??
           openPrs.find((p) => p.number === options.targetPrNumber);
       } else {
-        targetPr = openPrs.find((p) => p.repository === issue.scope) ?? openPrs[0];
+        targetPr =
+          selectPrimaryOpenPr(openPrs.filter((p) => p.repository === issue.scope)) ??
+          selectPrimaryOpenPr(openPrs);
       }
       if (!targetPr) {
         throw new Error(`Cannot start Fix PR for ${issue.key}: no matching open pull request is linked.`);

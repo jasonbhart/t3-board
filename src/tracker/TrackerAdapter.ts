@@ -34,5 +34,8 @@ export interface TrackerAdapter {
   /** Close or reopen an issue (native tracker state, used by Done drag-and-drop). */
   setIssueState(cardId: string, state: "open" | "closed"): Promise<TrackerIssue>;
 
+  /** Mark a linked draft PR as ready for review (native GitHub PR action). */
+  markPullRequestReady?(cardId: string, prId: string): Promise<TrackerIssue>;
+
   getSyncHealth(): SyncHealth;
 }

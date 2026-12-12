@@ -188,4 +188,109 @@ describe("GitHubTrackerAdapter v1 correctness, isolation & pinning", () => {
       runtime.close();
     }
   });
+
+  it("marks draft PRs ready via markPullRequestReadyForReview and detects isDraft changes in sync digest", async () => {
+    resetGitHubRateLimitBreaker();
+    const runtime = new RuntimeStore(":memory:");
+    let isDraftRemote = true;
+    let sawMarkReadyMutation = false;
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      if (url.endsWith("/graphql") && bodyStr.includes("markPullRequestReadyForReview")) {
+        sawMarkReadyMutation = true;
+        isDraftRemote = false;
+        return new Response(
+          JSON.stringify({
+            data: { markPullRequestReadyForReview: { pullRequest: { id: "PR_draft_9", isDraft: false } } },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/graphql") && bodyStr.includes("openIssues:")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              viewer: { login: "jason" },
+              rateLimit: { remaining: 4990, resetAt: "2026-12-12T20:00:00Z" },
+              repository: {
+                id: "R_repo123",
+                openIssues: {
+                  nodes: [
+                    {
+                      id: "I_draft9",
+                      number: 9,
+                      title: "Draft toggle test",
+                      body: "",
+                      state: "OPEN",
+                      url: "https://github.com/acme/app/issues/9",
+                      author: { login: "jason" },
+                      createdAt: "2026-12-10T00:00:00Z",
+                      updatedAt: "2026-12-12T00:00:00Z",
+                      repository: { nameWithOwner: "acme/app" },
+                      labels: { nodes: [] },
+                      assignees: { nodes: [] },
+                      closedByPullRequestsReferences: {
+                        nodes: [
+                          {
+                            id: "PR_draft_9",
+                            number: 90,
+                            url: "https://github.com/acme/app/pull/90",
+                            title: "wip: draft",
+                            state: "OPEN",
+                            isDraft: isDraftRemote,
+                            author: { login: "jason" },
+                            headRefName: "wip/9",
+                            headRefOid: "abc",
+                            repository: { nameWithOwner: "acme/app" },
+                            reviewDecision: null,
+                            mergeable: "MERGEABLE",
+                            commits: { nodes: [] },
+                          },
+                        ],
+                      },
+                      timelineItems: { nodes: [] },
+                    },
+                  ],
+                },
+                closedIssues: { nodes: [] },
+              },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    try {
+      const adapter = new GitHubTrackerAdapter({
+        owner: "acme",
+        repo: "app",
+        token: "gho_test",
+        runtimeStore: runtime,
+        fetchImpl: fakeFetch,
+      });
+
+      await adapter.sync();
+      assert.equal((await adapter.getIssue("I_draft9"))?.pullRequests[0]?.isDraft, true);
+
+      // Remote flip draft -> ready (without updatedAt change) MUST register changed = true in digest!
+      isDraftRemote = false;
+      const flipped = await adapter.sync();
+      assert.equal(flipped.changed, true);
+      assert.equal((await adapter.getIssue("I_draft9"))?.pullRequests[0]?.isDraft, false);
+
+      // Flip back to draft and test markPullRequestReady mutation
+      isDraftRemote = true;
+      await adapter.sync();
+      const updated = await adapter.markPullRequestReady("I_draft9", "PR_draft_9");
+      assert.equal(sawMarkReadyMutation, true);
+      assert.equal(updated.pullRequests[0]?.isDraft, false);
+    } finally {
+      resetGitHubRateLimitBreaker();
+      runtime.close();
+    }
+  });
 });

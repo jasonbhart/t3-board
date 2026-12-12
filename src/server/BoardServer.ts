@@ -637,6 +637,17 @@ export class BoardServer {
           return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
         }
       }
+
+      if (method === "POST" && action === "mark-pr-ready") {
+        const body = await readJsonBody(req);
+        const prId = typeof body["prId"] === "string" && body["prId"].trim() ? body["prId"].trim() : undefined;
+        try {
+          const card = await control.markPrReady(cardId, prId);
+          return sendJson(res, 200, card);
+        } catch (err) {
+          return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
     }
 
     return sendJson(res, 404, { error: "Not found" });

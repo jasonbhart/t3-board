@@ -190,6 +190,20 @@ export class MemoryTrackerAdapter implements TrackerAdapter {
     return updated;
   }
 
+  async markPullRequestReady(cardId: string, prId: string): Promise<TrackerIssue> {
+    const issue = await this.getIssue(cardId);
+    if (!issue) throw new Error(`Issue not found: ${cardId}`);
+    const pr = issue.pullRequests.find((p) => p.id === prId);
+    if (!pr) throw new Error(`Pull request not found on ${issue.key}: ${prId}`);
+    const updated: TrackerIssue = {
+      ...issue,
+      pullRequests: issue.pullRequests.map((p) => (p.id === prId ? { ...p, isDraft: false } : p)),
+      updatedAt: new Date().toISOString(),
+    };
+    this.issues.set(issue.id, updated);
+    return updated;
+  }
+
   closeIssue(cardId: string): TrackerIssue {
     const issue = this.issues.get(cardId);
     if (!issue) throw new Error(`Issue not found: ${cardId}`);

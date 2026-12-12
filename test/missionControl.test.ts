@@ -365,6 +365,32 @@ describe("MissionControl v1 hardened lifecycle & invariants", () => {
       assert.equal(reconciled?.execution.status, "idle");
       assert.equal(reconciled?.lane, "in_review");
       assert.match(reconciled?.execution.summary ?? "", /PR #1189/);
+
+      // 5. Draft PRs stay in In Progress (never alarm Needs You even with failing CI) and move to In Review on markPrReady
+      const issue3 = await tracker.createIssue({ title: "Draft PR lifecycle", body: "Brief" });
+      tracker.attachPullRequest(issue3.id, {
+        id: "PR_draft_77",
+        number: 77,
+        repository: tracker.scope,
+        url: "https://github.com/demo/t3-board/pull/77",
+        title: "wip: draft pr",
+        state: "open",
+        isDraft: true,
+        isClosingPr: true,
+        headRef: "wip/draft",
+        headSha: "deadbeef1234",
+        checksState: "failing",
+        reviewState: "pending",
+        mergeable: "conflicting",
+      });
+      const draftCard = await control.getCard(issue3.id);
+      assert.equal(draftCard?.lane, "in_progress");
+      assert.notEqual(draftCard?.attention, "needs_you");
+
+      const readyCard = await control.markPrReady(issue3.id, "PR_draft_77");
+      assert.equal(readyCard.lane, "in_review");
+      assert.equal(readyCard.attention, "needs_you");
+      assert.equal(readyCard.pullRequests[0]?.isDraft, false);
     } finally {
       runtime.close();
     }

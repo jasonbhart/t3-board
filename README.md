@@ -94,7 +94,7 @@ Open any project in T3 Code and click **▶ T3 Board** in the top bar:
 | **Within any single column** | Reorders cards locally in SQLite (zero GitHub writes; persists per column). |
 | **`Queue` → `In Progress`** | Dispatches a **Build** agent (respects dependency gates). |
 | **`In Review` → `In Progress`** | Dispatches **Fix PR** targeting the card's open PR. |
-| **`In Progress` → `In Review`** | Stops an active `Fix PR` run (if running) and returns the open PR card to `In Review`. |
+| **`In Progress` → `In Review`** | Marks a linked **draft** PR ready for review (via GitHub `markPullRequestReadyForReview`), or stops an active `Fix PR` run and returns a ready PR card to `In Review`. |
 | **`In Progress` → `Queue`** | Stops a running agent or returns a stopped/failed/plan-ready card to `Queue` (blocked if `orphaned`). |
 | **Any lane → `Done`** | Opens a confirmation dialog (`Close #N?`), then closes the issue on GitHub (blocked while an agent is running). |
 | **`Done` → `Queue`** | Reopens the issue on GitHub. |

@@ -214,6 +214,7 @@ export class GitHubTrackerAdapter {
                 i.pullRequests.map((p) => [
                     p.id,
                     p.state,
+                    p.isDraft,
                     p.author ?? null,
                     p.mergedAt ?? null,
                     p.isClosingPr,
@@ -424,6 +425,44 @@ export class GitHubTrackerAdapter {
         this.runtime.upsertCachedIssue(this.scope, updated);
         return updated;
     }
+    async markPullRequestReady(cardId, prId) {
+        const existing = await this.getIssue(cardId);
+        if (!existing)
+            throw new Error(`Issue not found: ${cardId}`);
+        const pr = existing.pullRequests.find((p) => p.id === prId);
+        if (!pr)
+            throw new Error(`Pull request not found on ${existing.key}: ${prId}`);
+        if (pr.state !== "open") {
+            throw new Error(`Cannot mark PR #${pr.number} ready: PR is ${pr.state}.`);
+        }
+        if (!pr.isDraft)
+            return existing;
+        const res = await this.fetchImpl(`${API_BASE}/graphql`, {
+            method: "POST",
+            headers: this.baseHeaders(),
+            body: JSON.stringify({
+                query: MARK_PR_READY_MUTATION,
+                variables: { pullRequestId: pr.id },
+            }),
+        });
+        if (!res.ok) {
+            throw new Error(`GitHub mark PR ready failed (${res.status}): ${await res.text()}`);
+        }
+        const payload = (await res.json());
+        if (payload.errors && payload.errors.length > 0) {
+            throw new Error(`GitHub GraphQL error: ${payload.errors.map((e) => e.message).join("; ")}`);
+        }
+        const latest = this.issuesById.get(existing.id) ?? existing;
+        const confirmedDraft = payload.data?.markPullRequestReadyForReview?.pullRequest?.isDraft ?? false;
+        const updated = {
+            ...latest,
+            pullRequests: latest.pullRequests.map((p) => p.id === pr.id ? { ...p, isDraft: confirmedDraft } : p),
+            updatedAt: new Date().toISOString(),
+        };
+        this.issuesById.set(updated.id, updated);
+        this.runtime.upsertCachedIssue(this.scope, updated);
+        return updated;
+    }
     getSyncHealth() {
         const st = this.runtime.getSyncState(this.scope);
         return {
@@ -626,6 +665,16 @@ const ISSUES_BY_IDS_QUERY = `
 query($ids: [ID!]!) {
   nodes(ids: $ids) {
     ... on Issue { ${ISSUE_FIELDS_FRAGMENT} }
+  }
+}
+`;
+const MARK_PR_READY_MUTATION = `
+mutation($pullRequestId: ID!) {
+  markPullRequestReadyForReview(input: { pullRequestId: $pullRequestId }) {
+    pullRequest {
+      id
+      isDraft
+    }
   }
 }
 `;
