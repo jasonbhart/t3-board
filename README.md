@@ -1,6 +1,6 @@
 # T3 Board
 
-Zero-fork multi-project Kanban & agent Mission Control for **T3 Code**, backed read-first by **GitHub Issues & Pull Requests** with local-only SQLite execution state (`node:sqlite`, zero runtime npm dependencies).
+Zero-fork multi-project Kanban & agent Mission Control for **[T3 Code](https://t3.codes)** ([GitHub](https://github.com/pingdotgg/t3code)), backed read-first by **GitHub Issues & Pull Requests** with local-only SQLite execution state (`node:sqlite`, zero runtime npm dependencies).
 
 ## Why T3 Board?
 - **Zero fork required:** Runs alongside stock **T3 Code** (`v0.1.16+`) using its official Project Scripts, in-app Browser surface, OAuth + WebSocket orchestration protocol v2, and Streamable HTTP MCP.
@@ -14,7 +14,7 @@ Zero-fork multi-project Kanban & agent Mission Control for **T3 Code**, backed r
 - **Node.js `>= 22.13`** (tested on Node 24 & Node 26)
 - **Git** (modern Git or older Linux Git `< 2.31`)
 - **GitHub auth:** [`gh auth login`](https://cli.github.com/) (recommended) or `GITHUB_TOKEN` / `GH_TOKEN`
-- **T3 Code** (`v0.1.16+`) running on the machine where your repositories live
+- **[T3 Code](https://t3.codes)** (`v0.1.16+`, [pingdotgg/t3code](https://github.com/pingdotgg/t3code)) running on the machine where your repositories live
 
 ---
 
@@ -188,6 +188,13 @@ npm run typecheck
 npm run build
 npm test
 ```
+
+---
+
+## Credits & Inspiration
+
+- **[T3 Code](https://t3.codes)** ([github.com/pingdotgg/t3code](https://github.com/pingdotgg/t3code)) — the open-source multi-agent control plane that T3 Board extends via its native project scripts, browser preview surface, orchestration protocol, and MCP support.
+- **[t3o](https://github.com/brentkelly/t3o)** — inspired this project's Kanban and agent Mission Control workflow, motivating us to bring a similar project-management experience to stock T3 Code without maintaining a separate fork.
 
 ---
 
