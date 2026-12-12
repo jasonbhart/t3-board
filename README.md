@@ -77,7 +77,7 @@ Open any project in T3 Code and click **▶ T3 Board** in the top bar:
 ### Agent Workflow
 | Action | What It Does |
 |---|---|
-| **Plan** | Launches a T3 Code thread in `plan` mode (`approval-required`). Agent drafts a Markdown plan and calls `board_report_status(status: "plan_ready")`. |
+| **Plan** | Launches a T3 Code thread in `plan` interaction mode (honoring your configured T3 Code `defaultRuntimeMode`). Agent drafts a Markdown plan and calls `board_report_status(status: "plan_ready")`. |
 | **Approve & Build** | Atomically locks the exact displayed plan revision (`expectedPlanRevision`), verifies GitHub issue dependencies (fail-closed), provisions an isolated git worktree branched from the default branch, and launches a verified `existing_worktree` T3 thread. |
 | **Build** | Provisions an isolated worktree and dispatches a `build` thread directly (respecting fail-closed dependency checks; use **Build anyway** with inline confirmation to override). |
 | **Fix PR** | Targets a specific open PR, checks out its exact `headRef` (verifying `headSha` and worktree cleanliness), and injects failing CI check names, top-level reviews, and unresolved inline diff `reviewThreads` into the prompt. |

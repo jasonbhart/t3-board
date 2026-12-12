@@ -812,7 +812,11 @@ export class LiveT3Bridge implements T3Bridge {
   private async resolveProject(
     cred: T3PairingCredential,
     projectRoot: string,
-  ): Promise<{ readonly id: string; readonly modelSelection: T3ModelSelection }> {
+  ): Promise<{
+    readonly id: string;
+    readonly modelSelection: T3ModelSelection;
+    readonly runtimeMode: string;
+  }> {
     const res = await this.fetchImpl(`${cred.serverUrl}/api/orchestration/shell`, {
       headers: {
         Authorization: `Bearer ${cred.accessToken}`,
@@ -837,48 +841,49 @@ export class LiveT3Bridge implements T3Bridge {
       throw new Error(`Project ${projectRoot} is not registered in T3 Code. Open it in T3 Code first.`);
     }
 
-    let modelSelection = match.defaultModelSelection ?? this.defaultModelSelection ?? null;
     let configErrMsg: string | null = null;
-    if (!modelSelection) {
-      // Fallback: inspect server.getConfig for global defaultModelSelection or first ready provider/model
-      const cfg = (await this.callWsRpc(cred, "server.getConfig", {}).catch((e) => {
-        configErrMsg = e instanceof Error ? e.message : String(e);
-        return null;
-      })) as {
-        readonly settings?: {
-          readonly defaultModelSelection?: T3ModelSelection | null;
-          readonly fallbackModelSelection?: T3ModelSelection | null;
-        };
-        readonly providers?: readonly {
-          readonly instanceId?: string;
-          readonly enabled?: boolean;
-          readonly status?: string;
-          readonly ready?: boolean;
-          readonly models?: readonly {
-            readonly slug?: string;
-            readonly id?: string;
-            readonly isDefault?: boolean;
-          }[];
+    const cfg = (await this.callWsRpc(cred, "server.getConfig", {}).catch((e) => {
+      configErrMsg = e instanceof Error ? e.message : String(e);
+      return null;
+    })) as {
+      readonly settings?: {
+        readonly defaultModelSelection?: T3ModelSelection | null;
+        readonly fallbackModelSelection?: T3ModelSelection | null;
+        readonly defaultRuntimeMode?: string | null;
+      };
+      readonly providers?: readonly {
+        readonly instanceId?: string;
+        readonly enabled?: boolean;
+        readonly status?: string;
+        readonly ready?: boolean;
+        readonly models?: readonly {
+          readonly slug?: string;
+          readonly id?: string;
+          readonly isDefault?: boolean;
         }[];
-      } | null;
+      }[];
+    } | null;
 
-      modelSelection =
-        cfg?.settings?.defaultModelSelection ?? cfg?.settings?.fallbackModelSelection ?? null;
+    let modelSelection =
+      match.defaultModelSelection ??
+      this.defaultModelSelection ??
+      cfg?.settings?.defaultModelSelection ??
+      cfg?.settings?.fallbackModelSelection ??
+      null;
 
-      if (!modelSelection) {
-        const readyProv = (cfg?.providers ?? []).find(
-          (p) =>
-            p.enabled !== false &&
-            (p.status === "ready" || p.ready === true) &&
-            p.instanceId &&
-            (p.models?.length ?? 0) > 0,
-        );
-        const chosenModel =
-          readyProv?.models?.find((m) => m.isDefault) ?? readyProv?.models?.[0];
-        const modelSlug = chosenModel?.slug ?? chosenModel?.id;
-        if (readyProv?.instanceId && modelSlug) {
-          modelSelection = { instanceId: readyProv.instanceId, model: modelSlug };
-        }
+    if (!modelSelection) {
+      const readyProv = (cfg?.providers ?? []).find(
+        (p) =>
+          p.enabled !== false &&
+          (p.status === "ready" || p.ready === true) &&
+          p.instanceId &&
+          (p.models?.length ?? 0) > 0,
+      );
+      const chosenModel =
+        readyProv?.models?.find((m) => m.isDefault) ?? readyProv?.models?.[0];
+      const modelSlug = chosenModel?.slug ?? chosenModel?.id;
+      if (readyProv?.instanceId && modelSlug) {
+        modelSelection = { instanceId: readyProv.instanceId, model: modelSlug };
       }
     }
     if (!modelSelection) {
@@ -886,7 +891,9 @@ export class LiveT3Bridge implements T3Bridge {
         `Project ${projectRoot} has no default model selection configured in T3 Code${configErrMsg ? ` (server.getConfig failed: ${configErrMsg})` : ""}. Select a default model in T3 Code first.`,
       );
     }
-    return { id: match.id, modelSelection };
+
+    const runtimeMode = cfg?.settings?.defaultRuntimeMode ?? "full-access";
+    return { id: match.id, modelSelection, runtimeMode };
   }
 
   private async launchViaWsRpc(
@@ -900,7 +907,7 @@ export class LiveT3Bridge implements T3Bridge {
       projectId: project.id,
       title: input.title,
       modelSelection: project.modelSelection,
-      runtimeMode: mode === "plan" ? "approval-required" : "auto-accept-edits",
+      runtimeMode: project.runtimeMode,
       interactionMode: mode === "plan" ? "plan" : "default",
       workspaceStrategy: input.worktreePath
         ? {
