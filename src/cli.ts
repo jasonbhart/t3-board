@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BoardMcpServer } from "./mcp/McpServer.ts";
 import { BoardHub } from "./runtime/BoardHub.ts";
@@ -42,6 +43,99 @@ function parseArgs(argv: readonly string[]): {
     }
   }
   return { cmd, flags, positionals };
+}
+
+function defaultHubLogPath(): string {
+  return join(homedir(), ".t3-board", "hub.log");
+}
+
+async function isHubReachable(host: string, port: number, hubToken: string): Promise<boolean> {
+  try {
+    const res = await fetch(`http://${host}:${port}/api/projects`, {
+      headers: { "X-T3-Board-Token": hubToken },
+      signal: AbortSignal.timeout(800),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForHubState(
+  host: string,
+  port: number,
+  hubToken: string,
+  wantUp: boolean,
+  timeoutMs = 5000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if ((await isHubReachable(host, port, hubToken)) === wantUp) {
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  return (await isHubReachable(host, port, hubToken)) === wantUp;
+}
+
+async function stopRunningHub(host: string, port: number, hubToken: string): Promise<boolean> {
+  try {
+    const res = await fetch(`http://${host}:${port}/api/hub/shutdown`, {
+      method: "POST",
+      headers: { "X-T3-Board-Token": hubToken },
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) return false;
+    await waitForHubState(host, port, hubToken, false, 3000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function spawnDetachedHub(input: {
+  readonly cliEntryPath: string;
+  readonly host: string;
+  readonly port: number;
+  readonly hubToken: string;
+  readonly projectDir?: string;
+  readonly tracker?: "auto" | "github" | "memory";
+  readonly repo?: string;
+  readonly syncInterval?: string;
+}): Promise<{ readonly ready: boolean; readonly logPath: string }> {
+  const logPath = defaultHubLogPath();
+  mkdirSync(dirname(logPath), { recursive: true });
+  const logFd = openSync(logPath, "a");
+  const args = [
+    input.cliEntryPath,
+    "serve",
+    "--daemon",
+    "--host",
+    input.host,
+    "--port",
+    String(input.port),
+    "--tracker",
+    input.tracker ?? "memory",
+    ...(input.projectDir ? ["--project-dir", input.projectDir] : []),
+    ...(input.repo ? ["--repo", input.repo] : []),
+    ...(input.syncInterval ? ["--sync-interval", input.syncInterval] : []),
+  ];
+  try {
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      windowsHide: true,
+    });
+    child.unref();
+  } finally {
+    try {
+      closeSync(logFd);
+    } catch {
+      // Ignore close error
+    }
+  }
+  const ready = await waitForHubState(input.host, input.port, input.hubToken, true, 6000);
+  return { ready, logPath };
 }
 
 /** Check if a T3 Board hub is already running on host:port and attach this project to it. */
@@ -102,19 +196,67 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "start") {
+    const port = Number.parseInt(flags.get("port") ?? "7840", 10);
+    const host = flags.get("host") ?? "127.0.0.1";
+    const hubToken = loadOrCreateHubSessionToken(port);
+    if (await isHubReachable(host, port, hubToken)) {
+      console.log(`T3 Board hub is already running on http://${host}:${port}.`);
+      return;
+    }
+    const cliEntryPath = fileURLToPath(import.meta.url);
+    const { ready, logPath } = await spawnDetachedHub({
+      cliEntryPath,
+      host,
+      port,
+      hubToken,
+      projectDir: flags.get("project-dir"),
+      tracker: (flags.get("tracker") as "auto" | "github" | "memory" | undefined) ?? "memory",
+      repo: flags.get("repo"),
+      syncInterval: flags.get("sync-interval"),
+    });
+    if (!ready) {
+      console.error(`T3 Board hub did not come up on http://${host}:${port} in time. Check ${logPath}`);
+      process.exit(1);
+    }
+    console.log(`Started T3 Board hub in background on http://${host}:${port} (log: ${logPath}).`);
+    return;
+  }
+
+  if (cmd === "restart") {
+    const port = Number.parseInt(flags.get("port") ?? "7840", 10);
+    const host = flags.get("host") ?? "127.0.0.1";
+    const hubToken = loadOrCreateHubSessionToken(port);
+    await stopRunningHub(host, port, hubToken);
+    const cliEntryPath = fileURLToPath(import.meta.url);
+    const { ready, logPath } = await spawnDetachedHub({
+      cliEntryPath,
+      host,
+      port,
+      hubToken,
+      projectDir: flags.get("project-dir"),
+      tracker: (flags.get("tracker") as "auto" | "github" | "memory" | undefined) ?? "memory",
+      repo: flags.get("repo"),
+      syncInterval: flags.get("sync-interval"),
+    });
+    if (!ready) {
+      console.error(`T3 Board hub failed to restart on http://${host}:${port}. Check ${logPath}`);
+      process.exit(1);
+    }
+    console.log(`Restarted T3 Board hub in background on http://${host}:${port} (log: ${logPath}).`);
+    return;
+  }
+
   if (cmd === "stop") {
     const port = Number.parseInt(flags.get("port") ?? "7840", 10);
     const host = flags.get("host") ?? "127.0.0.1";
     const hubToken = loadOrCreateHubSessionToken(port);
-    try {
-      const res = await fetch(`http://${host}:${port}/api/hub/shutdown`, {
-        method: "POST",
-        headers: { "X-T3-Board-Token": hubToken },
-      });
-      console.log(res.ok ? `Stopped T3 Board hub on http://${host}:${port}.` : `Hub returned ${res.status}.`);
-    } catch {
-      console.log(`No T3 Board hub running on http://${host}:${port}.`);
-    }
+    const stopped = await stopRunningHub(host, port, hubToken);
+    console.log(
+      stopped
+        ? `Stopped T3 Board hub on http://${host}:${port}.`
+        : `No T3 Board hub running on http://${host}:${port}.`,
+    );
     return;
   }
 
@@ -173,6 +315,21 @@ async function main(): Promise<void> {
     if (res.skipped.length > 0) {
       console.log(`Skipped ${res.skipped.length} project(s): ${res.skipped.map((s) => `${s.title} (${s.reason})`).join(", ")}`);
     }
+    // Ensure the detached background hub is already listening so clicking `▶ T3 Board` opens instantly!
+    if (!(await isHubReachable("127.0.0.1", port, hubToken))) {
+      const { ready, logPath } = await spawnDetachedHub({
+        cliEntryPath,
+        host: "127.0.0.1",
+        port,
+        hubToken,
+        tracker: "memory",
+      });
+      if (ready) {
+        console.log(`Started T3 Board hub daemon on http://127.0.0.1:${port} (log: ${logPath}).`);
+      }
+    } else {
+      console.log(`T3 Board hub daemon is already running on http://127.0.0.1:${port}.`);
+    }
     return;
   }
 
@@ -208,7 +365,7 @@ async function main(): Promise<void> {
     if (!scripts.some((s) => s["name"] === "T3 Board")) {
       scripts.push({
         name: "T3 Board",
-        command: `npx t3-board serve --tracker auto --port ${port}`,
+        command: `npx t3-board open --tracker auto --port ${port}`,
         icon: "play",
         previewUrl: `http://127.0.0.1:${port}/?project=${encodeURIComponent(scope)}`,
         autoOpenPreview: true,
@@ -234,16 +391,19 @@ async function main(): Promise<void> {
       requestedTrackerRaw === "github" || requestedTrackerRaw === "memory" ? requestedTrackerRaw : "auto";
     const explicitRepoStr = flags.get("repo") ?? envInfo.repoConfig?.repo;
     const hubToken = loadOrCreateHubSessionToken(port);
+    const isDaemonChild = flags.get("daemon") === "true";
 
     // If a T3 Board hub is already running on host:port, seamlessly attach this project to it!
-    const attached = await tryAttachToRunningHub({
-      host,
-      port,
-      hubToken,
-      projectDir: envInfo.projectDir,
-      tracker: requestedTracker,
-      repo: explicitRepoStr,
-    });
+    const attached = isDaemonChild
+      ? null
+      : await tryAttachToRunningHub({
+          host,
+          port,
+          hubToken,
+          projectDir: envInfo.projectDir,
+          tracker: requestedTracker,
+          repo: explicitRepoStr,
+        });
 
     if (attached) {
       const authUrl = `http://${host}:${port}/auth?token=${encodeURIComponent(hubToken)}&project=${encodeURIComponent(attached.id)}`;
@@ -261,6 +421,37 @@ async function main(): Promise<void> {
       };
       process.on("SIGINT", stopKeepAlive);
       process.on("SIGTERM", stopKeepAlive);
+      return;
+    }
+
+    // `t3-board open` spawns the hub as a detached background daemon so closing the T3 Code
+    // terminal tab never kills the hub or interrupts active agent MCP status reports.
+    if (cmd === "open") {
+      const cliEntryPath = fileURLToPath(import.meta.url);
+      const { ready, logPath } = await spawnDetachedHub({
+        cliEntryPath,
+        host,
+        port,
+        hubToken,
+        projectDir: envInfo.projectDir,
+        tracker: requestedTracker,
+        repo: explicitRepoStr,
+        syncInterval: flags.get("sync-interval"),
+      });
+      if (!ready) {
+        console.error(`T3 Board hub failed to start on http://${host}:${port}. Check ${logPath}`);
+        process.exit(1);
+      }
+      const scope =
+        explicitRepoStr ??
+        (envInfo.remote?.forge === "github"
+          ? `${envInfo.remote.owner}/${envInfo.remote.repo}`
+          : "demo/t3-board");
+      const authUrl = `http://${host}:${port}/auth?token=${encodeURIComponent(hubToken)}&project=${encodeURIComponent(scope)}`;
+      console.log(`Started T3 Board hub daemon on http://${host}:${port} (log: ${logPath})`);
+      console.log(`  Open UI : ${authUrl}`);
+      console.log(`  MCP     : http://${host}:${port}/mcp (shared across all projects)`);
+      console.log(`  Tip     : If the preview tab opened before startup finished, hit Refresh once — the hub stays running in the background.`);
       return;
     }
 
@@ -355,11 +546,13 @@ async function main(): Promise<void> {
   console.log(`T3 Board — Zero-fork Multi-Project Mission Control for T3 Code
 
 Commands:
-  serve     [--tracker auto|github|memory] [--repo owner/name] [--project-dir path] [--sync-interval 30] [--port 7840]
-  open      [--tracker auto|github|memory] [--repo owner/name] [--project-dir path] [--port 7840]
-  stop      [--port 7840]  Stop the running T3 Board hub daemon
-  install   [--port 7840]  Add the T3 Board script to EVERY existing T3 Code project
+  install   [--port 7840]  Add the T3 Board script to EVERY existing T3 Code project & start hub daemon
   uninstall                Remove the T3 Board script from all T3 Code projects
+  start     [--port 7840]  Start the detached background T3 Board hub daemon
+  restart   [--port 7840]  Restart the background T3 Board hub daemon (use after git pull)
+  stop      [--port 7840]  Gracefully stop the running T3 Board hub daemon
+  open      [--tracker auto|github|memory] [--repo owner/name] [--project-dir path] [--port 7840]
+  serve     [--tracker auto|github|memory] [--repo owner/name] [--project-dir path] [--sync-interval 30] [--port 7840]
   pair      [pairing-url]  Auto-pair with local T3 Code (or pass a remote URL)
   init      [--port 7840]
   status    [--project-dir path] [--port 7840]`);

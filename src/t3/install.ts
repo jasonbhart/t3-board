@@ -48,8 +48,8 @@ export async function installT3BoardIntoProjects(
 
     const scope = ghScope ?? "demo/t3-board";
     const command = ghScope
-      ? `node "${options.cliEntryPath}" serve --tracker auto --project-dir "${proj.workspaceRoot}" --port ${options.port}`
-      : `node "${options.cliEntryPath}" serve --tracker memory --port ${options.port}`;
+      ? `node "${options.cliEntryPath}" open --tracker auto --project-dir "${proj.workspaceRoot}" --port ${options.port}`
+      : `node "${options.cliEntryPath}" open --tracker memory --port ${options.port}`;
 
     const script: T3ProjectScript = {
       id: "t3-board",

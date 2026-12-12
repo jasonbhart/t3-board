@@ -111,18 +111,13 @@ Open any project in T3 Code and click **▶ T3 Board** in the top bar:
 
 ## Multi-Project Concurrency & Updates
 
-- **Multiple projects at once:** When the hub is already running on `:7840`, clicking **▶ T3 Board** in a second project attaches that repository to the live hub instead of hitting `EADDRINUSE`. Open as many T3 Code preview tabs as you want — each stays pinned to its own `?project=owner/repo` URL.
-- **Updating after `git pull`:** Because the hub stays resident in memory, stop the old daemon before re-opening:
+- **Multiple projects at once:** `t3-board install` and `t3-board open` run the hub as a **detached background daemon** (`~/.t3-board/hub.log`), so closing a project script terminal never kills the hub or drops agent MCP reports, and clicking **▶ T3 Board** in any project opens instantaneously (port `7840` is already listening before T3 Code's `autoOpenPreview` fires!).
+- **Updating after `git pull`:** Restart the background daemon cleanly in one command so port `7840` is immediately ready before you click **▶ T3 Board**:
   ```bash
   git -C ~/t3-board pull
-  node ~/t3-board/dist/cli.js stop
+  node ~/t3-board/dist/cli.js restart
   ```
-  Then click **▶ T3 Board** in T3 Code to start the updated build.
-- **Optional 24/7 background hub (Linux / WSL / macOS):**
-  ```bash
-  nohup node ~/t3-board/dist/cli.js serve --tracker memory --port 7840 >/tmp/t3-board.log 2>&1 &
-  ```
-  The hub auto-discovers all your GitHub-backed T3 Code projects in the background and keeps `http://127.0.0.1:7840/mcp` permanently reachable.
+- **Manual daemon controls:** Use `start`, `restart`, `stop`, or `status` at any time (and `serve` if you want foreground output for debugging or systemd/launchd).
 
 ---
 
@@ -141,20 +136,26 @@ Open any project in T3 Code and click **▶ T3 Board** in the top bar:
 
 ```text
 t3-board install   [--port 7840] [--all true|false]
-                   Auto-pair & add the T3 Board script to all active T3 Code projects
+                   Auto-pair, add the T3 Board script to all active T3 Code projects, and start the background hub
 
 t3-board uninstall Remove only the T3 Board script from all T3 Code projects
 
-t3-board serve     [--tracker auto|github|memory] [--repo owner/name]
-                   [--project-dir path] [--sync-interval 30] [--port 7840]
-                   Start the shared multi-project hub (or attach to an already-running hub)
+t3-board start     [--port 7840]
+                   Start the detached background T3 Board hub daemon (logs to ~/.t3-board/hub.log)
 
-t3-board open      [--tracker auto|github|memory] [--repo owner/name]
-                   [--project-dir path] [--port 7840]
-                   Attach a repository to the running hub and exit (or start the hub)
+t3-board restart   [--port 7840]
+                   Stop and restart the detached background T3 Board hub daemon (use after git pull)
 
 t3-board stop      [--port 7840]
                    Gracefully stop the running T3 Board hub daemon
+
+t3-board open      [--tracker auto|github|memory] [--repo owner/name]
+                   [--project-dir path] [--port 7840]
+                   Attach a repository to the running hub (or start the detached hub daemon if cold)
+
+t3-board serve     [--tracker auto|github|memory] [--repo owner/name]
+                   [--project-dir path] [--sync-interval 30] [--port 7840]
+                   Run the shared multi-project hub in the foreground
 
 t3-board pair      [pairing-url] [--server http://127.0.0.1:3773]
                    Auto-pair locally (or pass an explicit remote pairing URL)
