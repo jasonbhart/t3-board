@@ -700,33 +700,32 @@
       }
 
       /** Only Needs-You actions get `.primary` blue so the user's eye snaps to urgent items. */
-      function primaryActionHtml(card) {
+      function primaryActionHtml(card, inDetail = false) {
         const ex = card.execution;
         const openPr = card.pullRequests.find((p) => p.state === "open");
         const unmetDeps = card.dependencies.filter((d) => !d.met);
 
         if (ex.status === "running" || ex.status === "starting" || ex.status === "stopping") {
-          const openBtn = ex.activeThreadUrl
-            ? `<a class="btn sm" href="${escapeHtml(ex.activeThreadUrl)}" target="_blank" rel="noreferrer" data-stop-prop>Thread ↗</a>`
-            : "";
-          return `${openBtn}<button class="sm danger" data-action="stop" data-id="${escapeHtml(card.id)}" ${ex.status === "stopping" ? "disabled" : ""}>Stop</button>`;
+          return `<button class="sm danger" data-action="stop" data-id="${escapeHtml(card.id)}" ${ex.status === "stopping" ? "disabled" : ""}>Stop</button>`;
         }
         if (ex.status === "orphaned") {
-          const openBtn = ex.activeThreadUrl
-            ? `<a class="btn sm" href="${escapeHtml(ex.activeThreadUrl)}" target="_blank" rel="noreferrer" data-stop-prop>Thread ↗</a>`
-            : "";
-          return `${openBtn}<button class="sm primary" data-action="stop" data-id="${escapeHtml(card.id)}">Retry Stop</button>`;
+          return `<button class="sm primary" data-action="stop" data-id="${escapeHtml(card.id)}">Retry Stop</button>`;
         }
         if (ex.status === "needs_you") {
-          const replyBtn = ex.activeThreadUrl
-            ? `<a class="btn sm primary" href="${escapeHtml(ex.activeThreadUrl)}" target="_blank" rel="noreferrer" data-stop-prop>Reply in Thread ↗</a>`
-            : `<button class="sm primary" data-action="dispatch" data-mode="${ex.mode || "build"}" data-id="${escapeHtml(card.id)}">Restart</button>`;
+          const replyBtn = inDetail
+            ? ""
+            : ex.activeThreadId
+              ? `<button class="sm primary" data-action="focus-reply" data-id="${escapeHtml(card.id)}">Reply</button>`
+              : `<button class="sm primary" data-action="dispatch" data-mode="${ex.mode || "build"}" data-id="${escapeHtml(card.id)}">Restart</button>`;
           return `${replyBtn}<button class="sm danger" data-action="stop" data-id="${escapeHtml(card.id)}">Stop</button>`;
         }
         if (ex.status === "plan_ready") {
           return `<button class="sm primary" data-action="approve-plan" data-plan-rev="${ex.planRevision}" data-id="${escapeHtml(card.id)}">Approve &amp; Build</button>`;
         }
         if (ex.status === "failed") {
+          if (ex.activeThreadId) {
+            return `<button class="sm primary" data-action="resume" data-id="${escapeHtml(card.id)}">Resume</button>`;
+          }
           const prAttrs =
             ex.mode === "fix" && (ex.targetPrId || ex.targetPrNumber)
               ? `${ex.targetPrId ? `data-pr-id="${escapeHtml(ex.targetPrId)}"` : ""} ${ex.targetPrNumber ? `data-pr="${ex.targetPrNumber}"` : ""}`
@@ -734,6 +733,9 @@
           return `<button class="sm primary" data-action="dispatch" data-mode="${ex.mode || "build"}" ${prAttrs} data-id="${escapeHtml(card.id)}">Retry</button>`;
         }
         if (ex.status === "stopped") {
+          if (ex.activeThreadId) {
+            return `<button class="sm" data-action="resume" data-id="${escapeHtml(card.id)}">Resume</button><button class="sm" data-action="dismiss" data-id="${escapeHtml(card.id)}">Queue</button>`;
+          }
           const prAttrs =
             ex.mode === "fix" && (ex.targetPrId || ex.targetPrNumber)
               ? `${ex.targetPrId ? `data-pr-id="${escapeHtml(ex.targetPrId)}"` : ""} ${ex.targetPrNumber ? `data-pr="${ex.targetPrNumber}"` : ""}`
@@ -1204,6 +1206,12 @@
 
             const id = btn.dataset.id;
             const action = btn.dataset.action;
+            if (action === "focus-reply") {
+              focusedCardId = id;
+              openDetail(id);
+              requestAnimationFrame(() => document.getElementById("replyInput")?.focus());
+              return;
+            }
             // ONLY read the detail-pane note when the button is INSIDE #detailPane (never leak across cards!)
             const inDetailPane = Boolean(btn.closest("#detailPane"));
             const noteInput = inDetailPane ? document.getElementById("extraInstructionInput") : null;
@@ -1224,6 +1232,31 @@
                   body: JSON.stringify(payload),
                 });
                 if (noteInput) noteInput.value = "";
+              } else if (action === "resume") {
+                const payload = {
+                  ...(btn.dataset.force === "1" ? { forceIgnoreDependencies: true } : {}),
+                  ...(extraInstruction ? { extraInstruction } : {}),
+                };
+                await api(`/api/cards/${encodeURIComponent(id)}/resume`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(payload),
+                });
+                if (noteInput) noteInput.value = "";
+              } else if (action === "reply") {
+                const replyInput = document.getElementById("replyInput");
+                const message = replyInput ? replyInput.value.trim() : "";
+                if (!message) {
+                  showToast("Enter a reply message first.", true);
+                  replyInput?.focus();
+                  return;
+                }
+                await api(`/api/cards/${encodeURIComponent(id)}/reply`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ message }),
+                });
+                if (replyInput) replyInput.value = "";
               } else if (action === "approve-plan") {
                 const payload = {
                   ...(btn.dataset.planRev ? { expectedPlanRevision: Number(btn.dataset.planRev) } : {}),
@@ -1284,6 +1317,7 @@
         const savedScroll = resetInput ? 0 : (prevBody ? prevBody.scrollTop : 0);
         const prevDetailsOpen = resetInput ? false : (pane.querySelector("details")?.open ?? false);
         const prevNote = resetInput ? "" : (pane.querySelector("#extraInstructionInput")?.value ?? "");
+        const prevReply = resetInput ? "" : (pane.querySelector("#replyInput")?.value ?? "");
 
         const ex = card.execution;
         const unmetDeps = card.dependencies.filter((d) => !d.met);
@@ -1299,10 +1333,14 @@
           ex.status === "failed" ||
           ex.status === "plan_ready" ||
           ex.status === "needs_you";
-        const showLastThread =
-          Boolean(ex.activeThreadUrl) &&
-          !isBusyOrOrphaned &&
-          ex.status !== "needs_you";
+        const showInlineReply =
+          Boolean(ex.activeThreadId) && (ex.status === "needs_you" || ex.status === "running");
+        const showNewRun =
+          Boolean(ex.activeThreadId) && (ex.status === "stopped" || ex.status === "failed");
+        const newRunPrAttrs =
+          ex.mode === "fix" && (ex.targetPrId || ex.targetPrNumber)
+            ? `${ex.targetPrId ? `data-pr-id="${escapeHtml(ex.targetPrId)}"` : ""} ${ex.targetPrNumber ? `data-pr="${ex.targetPrNumber}"` : ""}`
+            : "";
 
         pane.innerHTML = `
           <div class="detail-head">
@@ -1312,14 +1350,19 @@
             </div>
             <div style="font-weight:600;font-size:15px;line-height:1.35">${escapeHtml(card.title)}</div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-              ${primaryActionHtml(card)}
+              ${primaryActionHtml(card, true)}
+              ${showNewRun ? `<button class="sm" data-action="dispatch" data-mode="${ex.mode || "build"}" ${newRunPrAttrs} data-id="${escapeHtml(card.id)}">New Run</button>` : ""}
               ${showRevisePlan ? `<button class="sm" data-action="dispatch" data-mode="plan" data-id="${escapeHtml(card.id)}">Revise Plan</button>` : ""}
               ${canOverrideDeps && !isBusyOrOrphaned && card.lane !== "done" ? `<button class="sm warn" data-action="dispatch" data-mode="build" data-force="1" data-confirm="Confirm override?" data-id="${escapeHtml(card.id)}">Build anyway</button>` : ""}
               ${showDismiss && ex.status !== "stopped" ? `<button class="sm" data-action="dismiss" data-id="${escapeHtml(card.id)}">Return to Queue</button>` : ""}
               ${ex.worktreePath && !isBusyOrOrphaned && (ex.status === "stopped" || ex.status === "failed" || card.lane === "done") ? `<button class="sm danger" data-action="discard-worktree" data-confirm="Confirm delete?" data-id="${escapeHtml(card.id)}">Discard worktree</button>` : ""}
-              ${showLastThread ? `<a class="btn sm" href="${escapeHtml(ex.activeThreadUrl)}" target="_blank" rel="noreferrer">Last Thread ↗</a>` : ""}
             </div>
-            ${card.lane !== "done" && !isBusyOrOrphaned ? `<input id="extraInstructionInput" type="text" placeholder="Optional note for agent (applies to actions in this panel)…" value="${escapeHtml(prevNote)}" style="font-size:12px;padding:5px 8px" />` : ""}
+            ${showInlineReply ? `
+              <div style="display:flex;gap:6px;align-items:center">
+                <input id="replyInput" type="text" placeholder="${ex.status === "needs_you" ? "Reply to agent in thread…" : "Send follow-up to running thread…"}" value="${escapeHtml(prevReply)}" style="flex:1;font-size:12px;padding:6px 8px" />
+                <button id="sendReplyBtn" class="sm ${ex.status === "needs_you" ? "primary" : ""}" data-action="reply" data-id="${escapeHtml(card.id)}">${ex.status === "needs_you" ? "Send Reply" : "Send"}</button>
+              </div>` : ""}
+            ${card.lane !== "done" && !isBusyOrOrphaned && !showInlineReply ? `<input id="extraInstructionInput" type="text" placeholder="Optional note for agent (applies to actions in this panel)…" value="${escapeHtml(prevNote)}" style="font-size:12px;padding:5px 8px" />` : ""}
           </div>
 
           <div class="detail-body">
@@ -1373,7 +1416,7 @@
                 <div>Status: <code>${ex.status}</code> · Attempt: <code>${ex.attempt}</code></div>
                 ${ex.branchName ? `<div>Branch: <code>${escapeHtml(ex.branchName)}</code></div>` : ""}
                 ${ex.worktreePath ? `<div>Worktree: <code>${escapeHtml(ex.worktreePath)}</code></div>` : ""}
-                ${ex.activeThreadId ? `<div>Thread: ${ex.activeThreadUrl ? `<a href="${escapeHtml(ex.activeThreadUrl)}" target="_blank" rel="noreferrer">${escapeHtml(ex.activeThreadId)} ↗</a>` : `<code>${escapeHtml(ex.activeThreadId)}</code>`}</div>` : ""}
+                ${ex.activeThreadId ? `<div>Thread: <code>${escapeHtml(ex.activeThreadId)}</code></div>` : ""}
                 ${ex.events.length ? `<div>${ex.events.slice(0, 6).map((ev) => `<div>• ${escapeHtml(ev.summary)}</div>`).join("")}</div>` : ""}
               </div>
             </details>
@@ -1382,6 +1425,15 @@
 
         pane.querySelector(".detail-body").scrollTop = savedScroll;
         pane.querySelector("#closeDetailBtn").onclick = closeDetail;
+        const replyInputEl = pane.querySelector("#replyInput");
+        if (replyInputEl) {
+          replyInputEl.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              pane.querySelector("#sendReplyBtn")?.click();
+            }
+          });
+        }
         bindActionButtons(pane);
       }
 

@@ -60,7 +60,11 @@ export interface T3Bridge {
   readonly mode: "paired" | "cli" | "mock";
   readonly serverUrl: string | null;
   launchThread(input: LaunchThreadInput): Promise<LaunchThreadResult>;
-  stopThread(threadId: string): Promise<{ readonly stopped: boolean; readonly outcome?: string; readonly detail?: string }>;
+  sendThreadMessage(input: { readonly threadId: string; readonly message: string }): Promise<void>;
+  stopThread(
+    threadId: string,
+    options?: { readonly force?: boolean },
+  ): Promise<{ readonly stopped: boolean; readonly outcome?: string; readonly detail?: string }>;
   getThreadStatus(threadId: string): Promise<RemoteThreadStatus>;
   listProjects?(): Promise<readonly T3CodeProject[]>;
   upsertProjectScript?(
@@ -620,8 +624,30 @@ export class LiveT3Bridge implements T3Bridge {
     return this.launchViaStdinCli(input);
   }
 
+  async sendThreadMessage(input: { readonly threadId: string; readonly message: string }): Promise<void> {
+    const cred = await this.ensureValidCredential();
+    if (!cred) {
+      throw new Error("T3 Code pairing is required to reply to or resume an existing thread.");
+    }
+    await this.callWsRpc(cred, "orchestration.dispatchCommand", {
+      type: "message.dispatch",
+      commandId: `cmd-${randomUUID()}`,
+      threadId: input.threadId,
+      messageId: `msg-${randomUUID()}`,
+      text: input.message,
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+    });
+  }
+
+  /**
+   * Graceful stop by default (`thread.stop` via `orchestration.dispatchCommand`) so the thread
+   * and provider session remain cleanly resumable instead of being brutally force-killed.
+   * Escalates to `orchestration.forceStopThread` only when `options.force` is true (e.g. Retry Stop on orphaned).
+   */
   async stopThread(
     threadId: string,
+    options?: { readonly force?: boolean },
   ): Promise<{ readonly stopped: boolean; readonly outcome?: string; readonly detail?: string }> {
     const cred = await this.ensureValidCredential();
     if (!cred) {
@@ -630,6 +656,24 @@ export class LiveT3Bridge implements T3Bridge {
         detail: "Not paired with T3 Code — cannot remotely interrupt the running thread. Stop it in T3 Code directly.",
       };
     }
+
+    if (!options?.force) {
+      try {
+        await this.callWsRpc(cred, "orchestration.dispatchCommand", {
+          type: "thread.stop",
+          commandId: `cmd-${randomUUID()}`,
+          threadId,
+          reason: "Stopped from T3 Board",
+        });
+        return { stopped: true, outcome: "graceful_stop" };
+      } catch (err) {
+        return {
+          stopped: false,
+          detail: `Graceful stop failed for thread ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
     try {
       const res = (await this.callWsRpc(cred, "orchestration.forceStopThread", { threadId })) as {
         readonly outcome?: string;
@@ -650,7 +694,7 @@ export class LiveT3Bridge implements T3Bridge {
     } catch (err) {
       return {
         stopped: false,
-        detail: `Failed to interrupt T3 thread ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+        detail: `Failed to force stop T3 thread ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
   }
@@ -816,6 +860,7 @@ export class LiveT3Bridge implements T3Bridge {
     readonly id: string;
     readonly modelSelection: T3ModelSelection;
     readonly runtimeMode: string;
+    readonly environmentId: string | null;
   }> {
     const res = await this.fetchImpl(`${cred.serverUrl}/api/orchestration/shell`, {
       headers: {
@@ -846,6 +891,9 @@ export class LiveT3Bridge implements T3Bridge {
       configErrMsg = e instanceof Error ? e.message : String(e);
       return null;
     })) as {
+      readonly environment?: {
+        readonly environmentId?: string;
+      };
       readonly settings?: {
         readonly defaultModelSelection?: T3ModelSelection | null;
         readonly fallbackModelSelection?: T3ModelSelection | null;
@@ -893,7 +941,8 @@ export class LiveT3Bridge implements T3Bridge {
     }
 
     const runtimeMode = cfg?.settings?.defaultRuntimeMode ?? "full-access";
-    return { id: match.id, modelSelection, runtimeMode };
+    const environmentId = cfg?.environment?.environmentId ?? null;
+    return { id: match.id, modelSelection, runtimeMode, environmentId };
   }
 
   private async launchViaWsRpc(
@@ -935,11 +984,13 @@ export class LiveT3Bridge implements T3Bridge {
     if (!threadId) {
       throw new Error("T3 Code RPC orchestration.launchThread did not return a threadId.");
     }
-    // NEVER substitute `input.worktreePath` — return ONLY the path T3 Code confirmed in projection!
     const verifiedWorktreePath = result?.projection?.thread?.worktreePath ?? null;
+    const url = project.environmentId
+      ? `${cred.serverUrl}/threads/${encodeURIComponent(project.environmentId)}/${encodeURIComponent(threadId)}`
+      : null;
     return {
       threadId,
-      url: `${cred.serverUrl}/threads/${threadId}`,
+      url,
       verifiedWorktreePath,
     };
   }
@@ -1075,7 +1126,9 @@ export class MockT3Bridge implements T3Bridge {
   readonly mode = "mock" as const;
   readonly serverUrl = "http://127.0.0.1:3773";
   readonly launchedThreads: (LaunchThreadInput & { readonly threadId: string })[] = [];
+  readonly sentMessages: { readonly threadId: string; readonly message: string }[] = [];
   readonly stoppedThreadIds: string[] = [];
+  readonly forceStoppedThreadIds: string[] = [];
   failNextLaunchWith: string | null = null;
   failNextStopWith: string | null = null;
   omitVerifiedWorktree = false;
@@ -1083,6 +1136,11 @@ export class MockT3Bridge implements T3Bridge {
   readonly threadStatuses = new Map<string, RemoteThreadStatus>();
   mockProjects: T3CodeProject[] = [];
   readonly mutatedScripts: { readonly projectId: string; readonly scripts: readonly T3ProjectScript[] }[] = [];
+
+  async sendThreadMessage(input: { readonly threadId: string; readonly message: string }): Promise<void> {
+    this.sentMessages.push(input);
+    this.threadStatuses.set(input.threadId, "running");
+  }
 
   async listProjects(): Promise<readonly T3CodeProject[]> {
     return this.mockProjects;
@@ -1129,6 +1187,7 @@ export class MockT3Bridge implements T3Bridge {
 
   async stopThread(
     threadId: string,
+    options?: { readonly force?: boolean },
   ): Promise<{ readonly stopped: boolean; readonly outcome?: string; readonly detail?: string }> {
     if (this.failNextStopWith) {
       const detail = this.failNextStopWith;
@@ -1136,8 +1195,9 @@ export class MockT3Bridge implements T3Bridge {
       return { stopped: false, outcome: "releasing", detail };
     }
     this.stoppedThreadIds.push(threadId);
+    if (options?.force) this.forceStoppedThreadIds.push(threadId);
     this.threadStatuses.set(threadId, "idle");
-    return { stopped: true, outcome: "killed" };
+    return { stopped: true, outcome: options?.force ? "killed" : "graceful_stop" };
   }
 
   async getThreadStatus(threadId: string): Promise<RemoteThreadStatus> {

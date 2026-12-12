@@ -81,7 +81,9 @@ Open any project in T3 Code and click **▶ T3 Board** in the top bar:
 | **Approve & Build** | Atomically locks the exact displayed plan revision (`expectedPlanRevision`), verifies GitHub issue dependencies (fail-closed), provisions an isolated git worktree branched from the default branch, and launches a verified `existing_worktree` T3 thread. |
 | **Build** | Provisions an isolated worktree and dispatches a `build` thread directly (respecting fail-closed dependency checks; use **Build anyway** with inline confirmation to override). |
 | **Fix PR** | Targets a specific open PR, checks out its exact `headRef` (verifying `headSha` and worktree cleanliness), and injects failing CI check names, top-level reviews, and unresolved inline diff `reviewThreads` into the prompt. |
-| **Stop** | Calls T3 Code's `orchestration.forceStopThread` and confirms `killed` / `released` (marking `orphaned` with **Retry Stop** if interruption isn't confirmed). |
+| **Reply** | Sends an inline reply straight into the active T3 Code thread (`orchestration.dispatchCommand` `message.dispatch`), keeping the agent's existing step token alive and flipping `needs_you` back to `running` without opening an external browser tab. |
+| **Stop** | Sends a graceful `thread.stop` command to T3 Code (no `pkill`), keeping the session resumable. Escalates to `orchestration.forceStopThread` only when clicking **Retry Stop** on an `orphaned` thread. |
+| **Resume / New Run** | **Resume** continues a stopped or failed card inside its **existing** T3 Code thread (via `message.dispatch` with a fresh step token, preserving conversation history and worktree). **New Run** in the detail drawer starts a brand-new thread instead. |
 | **Discard worktree** | Two-click inline confirmation (`Confirm delete?`) to remove a stopped/failed/done card's local git worktree on disk (blocked on running or orphaned cards). |
 
 > T3 Board **never** auto-merges pull requests and **never** auto-spawns background agents without explicit human action.

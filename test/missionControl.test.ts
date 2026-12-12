@@ -61,9 +61,10 @@ describe("MissionControl v1 hardened lifecycle & invariants", () => {
       await assert.rejects(() => control.dispatch(issue.id, "build"), /orphaned thread/);
       await assert.rejects(() => control.discardWorktree(issue.id), /Confirm stop/);
 
-      // Retry Stop succeeds -> now card is `stopped` and can be dismissed to Queue!
+      // Retry Stop succeeds (escalates to forceStopThread on orphaned) -> now card is `stopped` and can be dismissed to Queue!
       const confirmedStop = await control.stop(issue.id);
       assert.equal(confirmedStop.execution.status, "stopped");
+      assert.equal(bridge.forceStoppedThreadIds.length, 1);
       const dismissed = await control.dismissCard(issue.id);
       assert.equal(dismissed.execution.status, "idle");
       assert.equal(dismissed.lane, "queue");
@@ -275,6 +276,97 @@ describe("MissionControl v1 hardened lifecycle & invariants", () => {
       assert.equal(existsSync(wt.worktreePath), false);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("uses graceful stop, resumes existing thread in place, replies inline preserving token, and reconciles offline PR completions from GitHub", async () => {
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    const bridge = new MockT3Bridge();
+    const worktrees = new MockWorktreeProvisioner();
+    const control = new MissionControl({
+      tracker,
+      runtime,
+      bridge,
+      worktrees,
+      projectDir: process.cwd(),
+    });
+
+    try {
+      const issue = await tracker.createIssue({ title: "Graceful stop, resume & inline reply", body: "Brief" });
+
+      // 1. Dispatch build -> normal Stop uses graceful stop (NOT forceStopThread)
+      const first = await control.dispatch(issue.id, "build");
+      const origThreadId = first.card.execution.activeThreadId!;
+      assert.equal(bridge.launchedThreads.length, 1);
+
+      const stopped = await control.stop(issue.id);
+      assert.equal(stopped.execution.status, "stopped");
+      assert.equal(stopped.execution.activeThreadId, origThreadId);
+      assert.equal(bridge.forceStoppedThreadIds.length, 0);
+
+      // 2. Resume continues the EXACT SAME thread via sendThreadMessage with a fresh stepToken (no second launch!)
+      const resumed = await control.resume(issue.id, { extraInstruction: "Continue with tests" });
+      assert.equal(bridge.launchedThreads.length, 1);
+      assert.equal(resumed.card.execution.status, "running");
+      assert.equal(resumed.card.execution.activeThreadId, origThreadId);
+      assert.equal(bridge.sentMessages.length, 1);
+      assert.equal(bridge.sentMessages[0]!.threadId, origThreadId);
+      assert.match(bridge.sentMessages[0]!.message, /Continue with tests/);
+      assert.ok(bridge.sentMessages[0]!.message.includes(resumed.stepToken));
+
+      // 3. Agent asks a question (`needs_you`) -> inline reply sends into same thread & keeps stepToken alive!
+      await control.reportStatusFromAgent({
+        stepToken: resumed.stepToken,
+        status: "needs_you",
+        summary: "Should we keep legacy fallback?",
+        idempotencyKey: "ask-1",
+      });
+      assert.equal((await control.getCard(issue.id))?.execution.status, "needs_you");
+
+      const replied = await control.replyToCard(issue.id, "Yes, keep legacy fallback.");
+      assert.equal(replied.execution.status, "running");
+      assert.equal(bridge.sentMessages.length, 2);
+      assert.equal(bridge.sentMessages[1]!.threadId, origThreadId);
+      assert.equal(bridge.sentMessages[1]!.message, "Yes, keep legacy fallback.");
+
+      // Agent's original stepToken from resume is STILL valid after inline reply!
+      const doneReport = await control.reportStatusFromAgent({
+        stepToken: resumed.stepToken,
+        status: "ready_for_review",
+        summary: "PR opened",
+        prUrl: "https://github.com/demo/t3-board/pull/99",
+        idempotencyKey: "done-1",
+      });
+      assert.equal(doneReport.applied, true);
+
+      // 4. Offline daemon recovery: thread finishes (`idle`) while PR is already open on GitHub -> auto-reconciles to In Review!
+      const issue2 = await tracker.createIssue({ title: "Offline PR reconciliation", body: "Brief" });
+      const run2 = await control.dispatch(issue2.id, "build");
+      const thread2 = run2.card.execution.activeThreadId!;
+      tracker.attachPullRequest(issue2.id, {
+        id: "PR_1189",
+        number: 1189,
+        repository: tracker.scope,
+        url: "https://github.com/demo/t3-board/pull/1189",
+        title: "feat: finish work while board offline",
+        state: "open",
+        isDraft: false,
+        isClosingPr: true,
+        headRef: "t3-board/2",
+        headSha: "abcdef123456",
+        checksState: "pending",
+        reviewState: "pending",
+        mergeable: "mergeable",
+      });
+      bridge.threadStatuses.set(thread2, "idle");
+      await control.syncNow();
+      const reconciled = await control.getCard(issue2.id);
+      assert.equal(reconciled?.execution.status, "idle");
+      assert.equal(reconciled?.lane, "in_review");
+      assert.match(reconciled?.execution.summary ?? "", /PR #1189/);
+    } finally {
+      runtime.close();
     }
   });
 });

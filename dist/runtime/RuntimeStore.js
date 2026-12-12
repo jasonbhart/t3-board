@@ -409,6 +409,80 @@ export class RuntimeStore {
             throw err;
         }
     }
+    /**
+     * Atomically claim a `stopped` or `failed` card back into `starting` to continue its
+     * existing T3 thread (`active_thread_id`, worktree, branch, and target PR are preserved),
+     * minting a fresh per-step capability token for the resumed run.
+     */
+    claimResumeStep(input) {
+        const now = new Date().toISOString();
+        const stepId = `step_${randomUUID().slice(0, 12)}`;
+        const stepToken = randomBytes(24).toString("base64url");
+        const tokenHash = sha256Hex(stepToken);
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const existing = this.db
+                .prepare(`SELECT status, mode, attempt, active_thread_id, active_thread_url
+           FROM card_execution WHERE card_id = ?`)
+                .get(input.cardId);
+            const label = input.cardLabel ?? input.cardId;
+            const curStatus = existing ? String(existing["status"]) : "idle";
+            if (curStatus !== "stopped" && curStatus !== "failed") {
+                throw new Error(`Cannot resume ${label}: card must be stopped or failed (currently ${curStatus}).`);
+            }
+            const threadId = existing?.["active_thread_id"] ? String(existing["active_thread_id"]) : null;
+            if (!threadId) {
+                throw new Error(`Cannot resume ${label}: no existing thread to continue.`);
+            }
+            const threadUrl = existing?.["active_thread_url"] ? String(existing["active_thread_url"]) : null;
+            const mode = (existing?.["mode"] ? String(existing["mode"]) : "build");
+            const nextAttempt = Number(existing?.["attempt"] ?? 0) + 1;
+            this.db
+                .prepare(`UPDATE card_execution
+           SET scope = ?,
+               status = 'starting',
+               step_id = ?,
+               step_token_hash = ?,
+               attempt = ?,
+               summary = ?,
+               updated_at = ?
+           WHERE card_id = ? AND status IN ('stopped', 'failed')`)
+                .run(input.scope, stepId, tokenHash, nextAttempt, `Resuming ${mode} thread (attempt ${nextAttempt})…`, now, input.cardId);
+            this.appendEventInTx(input.cardId, "dispatched", `Resumed existing ${mode} thread (attempt #${nextAttempt})`);
+            this.db.exec("COMMIT");
+            return { stepId, stepToken, attempt: nextAttempt, mode, threadId, threadUrl };
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+    }
+    /**
+     * Transition a `needs_you` (or `running`) step back to `running` after delivering an inline
+     * user reply to its active thread. Preserves `step_token_hash` so the agent's existing token stays valid.
+     */
+    markNeedsYouReplied(cardId, stepId, summary) {
+        const now = new Date().toISOString();
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const res = this.db
+                .prepare(`UPDATE card_execution
+           SET status = 'running',
+               summary = ?,
+               updated_at = ?
+           WHERE card_id = ? AND step_id = ? AND status IN ('needs_you', 'running')`)
+                .run(summary, now, cardId, stepId);
+            if (Number(res.changes) > 0) {
+                this.appendEventInTx(cardId, "dispatched", summary);
+            }
+            this.db.exec("COMMIT");
+            return Number(res.changes) > 0;
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+    }
     /** Attach provisioned worktree metadata strictly to an active `starting` step. */
     setStepWorktree(cardId, stepId, wt) {
         const now = new Date().toISOString();

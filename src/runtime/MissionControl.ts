@@ -143,14 +143,44 @@ export class MissionControl {
           changed = true;
         }
       } else if ((remote === "idle" || remote === "not_found") && item.status === "running") {
-        if (
+        const issue = await this.tracker.getIssue(item.cardId);
+        const exec = this.runtime.getExecution(item.cardId);
+        const isDoneOnTracker =
+          issue !== null &&
+          (issue.state === "closed" ||
+            issue.pullRequests.some((pr) => pr.state === "merged" && pr.isClosingPr));
+        const openPr = issue?.pullRequests.find((pr) => pr.state === "open");
+
+        if (isDoneOnTracker) {
+          if (
+            this.runtime.reconcileThreadStatus(
+              item.cardId,
+              item.stepId,
+              "idle",
+              "Reconciled automatically: issue closed or closing PR merged on GitHub.",
+            )
+          ) {
+            changed = true;
+          }
+        } else if (remote === "idle" && openPr && (exec.mode === "build" || exec.mode === "fix")) {
+          if (
+            this.runtime.reconcileThreadStatus(
+              item.cardId,
+              item.stepId,
+              "idle",
+              `Reconciled automatically: thread finished and PR #${openPr.number} is open on GitHub.`,
+            )
+          ) {
+            changed = true;
+          }
+        } else if (
           this.runtime.reconcileThreadStatus(
             item.cardId,
             item.stepId,
             "stopped",
             remote === "not_found"
               ? "T3 thread was removed or is no longer active."
-              : "T3 thread finished without sending an MCP report — open thread to review.",
+              : "T3 thread finished without sending an MCP report — resume or inspect the thread.",
           )
         ) {
           changed = true;
@@ -334,7 +364,9 @@ export class MissionControl {
           launched.verifiedWorktreePath !== null &&
           normalizeFsPath(launched.verifiedWorktreePath) === normalizeFsPath(worktreePath);
         if (!confirmed) {
-          const stopRes = await this.bridge.stopThread(launched.threadId).catch(() => ({ stopped: false }));
+          const stopRes = await this.bridge
+            .stopThread(launched.threadId, { force: true })
+            .catch(() => ({ stopped: false }));
           if (!stopRes.stopped) {
             this.runtime.markOrphanedLateLaunch(
               issue.id,
@@ -363,7 +395,7 @@ export class MissionControl {
       );
       if (!attached) {
         const stopRes = await this.bridge
-          .stopThread(launched.threadId)
+          .stopThread(launched.threadId, { force: false })
           .catch(() => ({ stopped: false, detail: "Stop call threw during late-launch cleanup." }));
         if (!stopRes.stopped) {
           this.runtime.markOrphanedLateLaunch(
@@ -424,18 +456,20 @@ export class MissionControl {
   }
 
   /**
-   * Honest Stop: transitions to `stopping`, immediately broadcasts SSE, interrupts the actual T3 thread,
-   * and marks `stopped` ONLY when interruption is confirmed (otherwise `orphaned` with thread preserved).
+   * Honest Stop: transitions to `stopping`, immediately broadcasts SSE, sends a graceful
+   * `thread.stop` to T3 Code (escalating to `forceStopThread` only when retrying an `orphaned`
+   * thread), and marks `stopped` ONLY when confirmed (otherwise `orphaned` with thread preserved).
    */
   async stop(cardIdOrKey: string, reason = "Stopped by user"): Promise<BoardCardView> {
     const issue = await this.tracker.getIssue(cardIdOrKey);
     if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
 
-    const { stepId, threadId } = this.runtime.beginStop(this.tracker.scope, issue.id);
+    const { stepId, threadId, previousStatus } = this.runtime.beginStop(this.tracker.scope, issue.id);
     this.emit(`Stopping ${issue.key}`, issue.id);
 
     if (threadId) {
-      const res = await this.bridge.stopThread(threadId);
+      const force = previousStatus === "orphaned";
+      const res = await this.bridge.stopThread(threadId, { force });
       if (!res.stopped) {
         this.runtime.finishStop(
           issue.id,
@@ -451,6 +485,146 @@ export class MissionControl {
     this.runtime.finishStop(issue.id, stepId, "stopped", reason);
     this.emit(`Stopped ${issue.key}`, issue.id);
     return this.toCardView(issue);
+  }
+
+  /**
+   * Continue a `stopped` or `failed` card inside its existing T3 Code thread via `message.dispatch`,
+   * preserving full conversation context and worktree while minting a fresh step capability token.
+   * Falls back to a fresh `dispatch` if the card has no existing thread ID.
+   */
+  async resume(
+    cardIdOrKey: string,
+    options?: { readonly extraInstruction?: string; readonly forceIgnoreDependencies?: boolean },
+  ): Promise<{ readonly card: BoardCardView; readonly stepId: string; readonly stepToken: string }> {
+    let issue = await this.tracker.getIssue(cardIdOrKey);
+    if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
+    const exec = this.runtime.getExecution(issue.id);
+
+    if (!exec.activeThreadId) {
+      return this.dispatch(issue.id, exec.mode ?? "build", {
+        extraInstruction: options?.extraInstruction,
+        forceIgnoreDependencies: options?.forceIgnoreDependencies,
+        targetPrId: exec.targetPrId ?? undefined,
+        targetPrNumber: exec.targetPrNumber ?? undefined,
+      });
+    }
+
+    if (exec.status !== "stopped" && exec.status !== "failed") {
+      throw new Error(
+        `Cannot resume ${issue.key}: card must be stopped or failed (currently ${exec.status}).`,
+      );
+    }
+
+    const mode = exec.mode ?? "build";
+    if ((mode === "build" || mode === "fix") && !options?.forceIgnoreDependencies) {
+      const verified = await this.tracker.verifyDependencies(issue.id);
+      if (!verified) throw new Error(`Issue disappeared: ${issue.id}`);
+      issue = verified;
+      if (issue.dependencyStatus !== "verified") {
+        throw new Error(
+          `Cannot resume ${mode} for ${issue.key}: failed to verify dependencies (fail-closed).`,
+        );
+      }
+      const unmet = issue.dependencies.filter((d) => !d.met);
+      if (unmet.length > 0) {
+        throw new Error(
+          `Cannot resume ${mode} for ${issue.key}: blocked by ${unmet.map((d) => d.key).join(", ")}.`,
+        );
+      }
+    }
+
+    const claimed = this.runtime.claimResumeStep({
+      scope: this.tracker.scope,
+      cardId: issue.id,
+      cardLabel: issue.key,
+    });
+
+    try {
+      const promptLines = [
+        options?.extraInstruction?.trim()
+          ? `Continue working on **${issue.key}** with this instruction:\n\n${options.extraInstruction.trim()}`
+          : `Continue working on **${issue.key}** from where you left off.`,
+        "",
+        `When done or blocked, call \`board_report_status\` with your updated \`stepToken: "${claimed.stepToken}"\`.`,
+      ];
+
+      await this.bridge.sendThreadMessage({
+        threadId: claimed.threadId,
+        message: promptLines.join("\n"),
+      });
+
+      const attached = this.runtime.attachLaunchedThread(
+        issue.id,
+        claimed.stepId,
+        claimed.threadId,
+        claimed.threadUrl,
+      );
+      if (!attached) {
+        const stopRes = await this.bridge
+          .stopThread(claimed.threadId, { force: false })
+          .catch(() => ({ stopped: false, detail: "Stop call threw during late-resume cleanup." }));
+        if (!stopRes.stopped) {
+          this.runtime.markOrphanedLateLaunch(
+            issue.id,
+            claimed.stepId,
+            claimed.threadId,
+            claimed.threadUrl,
+            stopRes.detail ??
+              `Resume finished after Stop and thread ${claimed.threadId} could not be confirmed stopped.`,
+          );
+          this.emit(`Late thread orphaned for ${issue.key}`, issue.id);
+        }
+        throw new Error(`Resume for ${issue.key} was cancelled before continuing.`);
+      }
+
+      this.emit(`Resumed ${issue.key}`, issue.id);
+      return {
+        card: this.toCardView(issue),
+        stepId: claimed.stepId,
+        stepToken: claimed.stepToken,
+      };
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err, claimed.stepToken);
+      this.runtime.markLaunchFailed(issue.id, claimed.stepId, msg);
+      this.emit(`Resume failed for ${issue.key}: ${msg}`, issue.id);
+      throw new Error(msg);
+    }
+  }
+
+  /**
+   * Send an inline user reply directly into the card's existing T3 Code thread (`message.dispatch`).
+   * - If `needs_you`: delivers reply and transitions back to `running` while keeping the agent's `stepToken` alive.
+   * - If `running`: delivers a steering follow-up message in-thread.
+   * - If `stopped` or `failed` with an existing thread: seamlessly resumes the thread with the message.
+   */
+  async replyToCard(cardIdOrKey: string, message: string): Promise<BoardCardView> {
+    const trimmed = message.trim();
+    if (!trimmed) {
+      throw new Error("Reply message cannot be empty.");
+    }
+    const issue = await this.tracker.getIssue(cardIdOrKey);
+    if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
+    const exec = this.runtime.getExecution(issue.id);
+
+    if ((exec.status === "stopped" || exec.status === "failed") && exec.activeThreadId) {
+      const res = await this.resume(issue.id, { extraInstruction: trimmed });
+      return res.card;
+    }
+
+    if ((exec.status === "needs_you" || exec.status === "running") && exec.activeThreadId && exec.stepId) {
+      await this.bridge.sendThreadMessage({
+        threadId: exec.activeThreadId,
+        message: trimmed,
+      });
+      const preview = trimmed.length > 120 ? `${trimmed.slice(0, 117)}…` : trimmed;
+      this.runtime.markNeedsYouReplied(issue.id, exec.stepId, `Replied: ${preview}`);
+      this.emit(`Replied to ${issue.key}`, issue.id);
+      return this.toCardView(issue);
+    }
+
+    throw new Error(
+      `Cannot reply to ${issue.key}: no active T3 thread is available (status=${exec.status}).`,
+    );
   }
 
   /** Remove a stopped/failed/idle card's local worktree on disk (REFUSES on active OR orphaned cards!). */
@@ -628,6 +802,7 @@ export class MissionControl {
         : mode === "fix"
           ? `- Fix the failing checks / review comments / conflicts on branch \`${fixContext?.headRef ?? ""}\`, run tests, and push to the existing PR #${fixContext?.prNumber ?? ""}. Do NOT open a second PR and do NOT merge. When done or blocked, call \`board_report_status\` with \`status: "ready_for_review" | "needs_you" | "failed"\`, \`summary\`, \`prUrl: "${fixContext?.prUrl ?? ""}"\`, and \`stepToken: "${stepToken}"\`.`
           : `- Implement the change on this worktree branch, run tests, and open/update a PR containing \`Closes ${issue.key}\`. Do NOT merge the PR. When done or blocked, call \`board_report_status\` with \`status: "ready_for_review" | "needs_you" | "failed"\`, \`summary\`, \`prUrl\`, and \`stepToken: "${stepToken}"\`.`,
+      `- If \`board_report_status\` is temporarily unreachable (e.g. T3 Board restarted), finish normally once your PR is pushed with \`Closes ${issue.key}\` — T3 Board will reconcile it from GitHub when it reconnects.`,
     );
     return lines.join("\n");
   }

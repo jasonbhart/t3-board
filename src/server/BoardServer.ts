@@ -574,6 +574,34 @@ export class BoardServer {
         return sendJson(res, 200, card);
       }
 
+      if (method === "POST" && action === "resume") {
+        const body = await readJsonBody(req);
+        try {
+          const result = await control.resume(cardId, {
+            forceIgnoreDependencies: body["forceIgnoreDependencies"] === true,
+            extraInstruction:
+              typeof body["extraInstruction"] === "string" ? body["extraInstruction"] : undefined,
+          });
+          return sendJson(res, 200, { card: result.card, stepId: result.stepId });
+        } catch (err) {
+          return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+
+      if (method === "POST" && action === "reply") {
+        const body = await readJsonBody(req);
+        const message = typeof body["message"] === "string" ? body["message"].trim() : "";
+        if (!message) {
+          return sendJson(res, 400, { error: "message is required" });
+        }
+        try {
+          const card = await control.replyToCard(cardId, message);
+          return sendJson(res, 200, card);
+        } catch (err) {
+          return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+
       if (method === "POST" && action === "dismiss") {
         try {
           const card = await control.dismissCard(cardId);

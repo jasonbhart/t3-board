@@ -24,7 +24,8 @@ T3 Code Desktop / Remote Server (v0.1.16+)
                                           ├── GET  /api/orchestration/shell
                                           ├── GET  /api/orchestration/threads/:id
                                           ├── RPC  orchestration.launchThread (existing_worktree)
-                                          ├── RPC  orchestration.forceStopThread
+                                          ├── RPC  orchestration.dispatchCommand (thread.stop, message.dispatch)
+                                          ├── RPC  orchestration.forceStopThread (orphan escalation only)
                                           ├── RPC  projects.mutate (project.update)
                                           └── RPC  server.getConfig
 ```
@@ -56,10 +57,10 @@ idle ──(claimStep)──► starting ──(attachLaunchedThread)──► r
 ### Enforced Safety Invariants
 1. **Claim before checkout mutation:** `claimStep()` acquires an exclusive SQLite `BEGIN IMMEDIATE` lock (`starting`) and clears stale `active_thread_id` **before** `WorktreeProvisioner.provision()` touches git.
 2. **Verified worktree binding:** After `orchestration.launchThread`, `MissionControl` compares `projection.thread.worktreePath` against the provisioned path (normalized via `realpathSync`). If missing or mismatched, it immediately interrupts the thread and fails closed.
-3. **Honest Stop & Orphan quarantine:** `Stop` transitions to `stopping`, immediately broadcasts SSE, and only moves to `stopped` when `orchestration.forceStopThread` returns `outcome: "killed" | "released"`. Unconfirmed stops or failed late-launch interruptions transition to `orphaned` with the exact `threadId` preserved — blocking both new dispatches and `discardWorktree` until Stop is confirmed.
+3. **Honest Graceful Stop, In-Thread Resume & Inline Reply:** `Stop` transitions to `stopping`, immediately broadcasts SSE, and sends a graceful `thread.stop` command (keeping the thread alive to resume). Only **Retry Stop** on an `orphaned` thread (or an unverified worktree abort) escalates to `orchestration.forceStopThread` (`killed` | `released`). **Resume** continues the existing stopped/failed thread via `message.dispatch` with a fresh step token; **Reply** sends an inline user message into a `needs_you` (or `running`) thread while preserving its active step token.
 4. **Immutable approved plans:** Only a `plan` step reporting `plan_ready` may update `plan_markdown` and bump `plan_revision` (clearing `approved_plan_revision`). `Approve & Build` verifies the browser's `expectedPlanRevision` atomically in SQLite; non-plan steps cannot overwrite an approved plan.
 5. **Payload-fingerprinted MCP receipts:** `step_receipts` stores `(step_id, idempotency_key, token_hash, payload_hash, response_json)`. Exact retries succeed idempotently with the immutable saved response even after terminal token revocation; reusing an idempotency key with a different payload is rejected.
-6. **Live thread reconciliation:** `syncNow()` reconciles active `running` / `needs_you` threads against `GET /api/orchestration/threads/:id`, transitioning threads that finished, failed, or requested input natively in T3 Code so cards never stay stuck pulsing blue.
+6. **GitHub-aware live thread reconciliation:** `syncNow()` reconciles active `running` / `needs_you` threads against `GET /api/orchestration/threads/:id`. If T3 Board was offline/restarted when an agent finished (`ECONNREFUSED` on MCP), seeing an `idle` thread alongside an open PR or closed/merged issue on GitHub automatically reconciles the card into **In Review** or **Done**.
 7. **Startup crash recovery & fast port bind:** On startup, `reconcileAfterRestart(scope)` quarantines any prior `starting`/`stopping` rows for that scope as `orphaned`, and `cli.ts` binds `127.0.0.1:7840` immediately before hydrating persisted/discovered projects asynchronously in the background.
 
 ---

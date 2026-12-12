@@ -83,6 +83,33 @@ describe("BoardServer loopback auth + Streamable HTTP MCP + drag-and-drop API E2
       const closedCard = (await closeRes.json()) as { readonly lane: string };
       assert.equal(closedCard.lane, "done");
 
+      // 5b. Inline reply & in-thread resume routes (/api/cards/:id/stop, /resume, /reply)
+      const activeCardId = queueCards[1]!.id;
+      const dispRes = await fetch(`${url}/api/cards/${encodeURIComponent(activeCardId)}/dispatch`, {
+        method: "POST",
+        headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "plan" }),
+      });
+      assert.equal(dispRes.status, 200);
+      const stopRes = await fetch(`${url}/api/cards/${encodeURIComponent(activeCardId)}/stop`, {
+        method: "POST",
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(stopRes.status, 200);
+      const resumeRes = await fetch(`${url}/api/cards/${encodeURIComponent(activeCardId)}/resume`, {
+        method: "POST",
+        headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+        body: JSON.stringify({ extraInstruction: "Keep going" }),
+      });
+      assert.equal(resumeRes.status, 200);
+      const replyRes = await fetch(`${url}/api/cards/${encodeURIComponent(activeCardId)}/reply`, {
+        method: "POST",
+        headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+        body: JSON.stringify({ message: "Looks good, continue" }),
+      });
+      assert.equal(replyRes.status, 200);
+      assert.equal(bridge.sentMessages.length, 2);
+
       // 6. MCP Streamable HTTP compliance
       assert.equal((await fetch(`${url}/mcp`)).status, 405);
       const notifRes = await fetch(`${url}/mcp`, {
