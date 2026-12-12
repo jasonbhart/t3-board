@@ -650,9 +650,13 @@ export class LiveT3Bridge {
             throw new Error(`Project ${projectRoot} is not registered in T3 Code. Open it in T3 Code first.`);
         }
         let modelSelection = match.defaultModelSelection ?? this.defaultModelSelection ?? null;
+        let configErrMsg = null;
         if (!modelSelection) {
             // Fallback: inspect server.getConfig for global defaultModelSelection or first ready provider/model
-            const cfg = (await this.callWsRpc(cred, "server.getConfig", {}).catch(() => null));
+            const cfg = (await this.callWsRpc(cred, "server.getConfig", {}).catch((e) => {
+                configErrMsg = e instanceof Error ? e.message : String(e);
+                return null;
+            }));
             modelSelection =
                 cfg?.settings?.defaultModelSelection ?? cfg?.settings?.fallbackModelSelection ?? null;
             if (!modelSelection) {
@@ -668,7 +672,7 @@ export class LiveT3Bridge {
             }
         }
         if (!modelSelection) {
-            throw new Error(`Project ${projectRoot} has no default model selection configured in T3 Code. Select a default model in T3 Code first.`);
+            throw new Error(`Project ${projectRoot} has no default model selection configured in T3 Code${configErrMsg ? ` (server.getConfig failed: ${configErrMsg})` : ""}. Select a default model in T3 Code first.`);
         }
         return { id: match.id, modelSelection };
     }

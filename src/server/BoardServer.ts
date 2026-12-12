@@ -125,12 +125,14 @@ export type BoardServerOptions =
       readonly hub: BoardHub;
       readonly mcp: BoardMcpServer;
       readonly uiSessionToken?: string;
+      readonly onShutdown?: () => void;
     }
   | {
       readonly tracker: TrackerAdapter;
       readonly control: MissionControl;
       readonly mcp: BoardMcpServer;
       readonly uiSessionToken?: string;
+      readonly onShutdown?: () => void;
     };
 
 /**
@@ -147,6 +149,7 @@ export class BoardServer {
   private readonly hub: BoardHub;
   private readonly ownsHub: boolean;
   private readonly mcp: BoardMcpServer;
+  private readonly onShutdown?: () => void;
   private readonly sseClients = new Set<ServerResponse>();
   private server: Server | null = null;
   private boundPort = 0;
@@ -175,6 +178,7 @@ export class BoardServer {
       this.ownsHub = true;
     }
     this.mcp = options.mcp;
+    this.onShutdown = options.onShutdown;
     this.uiSessionToken = options.uiSessionToken ?? randomBytes(24).toString("base64url");
   }
 
@@ -403,6 +407,14 @@ export class BoardServer {
     if (method === "GET" && url.pathname === "/api/projects") {
       const projects = await this.hub.listProjects();
       return sendJson(res, 200, { projects });
+    }
+
+    if (method === "POST" && url.pathname === "/api/hub/shutdown") {
+      sendJson(res, 200, { ok: true });
+      if (this.onShutdown) {
+        setTimeout(() => this.onShutdown?.(), 50);
+      }
+      return;
     }
 
     if (method === "POST" && url.pathname === "/api/projects/discover") {

@@ -123,6 +123,7 @@ export class BoardServer {
     hub;
     ownsHub;
     mcp;
+    onShutdown;
     sseClients = new Set();
     server = null;
     boundPort = 0;
@@ -151,6 +152,7 @@ export class BoardServer {
             this.ownsHub = true;
         }
         this.mcp = options.mcp;
+        this.onShutdown = options.onShutdown;
         this.uiSessionToken = options.uiSessionToken ?? randomBytes(24).toString("base64url");
     }
     cookieName() {
@@ -355,6 +357,13 @@ export class BoardServer {
         if (method === "GET" && url.pathname === "/api/projects") {
             const projects = await this.hub.listProjects();
             return sendJson(res, 200, { projects });
+        }
+        if (method === "POST" && url.pathname === "/api/hub/shutdown") {
+            sendJson(res, 200, { ok: true });
+            if (this.onShutdown) {
+                setTimeout(() => this.onShutdown?.(), 50);
+            }
+            return;
         }
         if (method === "POST" && url.pathname === "/api/projects/discover") {
             const result = await this.hub.discoverT3Projects();

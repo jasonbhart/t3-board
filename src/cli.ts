@@ -102,6 +102,22 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "stop") {
+    const port = Number.parseInt(flags.get("port") ?? "7840", 10);
+    const host = flags.get("host") ?? "127.0.0.1";
+    const hubToken = loadOrCreateHubSessionToken(port);
+    try {
+      const res = await fetch(`http://${host}:${port}/api/hub/shutdown`, {
+        method: "POST",
+        headers: { "X-T3-Board-Token": hubToken },
+      });
+      console.log(res.ok ? `Stopped T3 Board hub on http://${host}:${port}.` : `Hub returned ${res.status}.`);
+    } catch {
+      console.log(`No T3 Board hub running on http://${host}:${port}.`);
+    }
+    return;
+  }
+
   if (cmd === "status") {
     const envInfo = detectProjectEnvironment(flags.get("project-dir"));
     const cred = loadPairingCredential();
@@ -302,7 +318,14 @@ async function main(): Promise<void> {
     }
 
     const mcp = new BoardMcpServer(hub);
-    const server = new BoardServer({ hub, mcp, uiSessionToken: hubToken });
+    let server!: BoardServer;
+    const shutdown = async () => {
+      hub.stopSmartSync();
+      await server.close();
+      hub.close();
+      process.exit(0);
+    };
+    server = new BoardServer({ hub, mcp, uiSessionToken: hubToken, onShutdown: () => void shutdown() });
     const syncIntervalSec = Math.max(15, Number.parseInt(flags.get("sync-interval") ?? "30", 10));
     const bound = await server.listen(port, host);
     hub.startSmartSync(syncIntervalSec * 1000);
@@ -324,12 +347,6 @@ async function main(): Promise<void> {
     console.log(`  Primary : ${primary.info.id}`);
     console.log(`  MCP     : ${bound.url}/mcp (shared across all projects)`);
 
-    const shutdown = async () => {
-      hub.stopSmartSync();
-      await server.close();
-      hub.close();
-      process.exit(0);
-    };
     process.on("SIGINT", () => void shutdown());
     process.on("SIGTERM", () => void shutdown());
     return;
@@ -340,6 +357,7 @@ async function main(): Promise<void> {
 Commands:
   serve     [--tracker auto|github|memory] [--repo owner/name] [--project-dir path] [--sync-interval 30] [--port 7840]
   open      [--tracker auto|github|memory] [--repo owner/name] [--project-dir path] [--port 7840]
+  stop      [--port 7840]  Stop the running T3 Board hub daemon
   install   [--port 7840]  Add the T3 Board script to EVERY existing T3 Code project
   uninstall                Remove the T3 Board script from all T3 Code projects
   pair      [pairing-url]  Auto-pair with local T3 Code (or pass a remote URL)
