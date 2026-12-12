@@ -24,6 +24,7 @@ interface GraphQlPrNode {
   readonly title: string;
   readonly state: "OPEN" | "CLOSED" | "MERGED";
   readonly isDraft: boolean;
+  readonly author?: { readonly login: string } | null;
   readonly headRefName: string | null;
   readonly headRefOid: string | null;
   readonly repository?: { readonly nameWithOwner: string } | null;
@@ -49,6 +50,7 @@ interface GraphQlIssueNode {
   readonly body: string;
   readonly state: "OPEN" | "CLOSED";
   readonly url: string;
+  readonly author?: { readonly login: string } | null;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly closedAt?: string | null;
@@ -523,6 +525,7 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
       readonly body: string | null;
       readonly state: "open" | "closed";
       readonly html_url: string;
+      readonly user?: { readonly login?: string } | null;
       readonly created_at: string;
       readonly updated_at: string;
     };
@@ -538,6 +541,7 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
       title: created.title,
       body: created.body ?? "",
       state: created.state,
+      author: created.user?.login ?? this.runtime.getSyncState(this.scope).viewerLogin ?? null,
       labels: [],
       assignees: [],
       projectStatus: null,
@@ -645,6 +649,7 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
         title: src.title,
         state: src.state === "MERGED" ? "merged" : src.state === "CLOSED" ? "closed" : "open",
         isDraft: src.isDraft,
+        author: src.author?.login ?? existing?.author ?? null,
         isClosingPr: isClosingPr || Boolean(existing?.isClosingPr),
         headRef: src.headRefName,
         headSha: src.headRefOid,
@@ -675,6 +680,7 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
       title: node.title,
       body: node.body ?? "",
       state: node.state === "CLOSED" ? "closed" : "open",
+      author: node.author?.login ?? prev?.author ?? null,
       labels: (node.labels?.nodes ?? []).map((l) => l.name),
       assignees: (node.assignees?.nodes ?? []).map((a) => a.login),
       projectStatus: prev?.projectStatus ?? null,
@@ -708,6 +714,7 @@ const PR_FIELDS_FRAGMENT = `
   title
   state
   isDraft
+  author { login }
   headRefName
   headRefOid
   repository { nameWithOwner }
@@ -731,6 +738,7 @@ const ISSUE_FIELDS_FRAGMENT = `
   body
   state
   url
+  author { login }
   createdAt
   updatedAt
   closedAt
@@ -758,6 +766,7 @@ const CLOSED_ISSUE_FIELDS_FRAGMENT = `
   body
   state
   url
+  author { login }
   createdAt
   updatedAt
   closedAt
@@ -772,6 +781,7 @@ const CLOSED_ISSUE_FIELDS_FRAGMENT = `
       title
       state
       isDraft
+      author { login }
       mergedAt
       closedAt
       repository { nameWithOwner }

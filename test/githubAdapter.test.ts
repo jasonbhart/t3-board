@@ -29,6 +29,7 @@ describe("GitHubTrackerAdapter v1 correctness, isolation & pinning", () => {
                   body: "Still open!",
                   state: "OPEN",
                   url: "https://github.com/acme/app/issues/7",
+                  author: { login: "jason" },
                   createdAt: "2026-12-10T00:00:00Z",
                   updatedAt: "2026-12-12T00:00:00Z",
                   repository: { nameWithOwner: "acme/app" },
@@ -122,6 +123,7 @@ describe("GitHubTrackerAdapter v1 correctness, isolation & pinning", () => {
       await adapter.sync();
       const issue = await adapter.getIssue("I_issue7");
       assert.ok(issue);
+      assert.equal(issue.author, "jason");
       assert.equal(issue.pullRequests[0]?.isClosingPr, false);
       assert.equal(issue.pullRequests[0]?.mergedAt, "2026-12-12T10:00:00Z");
       assert.notEqual(deriveCardLane(issue, runtime.getExecution(issue.id)), "done");

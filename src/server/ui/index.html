@@ -608,15 +608,24 @@
         return sortLaneCards("queue", items);
       }
 
+      function isCardMine(card, viewer) {
+        if (!viewer) return true;
+        if (card.assignees.some((a) => a.toLowerCase() === viewer)) return true;
+        if (card.assignees.length === 0 && (card.author || "").toLowerCase() === viewer) return true;
+        if (card.pullRequests.some((p) => (p.author || "").toLowerCase() === viewer)) return true;
+        if (card.execution && card.execution.status !== "idle") return true;
+        return false;
+      }
+
       function filteredCards() {
         const viewer = state.health?.viewerLogin?.toLowerCase() || "";
         const q = searchQuery.trim().toLowerCase();
         return state.cards.filter((c) => {
-          if (filterMine && viewer && !c.assignees.some((a) => a.toLowerCase() === viewer)) return false;
+          if (filterMine && viewer && !isCardMine(c, viewer)) return false;
           if (filterActive && c.lane === "done") return false;
           if (filterActive && c.lane === "queue" && c.execution.status === "idle") return false;
           if (q) {
-            const hay = `${c.key} ${c.title} ${c.labels.join(" ")} ${c.assignees.join(" ")}`.toLowerCase();
+            const hay = `${c.key} ${c.title} ${c.author || ""} ${c.labels.join(" ")} ${c.assignees.join(" ")}`.toLowerCase();
             if (!hay.includes(q)) return false;
           }
           return true;
@@ -658,7 +667,9 @@
         const mineBtn = document.getElementById("mineFilterBtn");
         const hasViewer = Boolean(state.health?.viewerLogin);
         mineBtn.disabled = !hasViewer;
-        mineBtn.title = hasViewer ? `Assigned to @${state.health.viewerLogin}` : "Viewer login unavailable";
+        mineBtn.title = hasViewer
+          ? `Assigned to @${state.health.viewerLogin}, unassigned issues you authored, your PRs, or active local runs`
+          : "Viewer login unavailable";
         mineBtn.classList.toggle("active", filterMine && hasViewer);
 
         document.getElementById("activeFilterBtn").classList.toggle("active", filterActive);

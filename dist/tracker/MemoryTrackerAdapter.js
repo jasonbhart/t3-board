@@ -92,6 +92,7 @@ export class MemoryTrackerAdapter {
             title: input.title,
             body: input.body,
             state: "open",
+            author: "jason",
             labels: [],
             assignees: ["jason"],
             projectStatus: null,
@@ -184,6 +185,7 @@ export class MemoryTrackerAdapter {
             const id = `demo:${this.scope}#${num}`;
             const issue = {
                 ...partial,
+                author: partial.author ?? "jason",
                 id,
                 repoNodeId: "R_demo",
                 number: num,

@@ -22,6 +22,7 @@ export interface IssuePullRequest {
   readonly title: string;
   readonly state: "open" | "closed" | "merged";
   readonly isDraft: boolean;
+  readonly author?: string | null;
   /** True only when GitHub marks this PR as closing the issue (`closedByPullRequestsReferences`). */
   readonly isClosingPr: boolean;
   readonly headRef: string | null;
@@ -57,6 +58,7 @@ export interface TrackerIssue {
   readonly title: string;
   readonly body: string;
   readonly state: "open" | "closed";
+  readonly author?: string | null;
   readonly labels: readonly string[];
   readonly assignees: readonly string[];
   readonly projectStatus: string | null;

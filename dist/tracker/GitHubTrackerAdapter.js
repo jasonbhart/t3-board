@@ -365,6 +365,7 @@ export class GitHubTrackerAdapter {
             title: created.title,
             body: created.body ?? "",
             state: created.state,
+            author: created.user?.login ?? this.runtime.getSyncState(this.scope).viewerLogin ?? null,
             labels: [],
             assignees: [],
             projectStatus: null,
@@ -454,6 +455,7 @@ export class GitHubTrackerAdapter {
                 title: src.title,
                 state: src.state === "MERGED" ? "merged" : src.state === "CLOSED" ? "closed" : "open",
                 isDraft: src.isDraft,
+                author: src.author?.login ?? existing?.author ?? null,
                 isClosingPr: isClosingPr || Boolean(existing?.isClosingPr),
                 headRef: src.headRefName,
                 headSha: src.headRefOid,
@@ -484,6 +486,7 @@ export class GitHubTrackerAdapter {
             title: node.title,
             body: node.body ?? "",
             state: node.state === "CLOSED" ? "closed" : "open",
+            author: node.author?.login ?? prev?.author ?? null,
             labels: (node.labels?.nodes ?? []).map((l) => l.name),
             assignees: (node.assignees?.nodes ?? []).map((a) => a.login),
             projectStatus: prev?.projectStatus ?? null,
@@ -515,6 +518,7 @@ const PR_FIELDS_FRAGMENT = `
   title
   state
   isDraft
+  author { login }
   headRefName
   headRefOid
   repository { nameWithOwner }
@@ -537,6 +541,7 @@ const ISSUE_FIELDS_FRAGMENT = `
   body
   state
   url
+  author { login }
   createdAt
   updatedAt
   closedAt
@@ -563,6 +568,7 @@ const CLOSED_ISSUE_FIELDS_FRAGMENT = `
   body
   state
   url
+  author { login }
   createdAt
   updatedAt
   closedAt
@@ -577,6 +583,7 @@ const CLOSED_ISSUE_FIELDS_FRAGMENT = `
       title
       state
       isDraft
+      author { login }
       mergedAt
       closedAt
       repository { nameWithOwner }
