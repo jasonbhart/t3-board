@@ -189,7 +189,8 @@ export async function autoPairWithLocalT3Code(options) {
     });
 }
 async function runOfficialT3PairCli() {
-    const cliArgs = [
+    const defaultBaseDir = process.env["T3CODE_HOME"] ?? join(homedir(), ".t3");
+    const baseArgs = [
         "pair",
         "--scope",
         "orchestration:read",
@@ -200,6 +201,22 @@ async function runOfficialT3PairCli() {
         "--label",
         "T3 Board",
     ];
+    // Pass `--base-dir ~/.t3` explicitly so running inside a repo/worktree that has a local `.t3/`
+    // directory doesn't trick `t3 pair` into looking in `<cwd>/.t3` instead of the running server!
+    try {
+        return await execT3PairWithArgs([...baseArgs, "--base-dir", defaultBaseDir]);
+    }
+    catch (primaryErr) {
+        // Fallback without `--base-dir` in case the user is intentionally running a cwd-scoped dev server
+        try {
+            return await execT3PairWithArgs(baseArgs);
+        }
+        catch {
+            throw primaryErr;
+        }
+    }
+}
+async function execT3PairWithArgs(cliArgs) {
     const launcher = resolveT3CliLauncher();
     if (!launcher) {
         throw new Error("Could not locate the `t3` CLI executable. Ensure T3 Code is installed.");
