@@ -93,11 +93,11 @@ export class MissionControl {
     }
   }
 
-  async syncNow(): Promise<SyncHealth> {
+  async syncNow(options?: { readonly force?: boolean }): Promise<SyncHealth> {
     if (this.syncInFlight) return this.syncInFlight;
     this.syncInFlight = (async () => {
       try {
-        const outcome = await this.tracker.sync();
+        const outcome = await this.tracker.sync(options);
         const threadsChanged = await this.reconcileActiveThreads();
         if (outcome.changed || threadsChanged) {
           this.emit("Tracker synced");

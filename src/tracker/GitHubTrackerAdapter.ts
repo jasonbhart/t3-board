@@ -198,21 +198,23 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
     }
   }
 
-  async sync(): Promise<SyncOutcome> {
-    // 1. Respect process-wide AND persisted SQLite rate-limit circuit breaker before hitting GitHub!
-    const storedSync = this.runtime.getSyncState(this.scope);
-    const storedResetMs = storedSync.rateLimitResetAt ? Date.parse(storedSync.rateLimitResetAt) : 0;
-    const activeResetMs = Math.max(
-      globalRateLimitResetMs,
-      storedSync.rateLimitRemaining !== null && storedSync.rateLimitRemaining <= RATE_LIMIT_FLOOR
-        ? storedResetMs
-        : 0,
-    );
-    if (activeResetMs > Date.now()) {
-      const resetIso = new Date(activeResetMs).toISOString();
-      const msg = `GitHub API rate limit reached — auto-sync paused until ${formatResetTime(resetIso)} (showing cached issues).`;
-      this.runtime.recordRateLimit(this.scope, 0, resetIso, msg);
-      return { changed: false, issues: [...this.issuesById.values()], health: this.getSyncHealth() };
+  async sync(options?: { readonly force?: boolean }): Promise<SyncOutcome> {
+    // 1. Respect process-wide AND persisted SQLite rate-limit circuit breaker (unless explicit manual Refresh)
+    if (!options?.force) {
+      const storedSync = this.runtime.getSyncState(this.scope);
+      const storedResetMs = storedSync.rateLimitResetAt ? Date.parse(storedSync.rateLimitResetAt) : 0;
+      const activeResetMs = Math.max(
+        globalRateLimitResetMs,
+        storedSync.rateLimitRemaining !== null && storedSync.rateLimitRemaining <= RATE_LIMIT_FLOOR
+          ? storedResetMs
+          : 0,
+      );
+      if (activeResetMs > Date.now()) {
+        const resetIso = new Date(activeResetMs).toISOString();
+        const msg = `GitHub API rate limit reached — auto-sync paused until ${formatResetTime(resetIso)} (showing cached issues).`;
+        this.runtime.recordRateLimit(this.scope, 0, resetIso, msg);
+        return { changed: false, issues: [...this.issuesById.values()], health: this.getSyncHealth() };
+      }
     }
 
     try {
@@ -254,7 +256,9 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
 
       const rateLimitRemaining = payload.data?.rateLimit?.remaining ?? null;
       const rateLimitResetAt = payload.data?.rateLimit?.resetAt ?? null;
-      if (
+      if (rateLimitRemaining !== null && rateLimitRemaining > RATE_LIMIT_FLOOR) {
+        globalRateLimitResetMs = 0;
+      } else if (
         rateLimitRemaining !== null &&
         rateLimitRemaining <= RATE_LIMIT_FLOOR &&
         rateLimitResetAt
@@ -305,9 +309,21 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
             .map((i) => [
               i.id,
               i.updatedAt,
+              i.closedAt ?? null,
+              i.author ?? null,
               i.state,
+              i.assignees,
               i.dependencyStatus,
-              i.pullRequests.map((p) => [p.id, p.state, p.isClosingPr, p.checksState, p.reviewState, p.mergeable]),
+              i.pullRequests.map((p) => [
+                p.id,
+                p.state,
+                p.author ?? null,
+                p.mergedAt ?? null,
+                p.isClosingPr,
+                p.checksState,
+                p.reviewState,
+                p.mergeable,
+              ]),
             ])
             .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
         );

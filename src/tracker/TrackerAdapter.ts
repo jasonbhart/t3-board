@@ -16,7 +16,7 @@ export interface TrackerAdapter {
   readonly scope: string;
 
   /** Batched refresh from upstream tracker (persisted atomically in SQLite; preserves active cards). */
-  sync(): Promise<SyncOutcome>;
+  sync(options?: { readonly force?: boolean }): Promise<SyncOutcome>;
 
   /** Fast local read from the latest persisted/cached snapshot. */
   listIssues(): Promise<readonly TrackerIssue[]>;

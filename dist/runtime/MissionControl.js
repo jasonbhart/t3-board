@@ -46,12 +46,12 @@ export class MissionControl {
             this.syncTimer = null;
         }
     }
-    async syncNow() {
+    async syncNow(options) {
         if (this.syncInFlight)
             return this.syncInFlight;
         this.syncInFlight = (async () => {
             try {
-                const outcome = await this.tracker.sync();
+                const outcome = await this.tracker.sync(options);
                 const threadsChanged = await this.reconcileActiveThreads();
                 if (outcome.changed || threadsChanged) {
                     this.emit("Tracker synced");

@@ -1949,8 +1949,21 @@
           }
         }).catch(() => {});
       };
-      sse.addEventListener("connected", () => {
+      let knownUiHash = null;
+      sse.addEventListener("connected", (ev) => {
         setBanner("connBanner", "");
+        try {
+          const data = JSON.parse(ev.data || "{}");
+          if (data.uiHash) {
+            if (knownUiHash && knownUiHash !== data.uiHash) {
+              location.reload();
+              return;
+            }
+            knownUiHash = data.uiHash;
+          }
+        } catch {
+          // Ignore malformed payload
+        }
         if (sseHadDisconnect) {
           sseHadDisconnect = false;
           scheduleLoadBoard(true);

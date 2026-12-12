@@ -391,12 +391,16 @@ export class BoardServer {
     }
 
     if (method === "GET" && url.pathname === "/api/events") {
+      const uiHash = createHash("sha256")
+        .update(readFileSync(UI_HTML_PATH, "utf8"))
+        .digest("hex")
+        .slice(0, 12);
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
         Connection: "keep-alive",
       });
-      res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+      res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, uiHash })}\n\n`);
       this.sseClients.add(res);
       req.on("close", () => this.sseClients.delete(res));
       return;
@@ -499,7 +503,7 @@ export class BoardServer {
     const control = managed.control;
 
     if (method === "POST" && url.pathname === "/api/sync") {
-      const health = await control.syncNow();
+      const health = await control.syncNow({ force: true });
       return sendJson(res, 200, { ok: true, health });
     }
 
