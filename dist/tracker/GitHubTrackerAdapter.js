@@ -395,10 +395,12 @@ export class GitHubTrackerAdapter {
         }
         const patched = (await res.json());
         const latest = this.issuesById.get(existing.id) ?? existing;
+        const nextState = patched.state === "closed" ? "closed" : "open";
         const updated = {
             ...latest,
-            state: patched.state === "closed" ? "closed" : "open",
+            state: nextState,
             updatedAt: patched.updated_at ?? new Date().toISOString(),
+            closedAt: nextState === "closed" ? (patched.closed_at ?? new Date().toISOString()) : null,
         };
         this.issuesById.set(updated.id, updated);
         this.runtime.upsertCachedIssue(this.scope, updated);
@@ -458,6 +460,8 @@ export class GitHubTrackerAdapter {
                 checksState: mapChecksState(rollup),
                 reviewState: mapReviewState(src.reviewDecision),
                 mergeable: mapMergeable(src.mergeable),
+                mergedAt: src.mergedAt ?? existing?.mergedAt ?? null,
+                closedAt: src.closedAt ?? existing?.closedAt ?? null,
             });
         };
         for (const pr of node.closedByPullRequestsReferences?.nodes ?? []) {
@@ -491,6 +495,7 @@ export class GitHubTrackerAdapter {
             pullRequests: [...prsById.values()],
             createdAt: node.createdAt,
             updatedAt: node.updatedAt,
+            closedAt: node.closedAt ?? null,
         };
     }
     baseHeaders() {
@@ -515,6 +520,8 @@ const PR_FIELDS_FRAGMENT = `
   repository { nameWithOwner }
   reviewDecision
   mergeable
+  mergedAt
+  closedAt
   commits(last: 1) {
     nodes {
       commit {
@@ -532,6 +539,7 @@ const ISSUE_FIELDS_FRAGMENT = `
   url
   createdAt
   updatedAt
+  closedAt
   repository { nameWithOwner }
   labels(first: 10) { nodes { name } }
   assignees(first: 5) { nodes { login } }
@@ -557,6 +565,7 @@ const CLOSED_ISSUE_FIELDS_FRAGMENT = `
   url
   createdAt
   updatedAt
+  closedAt
   repository { nameWithOwner }
   labels(first: 5) { nodes { name } }
   assignees(first: 3) { nodes { login } }
@@ -568,6 +577,8 @@ const CLOSED_ISSUE_FIELDS_FRAGMENT = `
       title
       state
       isDraft
+      mergedAt
+      closedAt
       repository { nameWithOwner }
     }
   }
@@ -581,7 +592,7 @@ query($owner: String!, $repo: String!) {
     openIssues: issues(first: 50, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
       nodes { ${ISSUE_FIELDS_FRAGMENT} }
     }
-    closedIssues: issues(first: 15, states: [CLOSED], orderBy: { field: UPDATED_AT, direction: DESC }) {
+    closedIssues: issues(first: 30, states: [CLOSED], orderBy: { field: UPDATED_AT, direction: DESC }) {
       nodes { ${CLOSED_ISSUE_FIELDS_FRAGMENT} }
     }
   }

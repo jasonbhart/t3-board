@@ -29,6 +29,8 @@ export interface IssuePullRequest {
   readonly checksState: "pending" | "passing" | "failing" | "unknown";
   readonly reviewState: "pending" | "approved" | "changes_requested" | "unknown";
   readonly mergeable: "mergeable" | "conflicting" | "unknown";
+  readonly mergedAt?: string | null;
+  readonly closedAt?: string | null;
 }
 
 export interface PrFixContext {
@@ -66,6 +68,7 @@ export interface TrackerIssue {
   readonly pullRequests: readonly IssuePullRequest[];
   readonly createdAt: string;
   readonly updatedAt: string;
+  readonly closedAt?: string | null;
 }
 
 export type ExecutionMode = "plan" | "build" | "fix";

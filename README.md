@@ -72,7 +72,7 @@ Open any project in T3 Code and click **▶ T3 Board** in the top bar:
 
 ### Adaptive Views (`Auto | Now | Board`)
 - **Now** (automatic below `940px`, ideal for T3 Code's narrow split panel): Attention-first vertical list grouped by **Needs You → Running → In Review → Queue → collapsed Done**.
-- **Board** (automatic at `≥ 940px`): 4 derived-state lanes (**Queue**, **In Progress**, **In Review**, **Done**) with an overlay/split detail drawer that preserves scroll position and Markdown formatting.
+- **Board** (automatic at `≥ 940px`): 4 derived-state lanes (**Queue**, **In Progress**, **In Review**, **Done**) with an overlay/split detail drawer that preserves scroll position and Markdown formatting, plus a configurable **Done** filter (`Today` default, `PRs today`, `7 days`, `30 days`, `All`).
 
 ### Agent Workflow
 | Action | What It Does |

@@ -158,7 +158,13 @@ export class MemoryTrackerAdapter {
         const issue = await this.getIssue(cardId);
         if (!issue)
             throw new Error(`Issue not found: ${cardId}`);
-        const updated = { ...issue, state, updatedAt: new Date().toISOString() };
+        const now = new Date().toISOString();
+        const updated = {
+            ...issue,
+            state,
+            updatedAt: now,
+            closedAt: state === "closed" ? now : null,
+        };
         this.issues.set(issue.id, updated);
         return updated;
     }
@@ -166,7 +172,8 @@ export class MemoryTrackerAdapter {
         const issue = this.issues.get(cardId);
         if (!issue)
             throw new Error(`Issue not found: ${cardId}`);
-        const updated = { ...issue, state: "closed", updatedAt: new Date().toISOString() };
+        const now = new Date().toISOString();
+        const updated = { ...issue, state: "closed", updatedAt: now, closedAt: now };
         this.issues.set(cardId, updated);
         return updated;
     }
@@ -194,6 +201,7 @@ export class MemoryTrackerAdapter {
             title: "Add RFC 8693 OAuth pairing & token storage",
             body: "Implement `t3-board pair` against `POST /oauth/token` with `0600` credential persistence.",
             state: "closed",
+            closedAt: now,
             labels: ["auth"],
             assignees: ["jason"],
             projectStatus: null,
@@ -217,6 +225,8 @@ export class MemoryTrackerAdapter {
                     checksState: "passing",
                     reviewState: "approved",
                     mergeable: "mergeable",
+                    mergedAt: now,
+                    closedAt: now,
                 },
             ],
         });

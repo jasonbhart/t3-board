@@ -29,6 +29,8 @@ interface GraphQlPrNode {
   readonly repository?: { readonly nameWithOwner: string } | null;
   readonly reviewDecision: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
   readonly mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+  readonly mergedAt?: string | null;
+  readonly closedAt?: string | null;
   readonly commits?: {
     readonly nodes?: readonly {
       readonly commit?: {
@@ -49,6 +51,7 @@ interface GraphQlIssueNode {
   readonly url: string;
   readonly createdAt: string;
   readonly updatedAt: string;
+  readonly closedAt?: string | null;
   readonly repository?: { readonly nameWithOwner: string } | null;
   readonly labels?: { readonly nodes?: readonly { readonly name: string }[] };
   readonly assignees?: { readonly nodes?: readonly { readonly login: string }[] };
@@ -566,12 +569,18 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
     if (!res.ok) {
       throw new Error(`GitHub update issue state failed (${res.status}): ${await res.text()}`);
     }
-    const patched = (await res.json()) as { readonly state?: "open" | "closed"; readonly updated_at?: string };
+    const patched = (await res.json()) as {
+      readonly state?: "open" | "closed";
+      readonly updated_at?: string;
+      readonly closed_at?: string | null;
+    };
     const latest = this.issuesById.get(existing.id) ?? existing;
+    const nextState = patched.state === "closed" ? "closed" : "open";
     const updated: TrackerIssue = {
       ...latest,
-      state: patched.state === "closed" ? "closed" : "open",
+      state: nextState,
       updatedAt: patched.updated_at ?? new Date().toISOString(),
+      closedAt: nextState === "closed" ? (patched.closed_at ?? new Date().toISOString()) : null,
     };
     this.issuesById.set(updated.id, updated);
     this.runtime.upsertCachedIssue(this.scope, updated);
@@ -642,6 +651,8 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
         checksState: mapChecksState(rollup),
         reviewState: mapReviewState(src.reviewDecision),
         mergeable: mapMergeable(src.mergeable),
+        mergedAt: src.mergedAt ?? existing?.mergedAt ?? null,
+        closedAt: src.closedAt ?? existing?.closedAt ?? null,
       });
     };
 
@@ -675,6 +686,7 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
       pullRequests: [...prsById.values()],
       createdAt: node.createdAt,
       updatedAt: node.updatedAt,
+      closedAt: node.closedAt ?? null,
     };
   }
 
@@ -701,6 +713,8 @@ const PR_FIELDS_FRAGMENT = `
   repository { nameWithOwner }
   reviewDecision
   mergeable
+  mergedAt
+  closedAt
   commits(last: 1) {
     nodes {
       commit {
@@ -719,6 +733,7 @@ const ISSUE_FIELDS_FRAGMENT = `
   url
   createdAt
   updatedAt
+  closedAt
   repository { nameWithOwner }
   labels(first: 10) { nodes { name } }
   assignees(first: 5) { nodes { login } }
@@ -745,6 +760,7 @@ const CLOSED_ISSUE_FIELDS_FRAGMENT = `
   url
   createdAt
   updatedAt
+  closedAt
   repository { nameWithOwner }
   labels(first: 5) { nodes { name } }
   assignees(first: 3) { nodes { login } }
@@ -756,6 +772,8 @@ const CLOSED_ISSUE_FIELDS_FRAGMENT = `
       title
       state
       isDraft
+      mergedAt
+      closedAt
       repository { nameWithOwner }
     }
   }
@@ -770,7 +788,7 @@ query($owner: String!, $repo: String!) {
     openIssues: issues(first: 50, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
       nodes { ${ISSUE_FIELDS_FRAGMENT} }
     }
-    closedIssues: issues(first: 15, states: [CLOSED], orderBy: { field: UPDATED_AT, direction: DESC }) {
+    closedIssues: issues(first: 30, states: [CLOSED], orderBy: { field: UPDATED_AT, direction: DESC }) {
       nodes { ${CLOSED_ISSUE_FIELDS_FRAGMENT} }
     }
   }

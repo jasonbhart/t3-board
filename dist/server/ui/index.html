@@ -229,11 +229,25 @@
       .lane.drag-over .lane-hint { display: block; }
       .lane.drag-disabled .lane-hint { display: block; color: var(--muted); background: var(--surface-2); }
       .lane-head {
-        display: flex; align-items: center; justify-content: space-between;
+        display: flex; align-items: center; justify-content: space-between; gap: 6px;
         padding: 9px 11px;
         border-bottom: 1px solid var(--border);
         font-size: 12px; font-weight: 600;
       }
+      .lane-head-right { display: flex; align-items: center; gap: 6px; }
+      .lane-filter {
+        background: var(--surface-2);
+        color: var(--muted);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 2px 6px;
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+        text-transform: none;
+        letter-spacing: 0;
+      }
+      .lane-filter:hover { border-color: var(--border-hover); color: var(--text); }
       .lane-body { padding: 8px; display: flex; flex-direction: column; gap: 7px; overflow-y: auto; min-height: 72px; }
       .card {
         background: var(--surface-2);
@@ -459,6 +473,9 @@
       let selectedCardId = localStorage.getItem("t3b.selected") || null;
       let focusedCardId = null;
       let doneExpanded = localStorage.getItem("t3b.doneExpanded") === "1";
+      const VALID_DONE_FILTERS = new Set(["today", "prs_today", "7d", "30d", "all"]);
+      const savedDoneFilter = localStorage.getItem("t3b.doneFilter") || "today";
+      let doneFilter = VALID_DONE_FILTERS.has(savedDoneFilter) ? savedDoneFilter : "today";
       let viewPref = localStorage.getItem("t3b.view") || "auto"; // auto | now | board
       let searchQuery = "";
       let filterMine = false;
@@ -793,6 +810,75 @@
         return `<div style="text-align:center;color:var(--muted);padding:32px 12px">No issues yet. <button class="sm primary" id="emptyNewBtn">+ New Issue</button></div>`;
       }
 
+      function startOfLocalTodayMs() {
+        const now = new Date();
+        return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      }
+
+      function cardCompletedAtMs(card) {
+        const closingMerged = card.pullRequests
+          .filter((p) => p.state === "merged" && p.isClosingPr)
+          .map((p) => Date.parse(p.mergedAt || p.closedAt || ""))
+          .filter((t) => Number.isFinite(t));
+        if (closingMerged.length > 0) return Math.max(...closingMerged);
+        const closedMs = card.closedAt ? Date.parse(card.closedAt) : Number.NaN;
+        if (Number.isFinite(closedMs)) return closedMs;
+        const updMs = Date.parse(card.updatedAt);
+        return Number.isFinite(updMs) ? updMs : 0;
+      }
+
+      function matchesDoneFilter(card) {
+        if (doneFilter === "all") return true;
+        if (doneFilter === "today") {
+          return cardCompletedAtMs(card) >= startOfLocalTodayMs();
+        }
+        if (doneFilter === "prs_today") {
+          const since = startOfLocalTodayMs();
+          return card.pullRequests.some((p) => {
+            if (p.state !== "merged" && p.state !== "closed") return false;
+            const ts = Date.parse(p.mergedAt || p.closedAt || card.closedAt || card.updatedAt || "");
+            return Number.isFinite(ts) && ts >= since;
+          });
+        }
+        if (doneFilter === "7d") {
+          return cardCompletedAtMs(card) >= Date.now() - 7 * 86_400_000;
+        }
+        if (doneFilter === "30d") {
+          return cardCompletedAtMs(card) >= Date.now() - 30 * 86_400_000;
+        }
+        return true;
+      }
+
+      function doneFilterSelectHtml() {
+        const opts = [
+          ["today", "Today"],
+          ["prs_today", "PRs today"],
+          ["7d", "7 days"],
+          ["30d", "30 days"],
+          ["all", "All"],
+        ];
+        return `<select class="lane-filter" data-done-filter="1" title="Filter Done items" aria-label="Filter Done items">${opts
+          .map(([val, label]) => `<option value="${val}"${doneFilter === val ? " selected" : ""}>${label}</option>`)
+          .join("")}</select>`;
+      }
+
+      function doneEmptyHintHtml(hiddenCount) {
+        if (hiddenCount <= 0) {
+          return `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">No issues</div>`;
+        }
+        const label =
+          doneFilter === "prs_today"
+            ? "No PRs closed today"
+            : doneFilter === "today"
+              ? "Nothing closed today"
+              : doneFilter === "7d"
+                ? "Nothing closed in 7 days"
+                : "Nothing closed in 30 days";
+        const nextFilter = doneFilter === "today" || doneFilter === "prs_today" ? "7d" : "all";
+        const nextLabel = nextFilter === "7d" ? "Show 7d" : "Show all";
+        return `<div style="color:var(--muted);font-size:11.5px;padding:8px 2px;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap"><span>${label} (${hiddenCount} older)</span><button class="sm" data-set-done-filter="${nextFilter}">${nextLabel}</button></div>`;
+      }
+
       function renderNowView(root, cards) {
         const groups = [
           { key: "needs_you", title: "Needs You", collapsible: false },
@@ -804,19 +890,26 @@
         const html = [`<div class="now-list">`];
         let renderedAny = false;
         for (const g of groups) {
-          let items = cards.filter((c) => c.attention === g.key);
-          if (items.length === 0) continue;
+          let allGroupItems = cards.filter((c) => c.attention === g.key);
+          if (allGroupItems.length === 0) continue;
+          let items = g.key === "done" ? allGroupItems.filter(matchesDoneFilter) : allGroupItems;
+          const hiddenCount = g.key === "done" ? allGroupItems.length - items.length : 0;
           if (g.key === "queue") items = sortQueueCards(items);
+          else if (g.key === "done") items = [...items].sort((a, b) => cardCompletedAtMs(b) - cardCompletedAtMs(a));
           renderedAny = true;
           const collapsed = g.collapsible && !doneExpanded;
+          const countLabel = hiddenCount > 0 ? `${items.length}/${allGroupItems.length}` : String(items.length);
           html.push(`<section>`);
           html.push(
             g.collapsible
-              ? `<button class="group-head" data-toggle-done="1"><span>${collapsed ? "▸ " : "▾ "}${g.title} (${items.length})</span></button>`
+              ? `<div class="group-head"><button class="group-head" style="width:auto;margin:0" data-toggle-done="1"><span>${collapsed ? "▸ " : "▾ "}${g.title} (${countLabel})</span></button>${doneFilterSelectHtml()}</div>`
               : `<div class="group-head"><span>${g.title} (${items.length})</span></div>`,
           );
           if (!collapsed) {
             html.push(`<div class="group-items">`);
+            if (items.length === 0 && g.key === "done") {
+              html.push(doneEmptyHintHtml(hiddenCount));
+            }
             for (const card of items) {
               const cls = `${cardAccentClass(card)} ${card.id === selectedCardId ? "selected" : ""} ${card.id === focusedCardId ? "focused" : ""}`;
               html.push(`
@@ -894,17 +987,32 @@
         }
         const html = [`<div class="board-grid">`];
         for (const lane of state.lanes) {
-          const items = sortLaneCards(
-            lane.id,
-            cards.filter((c) => c.lane === lane.id),
-          );
+          const allLaneCards = cards.filter((c) => c.lane === lane.id);
+          const visibleLaneCards = lane.id === "done" ? allLaneCards.filter(matchesDoneFilter) : allLaneCards;
+          const hiddenCount = lane.id === "done" ? allLaneCards.length - visibleLaneCards.length : 0;
+          const items =
+            lane.id === "done"
+              ? [...visibleLaneCards].sort((a, b) => {
+                  const ra = typeof a.priorityRank === "number" ? a.priorityRank : Number.MAX_SAFE_INTEGER;
+                  const rb = typeof b.priorityRank === "number" ? b.priorityRank : Number.MAX_SAFE_INTEGER;
+                  if (ra !== rb) return ra - rb;
+                  return cardCompletedAtMs(b) - cardCompletedAtMs(a);
+                })
+              : sortLaneCards(lane.id, visibleLaneCards);
+          const countLabel = hiddenCount > 0 ? `${items.length}/${allLaneCards.length}` : String(items.length);
 
           html.push(`
             <section class="lane" data-lane="${lane.id}">
-              <div class="lane-head"><span>${lane.label}</span><span style="color:var(--muted);font-weight:500">${items.length}</span></div>
+              <div class="lane-head">
+                <span>${lane.label}</span>
+                <div class="lane-head-right">
+                  ${lane.id === "done" ? doneFilterSelectHtml() : ""}
+                  <span style="color:var(--muted);font-weight:500">${countLabel}</span>
+                </div>
+              </div>
               <div class="lane-hint" data-lane-hint="${lane.id}"></div>
               <div class="lane-body" data-lane-body="${lane.id}">
-                ${items.length === 0 ? `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">No issues</div>` : items.map((card) => `
+                ${items.length === 0 ? (lane.id === "done" ? doneEmptyHintHtml(hiddenCount) : `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">No issues</div>`) : items.map((card) => `
                   <article class="card ${cardAccentClass(card)} ${card.id === selectedCardId ? "selected" : ""} ${card.id === focusedCardId ? "focused" : ""}" role="button" tabindex="0" draggable="true" data-card-id="${escapeHtml(card.id)}" data-card-lane="${lane.id}">
                     <div class="card-title">${escapeHtml(card.title)}</div>
                     <div class="card-meta">${cardSubtitle(card)}</div>
@@ -1065,6 +1173,27 @@
             doneExpanded = !doneExpanded;
             localStorage.setItem("t3b.doneExpanded", doneExpanded ? "1" : "0");
             renderMain();
+          };
+        }
+        for (const sel of container.querySelectorAll("[data-done-filter]")) {
+          sel.onclick = (e) => e.stopPropagation();
+          sel.onchange = () => {
+            if (VALID_DONE_FILTERS.has(sel.value)) {
+              doneFilter = sel.value;
+              localStorage.setItem("t3b.doneFilter", doneFilter);
+              renderMain();
+            }
+          };
+        }
+        for (const btn of container.querySelectorAll("[data-set-done-filter]")) {
+          btn.onclick = (e) => {
+            e.stopPropagation();
+            const val = btn.dataset.setDoneFilter;
+            if (VALID_DONE_FILTERS.has(val)) {
+              doneFilter = val;
+              localStorage.setItem("t3b.doneFilter", doneFilter);
+              renderMain();
+            }
           };
         }
         for (const cardEl of container.querySelectorAll("[data-card-id]")) {

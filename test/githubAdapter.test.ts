@@ -14,8 +14,10 @@ describe("GitHubTrackerAdapter v1 correctness, isolation & pinning", () => {
       const bodyStr = typeof init?.body === "string" ? init.body : "";
 
       if (url.endsWith("/graphql") && bodyStr.includes("openIssues:")) {
-        // Ensure includeClosedPrs: true is passed so historical merged closing PRs are returned
+        // Ensure includeClosedPrs: true and completion timestamps are requested
         assert.match(bodyStr, /includeClosedPrs:\s*true/);
+        assert.match(bodyStr, /\bclosedAt\b/);
+        assert.match(bodyStr, /\bmergedAt\b/);
         syncCount++;
         const nodes =
           syncCount === 1
@@ -48,6 +50,8 @@ describe("GitHubTrackerAdapter v1 correctness, isolation & pinning", () => {
                           repository: { nameWithOwner: "acme/app" },
                           reviewDecision: "APPROVED",
                           mergeable: "MERGEABLE",
+                          mergedAt: "2026-12-12T10:00:00Z",
+                          closedAt: "2026-12-12T10:00:00Z",
                           commits: { nodes: [] },
                         },
                       },
@@ -119,6 +123,7 @@ describe("GitHubTrackerAdapter v1 correctness, isolation & pinning", () => {
       const issue = await adapter.getIssue("I_issue7");
       assert.ok(issue);
       assert.equal(issue.pullRequests[0]?.isClosingPr, false);
+      assert.equal(issue.pullRequests[0]?.mergedAt, "2026-12-12T10:00:00Z");
       assert.notEqual(deriveCardLane(issue, runtime.getExecution(issue.id)), "done");
       assert.equal(await adapter.getIssue("I_foreign"), null);
 
