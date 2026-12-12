@@ -651,11 +651,20 @@ export class LiveT3Bridge {
         }
         let modelSelection = match.defaultModelSelection ?? this.defaultModelSelection ?? null;
         if (!modelSelection) {
-            // Fallback: inspect server.getConfig for first ready provider + model
+            // Fallback: inspect server.getConfig for global defaultModelSelection or first ready provider/model
             const cfg = (await this.callWsRpc(cred, "server.getConfig", {}).catch(() => null));
-            const readyProv = (cfg?.providers ?? []).find((p) => p.ready && p.instanceId && p.models?.[0]?.id);
-            if (readyProv?.instanceId && readyProv.models?.[0]?.id) {
-                modelSelection = { instanceId: readyProv.instanceId, model: readyProv.models[0].id };
+            modelSelection =
+                cfg?.settings?.defaultModelSelection ?? cfg?.settings?.fallbackModelSelection ?? null;
+            if (!modelSelection) {
+                const readyProv = (cfg?.providers ?? []).find((p) => p.enabled !== false &&
+                    (p.status === "ready" || p.ready === true) &&
+                    p.instanceId &&
+                    (p.models?.length ?? 0) > 0);
+                const chosenModel = readyProv?.models?.find((m) => m.isDefault) ?? readyProv?.models?.[0];
+                const modelSlug = chosenModel?.slug ?? chosenModel?.id;
+                if (readyProv?.instanceId && modelSlug) {
+                    modelSelection = { instanceId: readyProv.instanceId, model: modelSlug };
+                }
             }
         }
         if (!modelSelection) {
