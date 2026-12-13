@@ -11,6 +11,7 @@ import {
   loadPairingCredential,
   MockT3Bridge,
   pairWithT3Code,
+  resolveRuntimeMode,
   savePairingCredential,
 } from "../src/t3/T3Bridge.ts";
 
@@ -231,5 +232,20 @@ describe("T3Bridge v0.1.16 wire protocol compatibility", () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("runtime mode resolution fails closed", () => {
+  it("refuses to launch when server.getConfig failed instead of falling back to full-access", () => {
+    assert.throws(() => resolveRuntimeMode(null, "socket hang up"), /server\.getConfig failed: socket hang up/);
+  });
+
+  it("uses T3 Code's configured defaultRuntimeMode when present", () => {
+    assert.equal(resolveRuntimeMode({ settings: { defaultRuntimeMode: "auto-accept-edits" } }, null), "auto-accept-edits");
+  });
+
+  it("defaults to approval-required (never full-access) when no runtime mode is configured", () => {
+    assert.equal(resolveRuntimeMode({ settings: {} }, null), "approval-required");
+    assert.equal(resolveRuntimeMode({}, null), "approval-required");
   });
 });

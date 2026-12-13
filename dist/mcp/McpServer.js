@@ -1,3 +1,4 @@
+import { T3_BOARD_VERSION } from "../version.js";
 const VALID_REPORT_STATUSES = new Set(["plan_ready", "needs_you", "ready_for_review", "failed"]);
 const MCP_TOOLS = [
     {
@@ -67,7 +68,7 @@ export class BoardMcpServer {
                             id,
                             result: {
                                 protocolVersion: "2025-03-26",
-                                serverInfo: { name: "t3-board", version: "0.2.0" },
+                                serverInfo: { name: "t3-board", version: T3_BOARD_VERSION },
                                 capabilities: { tools: {} },
                             },
                         },

@@ -250,6 +250,17 @@ async function execT3PairWithArgs(cliArgs) {
         });
     });
 }
+/**
+ * Pick the runtime mode for a launched agent thread. Fails closed: if T3 Code's config could not be
+ * read we refuse to launch, and if no default is configured we use supervised `approval-required`
+ * rather than silently granting `full-access`.
+ */
+export function resolveRuntimeMode(cfg, configErrMsg) {
+    if (!cfg) {
+        throw new Error(`Refusing to launch agent: could not read T3 Code runtime settings${configErrMsg ? ` (server.getConfig failed: ${configErrMsg})` : ""}. Check that T3 Code is running and retry.`);
+    }
+    return cfg.settings?.defaultRuntimeMode || "approval-required";
+}
 export function normalizeFsPath(p) {
     let abs = resolve(p);
     if (existsSync(abs)) {
@@ -710,7 +721,7 @@ export class LiveT3Bridge {
         if (!modelSelection) {
             throw new Error(`Project ${projectRoot} has no default model selection configured in T3 Code${configErrMsg ? ` (server.getConfig failed: ${configErrMsg})` : ""}. Select a default model in T3 Code first.`);
         }
-        const runtimeMode = cfg?.settings?.defaultRuntimeMode ?? "full-access";
+        const runtimeMode = resolveRuntimeMode(cfg, configErrMsg);
         const environmentId = cfg?.environment?.environmentId ?? null;
         return { id: match.id, modelSelection, runtimeMode, environmentId };
     }

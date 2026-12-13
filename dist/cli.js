@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildHubDaemonArgs } from "./hubDaemon.js";
 import { BoardMcpServer } from "./mcp/McpServer.js";
 import { BoardHub } from "./runtime/BoardHub.js";
 import { sha256Hex } from "./runtime/RuntimeStore.js";
-import { BoardServer, loadOrCreateHubSessionToken } from "./server/BoardServer.js";
+import { BoardServer, loadOrCreateHubSessionToken, openPrivateLogFile, redactHubToken } from "./server/BoardServer.js";
 import { autoPairWithLocalT3Code, defaultAuthPath, LiveT3Bridge, loadPairingCredential, pairWithT3Code, } from "./t3/T3Bridge.js";
 import { installT3BoardIntoProjects, uninstallT3BoardFromProjects } from "./t3/install.js";
 import { detectProjectEnvironment } from "./tracker/autoDetect.js";
@@ -78,22 +79,8 @@ async function stopRunningHub(host, port, hubToken) {
 }
 async function spawnDetachedHub(input) {
     const logPath = defaultHubLogPath();
-    mkdirSync(dirname(logPath), { recursive: true });
-    const logFd = openSync(logPath, "a");
-    const args = [
-        input.cliEntryPath,
-        "serve",
-        "--daemon",
-        "--host",
-        input.host,
-        "--port",
-        String(input.port),
-        "--tracker",
-        input.tracker ?? "memory",
-        ...(input.projectDir ? ["--project-dir", input.projectDir] : []),
-        ...(input.repo ? ["--repo", input.repo] : []),
-        ...(input.syncInterval ? ["--sync-interval", input.syncInterval] : []),
-    ];
+    const logFd = openPrivateLogFile(logPath);
+    const args = buildHubDaemonArgs(input);
     try {
         const child = spawn(process.execPath, args, {
             detached: true,
@@ -175,7 +162,7 @@ async function main() {
             port,
             hubToken,
             projectDir: flags.get("project-dir"),
-            tracker: flags.get("tracker") ?? "memory",
+            tracker: flags.get("tracker"),
             repo: flags.get("repo"),
             syncInterval: flags.get("sync-interval"),
         });
@@ -198,7 +185,7 @@ async function main() {
             port,
             hubToken,
             projectDir: flags.get("project-dir"),
-            tracker: flags.get("tracker") ?? "memory",
+            tracker: flags.get("tracker"),
             repo: flags.get("repo"),
             syncInterval: flags.get("sync-interval"),
         });
@@ -273,7 +260,6 @@ async function main() {
                 host: "127.0.0.1",
                 port,
                 hubToken,
-                tracker: "memory",
             });
             if (ready) {
                 console.log(`Started T3 Board hub daemon on http://127.0.0.1:${port} (log: ${logPath}).`);
@@ -399,15 +385,21 @@ async function main() {
             ? null
             : join(homedir(), ".t3-board", "projects.json");
         const hub = new BoardHub({ registryPath });
-        const primary = hub.addProject({
-            projectDir: envInfo.projectDir,
-            tracker: requestedTracker,
-            repo: explicitRepoStr,
-            seedDemo: true,
-        });
-        hub.setDefaultProject(primary.info.id);
+        // `--hub-only` (install/start/restart daemons): no primary project, and never a demo board.
+        // Persisted and T3 Code-discovered repositories are hydrated below once the port is bound.
+        const hubOnly = flags.get("hub-only") === "true";
+        const primary = hubOnly
+            ? null
+            : hub.addProject({
+                projectDir: envInfo.projectDir,
+                tracker: requestedTracker,
+                repo: explicitRepoStr,
+                seedDemo: true,
+            });
+        if (primary)
+            hub.setDefaultProject(primary.info.id);
         // Seed one proposed plan in offline demo mode so Approve & Build is immediately testable
-        if (primary.info.kind === "memory" && primary.tracker instanceof MemoryTrackerAdapter) {
+        if (primary && primary.info.kind === "memory" && primary.tracker instanceof MemoryTrackerAdapter) {
             const issues = await primary.tracker.listIssues();
             const planCard = issues.find((i) => i.number === 4);
             if (planCard && primary.runtime.getExecution(planCard.id).planRevision === 0) {
@@ -451,7 +443,7 @@ async function main() {
         const syncIntervalSec = Math.max(15, Number.parseInt(flags.get("sync-interval") ?? "60", 10));
         const bound = await server.listen(port, host);
         hub.startSmartSync(syncIntervalSec * 1000);
-        if (primary.info.kind === "github") {
+        if (primary?.info.kind === "github") {
             void primary.control.syncNow().catch(() => { });
         }
         // Hydrate persisted projects + auto-discover T3 Code projects AFTER the port is already accepting connections
@@ -461,10 +453,18 @@ async function main() {
             await startupBridge.ensureValidCredential().catch(() => { });
             await hub.discoverT3Projects(startupBridge).catch(() => { });
         })();
-        const projectAuthUrl = `${bound.authUrl}&project=${encodeURIComponent(primary.info.id)}`;
-        console.log(`T3 Board Hub running (${primary.info.kind === "memory" ? "DEMO + MULTI-PROJECT HUB" : "LIVE GITHUB MULTI-PROJECT HUB"})`);
-        console.log(`  Open UI : ${projectAuthUrl}`);
-        console.log(`  Primary : ${primary.info.id}`);
+        const projectAuthUrl = primary
+            ? `${bound.authUrl}&project=${encodeURIComponent(primary.info.id)}`
+            : bound.authUrl;
+        const hubKind = !primary
+            ? "MULTI-PROJECT HUB"
+            : primary.info.kind === "memory"
+                ? "DEMO + MULTI-PROJECT HUB"
+                : "LIVE GITHUB MULTI-PROJECT HUB";
+        console.log(`T3 Board Hub running (${hubKind})`);
+        // A detached daemon's stdout goes to hub.log: never persist the reusable session token there.
+        console.log(`  Open UI : ${isDaemonChild ? `${redactHubToken(projectAuthUrl)} (use ▶ T3 Board in T3 Code, or run \`t3-board open\` in a repo, for a signed-in link)` : projectAuthUrl}`);
+        console.log(`  Primary : ${primary ? primary.info.id : "(none — hydrating saved and T3 Code projects)"}`);
         console.log(`  MCP     : ${bound.url}/mcp (shared across all projects)`);
         process.on("SIGINT", () => void shutdown());
         process.on("SIGTERM", () => void shutdown());
@@ -479,7 +479,7 @@ Commands:
   restart   [--port 7840]  Restart the background T3 Board hub daemon (use after git pull)
   stop      [--port 7840]  Gracefully stop the running T3 Board hub daemon
   open      [--tracker auto|github|memory] [--repo owner/name] [--project-dir path] [--port 7840]
-  serve     [--tracker auto|github|memory] [--repo owner/name] [--project-dir path] [--sync-interval 30] [--port 7840]
+  serve     [--tracker auto|github|memory] [--repo owner/name] [--project-dir path] [--sync-interval 60] [--port 7840]
   pair      [pairing-url]  Auto-pair with local T3 Code (or pass a remote URL)
   init      [--port 7840]
   status    [--project-dir path] [--port 7840]`);

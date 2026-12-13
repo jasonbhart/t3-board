@@ -1,3 +1,4 @@
+import { T3_BOARD_VERSION } from "../version.ts";
 import type { McpAgentController } from "../runtime/BoardHub.ts";
 
 interface JsonRpcRequest {
@@ -88,7 +89,7 @@ export class BoardMcpServer {
               id,
               result: {
                 protocolVersion: "2025-03-26",
-                serverInfo: { name: "t3-board", version: "0.2.0" },
+                serverInfo: { name: "t3-board", version: T3_BOARD_VERSION },
                 capabilities: { tools: {} },
               },
             },
