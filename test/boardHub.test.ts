@@ -179,6 +179,9 @@ describe("BoardHub project registry persistence", () => {
         ],
       }),
     );
+    // GitHub-tracker projects need a token to construct; CI has no `gh` login. eagerSync is off, so no network.
+    const prevToken = process.env["GITHUB_TOKEN"];
+    process.env["GITHUB_TOKEN"] = "gho_test_dummy";
     const hub = new BoardHub({ registryPath, boardsDir: join(tmp, "boards") });
     try {
       // cli `serve` registers the primary project first (and that persists), then hydrates the registry.
@@ -192,6 +195,8 @@ describe("BoardHub project registry persistence", () => {
     } finally {
       hub.close();
       rmSync(tmp, { recursive: true, force: true });
+      if (prevToken === undefined) delete process.env["GITHUB_TOKEN"];
+      else process.env["GITHUB_TOKEN"] = prevToken;
     }
   });
 });
