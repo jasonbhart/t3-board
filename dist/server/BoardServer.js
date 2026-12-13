@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BOARD_LANES, isCustomLaneAnchor, isCustomLaneDropAction, isCustomLaneId, LANE_DEFINITIONS, } from "../domain/stages.js";
+import { BOARD_LANES, isBoardLane, isCustomLaneAnchor, isCustomLaneDropAction, isCustomLaneId, LANE_DEFINITIONS, } from "../domain/stages.js";
 import { BoardHub } from "../runtime/BoardHub.js";
 import { RuntimeStore } from "../runtime/RuntimeStore.js";
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -30,7 +30,7 @@ export function loadOrCreateSessionToken(scopeOrHubKey, port, baseDir = join(hom
         }
     }
     const fresh = randomBytes(24).toString("base64url");
-    mkdirSync(baseDir, { recursive: true });
+    ensurePrivateDir(baseDir);
     writeFileSync(filePath, fresh + "\n", { encoding: "utf8", mode: 0o600 });
     try {
         chmodSync(filePath, 0o600);
@@ -41,12 +41,25 @@ export function loadOrCreateSessionToken(scopeOrHubKey, port, baseDir = join(hom
     return fresh;
 }
 /**
+ * Create a directory readable only by the current user, and tighten it if it already exists
+ * (mkdir's mode does not apply to existing directories).
+ */
+export function ensurePrivateDir(dir) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+        chmodSync(dir, 0o700);
+    }
+    catch {
+        // Windows ignores POSIX chmod
+    }
+}
+/**
  * Open (append) a log file readable only by the current user. The parent directory is created
  * `0700` and the file `0600`; an existing file is tightened in case an older version created it
  * world-readable.
  */
 export function openPrivateLogFile(logPath) {
-    mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
+    ensurePrivateDir(dirname(logPath));
     const fd = openSync(logPath, "a", 0o600);
     try {
         chmodSync(logPath, 0o600);
@@ -475,7 +488,8 @@ export class BoardServer {
             if (!Array.isArray(rawIds) || !rawIds.every((id) => typeof id === "string")) {
                 return sendJson(res, 400, { error: "orderedCardIds must be an array of strings" });
             }
-            await control.reorderQueue(rawIds);
+            const rawLane = typeof body["lane"] === "string" ? body["lane"] : "";
+            await control.reorderQueue(rawIds, isBoardLane(rawLane) ? rawLane : undefined);
             return sendJson(res, 200, { ok: true });
         }
         // ── Custom Columns & Transition Instructions ──────────────────────────

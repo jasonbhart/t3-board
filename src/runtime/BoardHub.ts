@@ -79,6 +79,8 @@ export interface AddProjectInput {
   readonly seedDemo?: boolean;
   /** When false (background discovery/hydration), do not eagerly sync or mark as recently viewed. */
   readonly eagerSync?: boolean;
+  /** When restoring from the registry: keep the original registration time. */
+  readonly addedAt?: string;
 }
 
 const ACTIVE_VIEW_WINDOW_MS = 5 * 60 * 1000;
@@ -94,8 +96,11 @@ export class BoardHub implements McpAgentController {
   private readonly projects = new Map<string, ManagedProject>();
   private readonly listeners = new Set<HubListener>();
   private readonly registryPath: string | null;
-  /** False until `loadPersistedProjects` has run; until then, writes must keep on-disk entries. */
-  private registryHydrated = false;
+  /**
+   * Ids removed by the user. Every other on-disk entry survives a write even when it is not loaded
+   * (not hydrated yet, checkout missing, credentials unavailable), so it comes back next start.
+   */
+  private readonly removedRegistryIds = new Set<string>();
   private readonly boardsDir: string;
   private readonly liveBridgeFactory: () => T3Bridge;
   private readonly liveWorktreeFactory: () => WorktreeProvisioner;
@@ -117,7 +122,6 @@ export class BoardHub implements McpAgentController {
   /** Load previously registered GitHub projects from `~/.t3-board/projects.json` (skipping broken/missing ones safely). */
   loadPersistedProjects(): void {
     const persisted = this.readPersistedRegistry();
-    this.registryHydrated = true;
     for (const item of persisted) {
       if (!item?.id || !item.projectDir || item.kind !== "github") continue;
       if (!existsSync(item.projectDir)) continue;
@@ -127,6 +131,7 @@ export class BoardHub implements McpAgentController {
           tracker: "github",
           repo: item.owner && item.repo ? `${item.owner}/${item.repo}` : item.id,
           eagerSync: false,
+          ...(item.addedAt ? { addedAt: item.addedAt } : {}),
         });
       } catch {
         // Skip projects whose credentials or remote changed; user can re-add later
@@ -194,12 +199,9 @@ export class BoardHub implements McpAgentController {
     const githubProjects = [...this.projects.values()]
       .map((p) => p.info)
       .filter((p) => p.kind === "github");
-    if (!this.registryHydrated) {
-      // Cold start registers the primary project before hydrating: keep entries not yet loaded.
-      const known = new Set(githubProjects.map((p) => p.id));
-      for (const item of this.readPersistedRegistry()) {
-        if (item?.id && !known.has(item.id)) githubProjects.push(item);
-      }
+    const known = new Set(githubProjects.map((p) => p.id));
+    for (const item of this.readPersistedRegistry()) {
+      if (item?.id && !known.has(item.id) && !this.removedRegistryIds.has(item.id)) githubProjects.push(item);
     }
     mkdirSync(dirname(this.registryPath), { recursive: true });
     writeFileSync(
@@ -330,7 +332,7 @@ export class BoardHub implements McpAgentController {
             projectDir: envInfo.projectDir,
             owner: target.owner,
             repo: target.repo,
-            addedAt: new Date().toISOString(),
+            addedAt: input.addedAt ?? new Date().toISOString(),
           },
           runtime,
           tracker,
@@ -401,6 +403,7 @@ export class BoardHub implements McpAgentController {
       managed.runtime.close();
     }
     this.projects.delete(projectId);
+    this.removedRegistryIds.add(projectId);
     if (this.defaultProjectId === projectId) {
       this.defaultProjectId = this.projects.keys().next().value ?? null;
     }

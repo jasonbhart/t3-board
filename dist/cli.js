@@ -8,7 +8,7 @@ import { buildHubDaemonArgs } from "./hubDaemon.js";
 import { BoardMcpServer } from "./mcp/McpServer.js";
 import { BoardHub } from "./runtime/BoardHub.js";
 import { sha256Hex } from "./runtime/RuntimeStore.js";
-import { BoardServer, loadOrCreateHubSessionToken, openPrivateLogFile, redactHubToken } from "./server/BoardServer.js";
+import { BoardServer, ensurePrivateDir, loadOrCreateHubSessionToken, openPrivateLogFile, redactHubToken, } from "./server/BoardServer.js";
 import { autoPairWithLocalT3Code, defaultAuthPath, LiveT3Bridge, loadPairingCredential, pairWithT3Code, } from "./t3/T3Bridge.js";
 import { installT3BoardIntoProjects, uninstallT3BoardFromProjects } from "./t3/install.js";
 import { detectProjectEnvironment } from "./tracker/autoDetect.js";
@@ -384,6 +384,8 @@ async function main() {
         const registryPath = flags.get("no-registry") === "true"
             ? null
             : join(homedir(), ".t3-board", "projects.json");
+        // Holds the project registry, per-repo databases and session tokens: owner-only.
+        ensurePrivateDir(join(homedir(), ".t3-board"));
         const hub = new BoardHub({ registryPath });
         // `--hub-only` (install/start/restart daemons): no primary project, and never a demo board.
         // Persisted and T3 Code-discovered repositories are hydrated below once the port is bound.

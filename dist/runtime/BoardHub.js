@@ -21,8 +21,11 @@ export class BoardHub {
     projects = new Map();
     listeners = new Set();
     registryPath;
-    /** False until `loadPersistedProjects` has run; until then, writes must keep on-disk entries. */
-    registryHydrated = false;
+    /**
+     * Ids removed by the user. Every other on-disk entry survives a write even when it is not loaded
+     * (not hydrated yet, checkout missing, credentials unavailable), so it comes back next start.
+     */
+    removedRegistryIds = new Set();
     boardsDir;
     liveBridgeFactory;
     liveWorktreeFactory;
@@ -37,7 +40,6 @@ export class BoardHub {
     /** Load previously registered GitHub projects from `~/.t3-board/projects.json` (skipping broken/missing ones safely). */
     loadPersistedProjects() {
         const persisted = this.readPersistedRegistry();
-        this.registryHydrated = true;
         for (const item of persisted) {
             if (!item?.id || !item.projectDir || item.kind !== "github")
                 continue;
@@ -49,6 +51,7 @@ export class BoardHub {
                     tracker: "github",
                     repo: item.owner && item.repo ? `${item.owner}/${item.repo}` : item.id,
                     eagerSync: false,
+                    ...(item.addedAt ? { addedAt: item.addedAt } : {}),
                 });
             }
             catch {
@@ -116,13 +119,10 @@ export class BoardHub {
         const githubProjects = [...this.projects.values()]
             .map((p) => p.info)
             .filter((p) => p.kind === "github");
-        if (!this.registryHydrated) {
-            // Cold start registers the primary project before hydrating: keep entries not yet loaded.
-            const known = new Set(githubProjects.map((p) => p.id));
-            for (const item of this.readPersistedRegistry()) {
-                if (item?.id && !known.has(item.id))
-                    githubProjects.push(item);
-            }
+        const known = new Set(githubProjects.map((p) => p.id));
+        for (const item of this.readPersistedRegistry()) {
+            if (item?.id && !known.has(item.id) && !this.removedRegistryIds.has(item.id))
+                githubProjects.push(item);
         }
         mkdirSync(dirname(this.registryPath), { recursive: true });
         writeFileSync(this.registryPath, JSON.stringify({ projects: githubProjects }, null, 2) + "\n", "utf8");
@@ -230,7 +230,7 @@ export class BoardHub {
                         projectDir: envInfo.projectDir,
                         owner: target.owner,
                         repo: target.repo,
-                        addedAt: new Date().toISOString(),
+                        addedAt: input.addedAt ?? new Date().toISOString(),
                     },
                     runtime,
                     tracker,
@@ -299,6 +299,7 @@ export class BoardHub {
             managed.runtime.close();
         }
         this.projects.delete(projectId);
+        this.removedRegistryIds.add(projectId);
         if (this.defaultProjectId === projectId) {
             this.defaultProjectId = this.projects.keys().next().value ?? null;
         }

@@ -25,6 +25,13 @@ export function fenceUntrusted(source, text) {
     const neutralized = visible.replace(new RegExp(`<(/?)${UNTRUSTED_TAG}`, "gi"), "&lt;$1" + UNTRUSTED_TAG);
     return `<${UNTRUSTED_TAG} source="${source}">\n${neutralized.trim()}\n</${UNTRUSTED_TAG}>`;
 }
+/** A GitHub-authored one-liner (issue title) for prompt text: one line, no fence tags. */
+export function untrustedInline(text) {
+    return text
+        .replace(/\s*[\r\n]+\s*/g, " ")
+        .replace(new RegExp(`<(/?)${UNTRUSTED_TAG}`, "gi"), "&lt;$1" + UNTRUSTED_TAG)
+        .trim();
+}
 export class MissionControl {
     tracker;
     runtime;
@@ -32,6 +39,8 @@ export class MissionControl {
     worktrees;
     projectDir;
     listeners = new Set();
+    /** Cards whose dispatch is between claim and thread attach; that path settles their Stop. */
+    launchesInFlight = new Set();
     syncTimer = null;
     syncInFlight = null;
     reconcileGraceMs;
@@ -252,6 +261,12 @@ export class MissionControl {
                 exec.status === "orphaned")) {
             throw new Error(`Stop ${issue.key} before closing it.`);
         }
+        if (state === "open") {
+            const merged = issue.pullRequests.find((pr) => pr.state === "merged" && pr.isClosingPr);
+            if (merged) {
+                throw new Error(`${issue.key} stays in Done: its closing PR #${merged.number} is merged. Reopen it on GitHub if the work is incomplete.`);
+            }
+        }
         const updated = await this.tracker.setIssueState(issue.id, state);
         if (state === "closed") {
             this.runtime.setCardPlacement(this.tracker.scope, updated.id, null);
@@ -259,11 +274,15 @@ export class MissionControl {
         this.emit(`${state === "closed" ? "Closed" : "Reopened"} ${updated.key}`, updated.id);
         return this.toCardView(updated);
     }
-    async reorderQueue(orderedCardIds) {
+    async reorderQueue(orderedCardIds, dropLane) {
         // The UI reorders within a single system lane; record which one so the rank does not follow
-        // the card into another lane later.
-        const first = orderedCardIds[0] ? await this.tracker.getIssue(orderedCardIds[0]) : null;
-        const lane = first ? deriveCardLane(first, this.runtime.getExecution(first.id)) : "queue";
+        // the card into another lane later. Older clients omit it: fall back to the first card's lane.
+        let lane = dropLane ?? "queue";
+        if (!dropLane) {
+            const first = orderedCardIds[0] ? await this.tracker.getIssue(orderedCardIds[0]) : null;
+            if (first)
+                lane = deriveCardLane(first, this.runtime.getExecution(first.id));
+        }
         this.runtime.setPriorityOrder(this.tracker.scope, lane, orderedCardIds);
         this.emit("Updated queue order");
     }
@@ -373,6 +392,7 @@ export class MissionControl {
             targetPrNumber: targetPr?.number ?? null,
             requirePlanRevision: options?.requirePlanRevision,
         });
+        this.launchesInFlight.add(issue.id);
         try {
             // 2. Provision real isolated git worktree ONLY while holding the exclusive claim
             let worktreePath = null;
@@ -465,6 +485,9 @@ export class MissionControl {
             this.emit(`Launch failed for ${issue.key}: ${msg}`, issue.id);
             throw new Error(msg);
         }
+        finally {
+            this.launchesInFlight.delete(issue.id);
+        }
     }
     /**
      * Explicitly approve the current proposed plan revision and immediately dispatch `build`.
@@ -500,9 +523,10 @@ export class MissionControl {
             throw new Error(`Issue not found: ${cardIdOrKey}`);
         const { stepId, threadId, previousStatus } = this.runtime.beginStop(this.tracker.scope, issue.id);
         this.emit(`Stopping ${issue.key}`, issue.id);
-        if (!threadId && previousStatus === "starting") {
-            // Launch is still in flight: the dispatch path will stop the late thread (or mark it
-            // orphaned) and settle `stopping`. Finishing here would let a second run start alongside it.
+        if (!threadId && this.launchesInFlight.has(issue.id)) {
+            // Launch is still in flight (a repeat Stop included): the dispatch path will stop the late
+            // thread (or mark it orphaned) and settle `stopping`. Finishing here would let a second run
+            // start alongside it.
             return this.toCardView(issue);
         }
         if (threadId) {
@@ -728,8 +752,10 @@ export class MissionControl {
         const issue = await this.tracker.getIssue(verified.cardId);
         if (!issue)
             throw new Error(`Issue not found: ${verified.cardId}`);
+        const card = this.toCardView(issue);
         return {
-            card: this.toCardView(issue),
+            // Same treatment as the prompt: the agent should not see hidden comments or a bare body.
+            card: { ...card, body: fenceUntrusted("issue-body", card.body || "_No description provided._") },
             stepId: verified.stepId,
             mode: verified.mode,
         };
@@ -742,7 +768,7 @@ export class MissionControl {
         const parts = [];
         const vars = {
             issueKey: input.issue.key,
-            issueTitle: input.issue.title,
+            issueTitle: untrustedInline(input.issue.title),
             repo: input.issue.scope,
             lane: input.sourceCustomLane?.label ?? input.transitionKey,
             branch: input.branchName ?? null,
@@ -759,7 +785,7 @@ export class MissionControl {
     buildPrompt(input) {
         const { issue, mode, stepToken, approvedPlan, fixContext, branchName, sourceCustomLane, extraInstruction, } = input;
         const lines = [
-            `You are working on **${issue.key}: ${issue.title}** (${issue.scope}${issue.url ? ` · ${issue.url}` : ""})`,
+            `You are working on **${issue.key}: ${untrustedInline(issue.title)}** (${issue.scope}${issue.url ? ` · ${issue.url}` : ""})`,
             `Mode: **${mode}**`,
             "",
             "### Issue Brief",
