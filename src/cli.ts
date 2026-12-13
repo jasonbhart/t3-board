@@ -4,6 +4,14 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  autostartPlan,
+  installAutostart,
+  isAutostartInstalled,
+  removeAutostart,
+  runAutostartCommand,
+  type AutostartPlan,
+} from "./autostart.ts";
 import { buildHubDaemonArgs } from "./hubDaemon.ts";
 import { BoardMcpServer } from "./mcp/McpServer.ts";
 import { BoardHub } from "./runtime/BoardHub.ts";
@@ -131,6 +139,45 @@ async function spawnDetachedHub(input: {
   return { ready, logPath };
 }
 
+/** The login-autostart plan for this machine and port (null where unsupported, e.g. Windows). */
+function currentAutostartPlan(host: string, port: number): AutostartPlan | null {
+  return autostartPlan(
+    process.platform,
+    {
+      nodePath: process.execPath,
+      cliEntryPath: fileURLToPath(import.meta.url),
+      host,
+      port,
+      logPath: defaultHubLogPath(),
+      envPath: process.env["PATH"] ?? "",
+      home: homedir(),
+    },
+    process.getuid?.() ?? 0,
+  );
+}
+
+/**
+ * Bring the background hub up: through the login service when one is installed (so there is one
+ * owner of the port), otherwise as a detached process. Falls back to detached if the service
+ * manager refuses.
+ */
+async function startBackgroundHub(input: Parameters<typeof spawnDetachedHub>[0]): Promise<{
+  readonly ready: boolean;
+  readonly logPath: string;
+  readonly viaService: boolean;
+}> {
+  const plan = currentAutostartPlan(input.host, input.port);
+  if (plan && isAutostartInstalled(plan)) {
+    const err = runAutostartCommand(plan.restart);
+    if (!err) {
+      const ready = await waitForHubState(input.host, input.port, input.hubToken, true, 10_000);
+      return { ready, logPath: defaultHubLogPath(), viaService: true };
+    }
+    console.error(`${err}. Starting the hub directly instead.`);
+  }
+  return { ...(await spawnDetachedHub(input)), viaService: false };
+}
+
 /** Check if a T3 Board hub is already running on host:port and attach this project to it. */
 async function tryAttachToRunningHub(input: {
   readonly host: string;
@@ -198,7 +245,7 @@ async function main(): Promise<void> {
       return;
     }
     const cliEntryPath = fileURLToPath(import.meta.url);
-    const { ready, logPath } = await spawnDetachedHub({
+    const { ready, logPath } = await startBackgroundHub({
       cliEntryPath,
       host,
       port,
@@ -220,9 +267,10 @@ async function main(): Promise<void> {
     const port = Number.parseInt(flags.get("port") ?? "7840", 10);
     const host = flags.get("host") ?? "127.0.0.1";
     const hubToken = loadOrCreateHubSessionToken(port);
+    // Stops a detached hub too, so the login service (if any) can take the port.
     await stopRunningHub(host, port, hubToken);
     const cliEntryPath = fileURLToPath(import.meta.url);
-    const { ready, logPath } = await spawnDetachedHub({
+    const { ready, logPath } = await startBackgroundHub({
       cliEntryPath,
       host,
       port,
@@ -280,6 +328,15 @@ async function main(): Promise<void> {
       `Hub (:${port})     :`,
       runningProjects ? `running (${runningProjects.map((p) => p.id).join(", ") || "0 projects"})` : "stopped",
     );
+    const plan = currentAutostartPlan("127.0.0.1", port);
+    console.log(
+      "Start at login  :",
+      !plan
+        ? "not supported on this platform"
+        : isAutostartInstalled(plan)
+          ? `on (${plan.kind}: ${plan.filePath})`
+          : "off (run `t3-board install` to turn it on)",
+    );
     return;
   }
 
@@ -308,19 +365,43 @@ async function main(): Promise<void> {
     if (res.skipped.length > 0) {
       console.log(`Skipped ${res.skipped.length} project(s): ${res.skipped.map((s) => `${s.title} (${s.reason})`).join(", ")}`);
     }
-    // Ensure the detached background hub is already listening so clicking `▶ T3 Board` opens instantly!
-    if (!(await isHubReachable("127.0.0.1", port, hubToken))) {
-      const { ready, logPath } = await spawnDetachedHub({
-        cliEntryPath,
-        host: "127.0.0.1",
-        port,
-        hubToken,
-      });
-      if (ready) {
-        console.log(`Started T3 Board hub daemon on http://127.0.0.1:${port} (log: ${logPath}).`);
+    // T3 Code opens the ▶ T3 Board preview the instant the script starts and never retries, so the
+    // hub has to be listening before the click: start it at login.
+    const plan = currentAutostartPlan("127.0.0.1", port);
+    const wantAutostart = flags.get("autostart") !== "false";
+    let serviceReady = false;
+    if (plan && wantAutostart) {
+      const err = installAutostart(plan);
+      if (err) {
+        console.error(`Could not set up start at login (${err}). The hub will start when you click ▶ T3 Board instead.`);
+      } else {
+        // Hand the port to the service: stop a hub started the old way first.
+        await stopRunningHub("127.0.0.1", port, hubToken);
+        const started = await startBackgroundHub({ cliEntryPath, host: "127.0.0.1", port, hubToken });
+        serviceReady = started.ready && started.viaService;
+        console.log(
+          started.ready
+            ? `Hub starts at login (${plan.kind}: ${plan.filePath}) and is running on http://127.0.0.1:${port}.`
+            : `Hub start at login is set up (${plan.filePath}), but it did not come up yet. Check ${started.logPath}`,
+        );
       }
-    } else {
-      console.log(`T3 Board hub daemon is already running on http://127.0.0.1:${port}.`);
+    } else if (plan && !wantAutostart && isAutostartInstalled(plan)) {
+      removeAutostart(plan);
+      console.log(`Turned off start at login (removed ${plan.filePath}).`);
+    } else if (!plan) {
+      console.log(
+        "Start at login isn't supported on this platform yet: if the ▶ T3 Board preview opens before the hub is ready, refresh it once.",
+      );
+    }
+    if (!serviceReady) {
+      if (!(await isHubReachable("127.0.0.1", port, hubToken))) {
+        const { ready, logPath } = await spawnDetachedHub({ cliEntryPath, host: "127.0.0.1", port, hubToken });
+        if (ready) {
+          console.log(`Started T3 Board hub daemon on http://127.0.0.1:${port} (log: ${logPath}).`);
+        }
+      } else {
+        console.log(`T3 Board hub daemon is already running on http://127.0.0.1:${port}.`);
+      }
     }
     return;
   }
@@ -333,6 +414,11 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     const removed = await uninstallT3BoardFromProjects(bridge);
+    const plan = currentAutostartPlan("127.0.0.1", Number.parseInt(flags.get("port") ?? "7840", 10));
+    if (plan && isAutostartInstalled(plan)) {
+      removeAutostart(plan);
+      console.log(`Removed start at login (${plan.filePath}); the hub has been stopped.`);
+    }
     console.log(
       removed.length > 0
         ? `Removed T3 Board script from ${removed.length} project(s): ${removed.join(", ")}`
@@ -420,7 +506,7 @@ async function main(): Promise<void> {
     // terminal tab never kills the hub or interrupts active agent MCP status reports.
     if (cmd === "open") {
       const cliEntryPath = fileURLToPath(import.meta.url);
-      const { ready, logPath } = await spawnDetachedHub({
+      const { ready, logPath, viaService } = await startBackgroundHub({
         cliEntryPath,
         host,
         port,
@@ -434,7 +520,19 @@ async function main(): Promise<void> {
         console.error(`T3 Board hub failed to start on http://${host}:${port}. Check ${logPath}`);
         process.exit(1);
       }
+      // The login service runs a hub with no primary project: attach this one now.
+      const serviceAttached = viaService
+        ? await tryAttachToRunningHub({
+            host,
+            port,
+            hubToken,
+            projectDir: envInfo.projectDir,
+            tracker: requestedTracker,
+            repo: explicitRepoStr,
+          })
+        : null;
       const scope =
+        serviceAttached?.id ??
         explicitRepoStr ??
         (envInfo.remote?.forge === "github"
           ? `${envInfo.remote.owner}/${envInfo.remote.repo}`
@@ -443,7 +541,11 @@ async function main(): Promise<void> {
       console.log(`Started T3 Board hub daemon on http://${host}:${port} (log: ${logPath})`);
       console.log(`  Open UI : ${authUrl}`);
       console.log(`  MCP     : http://${host}:${port}/mcp (shared across all projects)`);
-      console.log(`  Tip     : If the preview tab opened before startup finished, hit Refresh once — the hub stays running in the background.`);
+      console.log(
+        viaService
+          ? "  Tip     : The hub starts at login, so next time the preview opens instantly."
+          : "  Tip     : If the preview tab opened before startup finished, hit Refresh once — the hub stays running in the background. `t3-board install` sets it to start at login.",
+      );
       return;
     }
 
@@ -553,8 +655,9 @@ async function main(): Promise<void> {
   console.log(`T3 Board — Zero-fork Multi-Project Mission Control for T3 Code
 
 Commands:
-  install   [--port 7840]  Add the T3 Board script to EVERY existing T3 Code project & start hub daemon
-  uninstall                Remove the T3 Board script from all T3 Code projects
+  install   [--port 7840] [--autostart true|false]
+                           Add the T3 Board script to EVERY existing T3 Code project & start the hub at login
+  uninstall                Remove the T3 Board script from all T3 Code projects and the login service
   start     [--port 7840]  Start the detached background T3 Board hub daemon
   restart   [--port 7840]  Restart the background T3 Board hub daemon (use after git pull)
   stop      [--port 7840]  Gracefully stop the running T3 Board hub daemon
