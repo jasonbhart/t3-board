@@ -165,4 +165,8 @@ export interface SyncHealth {
   readonly rateLimitResetAt: string | null;
   readonly issueCount: number;
   readonly viewerLogin: string | null;
+  /** Total open issues on the tracker, when the sync only fetches a recent window of them. */
+  readonly openIssuesTotal?: number | null;
+  /** How many of the most recently updated open issues each sync fetches. */
+  readonly openIssuesWindow?: number;
 }

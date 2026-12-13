@@ -655,6 +655,33 @@
         loadTimer = setTimeout(() => void loadBoard(), 120);
       }
 
+      // Desktop notification when an agent newly needs you while this tab is in the background.
+      let notifiedNeedsYou = null;
+      function notifyNewNeedsYou() {
+        const waiting = state.cards.filter((c) => c.attention === "needs_you");
+        const ids = new Set(waiting.map((c) => c.id));
+        const isFirstLoad = notifiedNeedsYou === null;
+        const fresh = isFirstLoad ? [] : waiting.filter((c) => !notifiedNeedsYou.has(c.id));
+        notifiedNeedsYou = ids;
+        if (!fresh.length || document.visibilityState === "visible") return;
+        if (!("Notification" in window) || Notification.permission !== "granted") return;
+        const first = fresh[0];
+        const n = new Notification(
+          fresh.length === 1 ? `${first.key} needs you` : `${fresh.length} cards need you`,
+          { body: fresh.length === 1 ? first.title : fresh.map((c) => c.key).join(", "), tag: "t3-board-needs-you" },
+        );
+        n.onclick = () => {
+          window.focus();
+          if (fresh.length === 1) openDetail(first.id);
+          n.close();
+        };
+      }
+      function maybeAskNotificationPermission() {
+        if ("Notification" in window && Notification.permission === "default") {
+          Notification.requestPermission().catch(() => {});
+        }
+      }
+
       async function loadBoard() {
         const seq = ++loadSeq;
         try {
@@ -667,6 +694,7 @@
             history.replaceState(null, "", `/?project=${encodeURIComponent(activeProjectId)}`);
           }
           hasLoadedOnce = true;
+          notifyNewNeedsYou();
           if (state.health?.lastError) {
             setBanner("syncBanner", `Sync error: ${state.health.lastError}`, true);
           } else {
@@ -761,6 +789,11 @@
         const parts = [];
         if (needsCount > 0) parts.push(`<span class="dot amber"></span><span>${needsCount} ${needsCount === 1 ? "needs" : "need"} you</span>`);
         if (runCount > 0) parts.push(`<span class="dot blue"></span><span>${runCount} running</span>`);
+        const openTotal = state.health?.openIssuesTotal;
+        const openWindow = state.health?.openIssuesWindow;
+        if (typeof openTotal === "number" && typeof openWindow === "number" && openTotal > openWindow) {
+          parts.push(`<span style="color:var(--muted)" title="Each sync fetches the ${openWindow} most recently updated open issues. Older issues appear once they're updated on GitHub; cards you've worked on or placed in a column always stay.">showing ${openWindow} of ${openTotal} open issues</span>`);
+        }
         document.getElementById("pulseSummary").innerHTML = parts.join(" · ");
 
         document.getElementById("viewAutoBtn").classList.toggle("active", viewPref === "auto");
@@ -894,7 +927,7 @@
               : "";
           return `<button class="sm" data-action="dispatch" data-mode="${ex.mode || "build"}" ${prAttrs} data-id="${escapeHtml(card.id)}">Restart</button><button class="sm" data-action="dismiss" data-id="${escapeHtml(card.id)}">Queue</button>`;
         }
-        if (openPr && (openPr.checksState === "failing" || openPr.reviewState === "changes_requested" || openPr.mergeable === "conflicting")) {
+        if (openPr && !openPr.isFork && (openPr.checksState === "failing" || openPr.reviewState === "changes_requested" || openPr.mergeable === "conflicting")) {
           // Draft PRs keep Fix PR plain (non-primary) so they never alarm like Needs You items
           const cls = openPr.isDraft ? "sm" : "sm primary";
           return `<button class="${cls}" data-action="dispatch" data-mode="fix" data-pr-id="${escapeHtml(openPr.id)}" data-pr="${openPr.number}" data-id="${escapeHtml(card.id)}">Fix PR</button>`;
@@ -1310,6 +1343,15 @@
 
         if (isCustomLane(targetLane)) {
           if (card.lane === "done") {
+            // Reopening is a GitHub write (and a run-on-drop column also launches an agent): confirm like Done does.
+            const targetDef = findLaneDef(targetLane);
+            const runs = targetDef && (targetDef.onDrop === "plan" || targetDef.onDrop === "build") ? targetDef.onDrop : null;
+            const ok = await confirmDialog({
+              title: `Reopen ${card.key}?`,
+              message: `This will reopen "${card.title}" on ${state.tracker.scope || "your tracker"}${runs ? ` and start a ${runs} agent` : ""}.`,
+              confirmLabel: runs ? `Reopen & ${runs[0].toUpperCase()}${runs.slice(1)}` : "Reopen Issue",
+            });
+            if (!ok) return;
             await api(`/api/cards/${encodeURIComponent(cardId)}/state`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -1657,6 +1699,7 @@
             btn.disabled = true;
             try {
               if (action === "dispatch") {
+                maybeAskNotificationPermission();
                 const payload = {
                   mode: btn.dataset.mode || "build",
                   ...(btn.dataset.prId ? { targetPrId: btn.dataset.prId } : {}),
@@ -1793,7 +1836,7 @@
         pane.innerHTML = `
           <div class="detail-head">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-              <span style="color:var(--muted);font-size:12px">${card.key}${card.url ? ` · <a href="${escapeHtml(card.url)}" target="_blank" rel="noreferrer" style="color:var(--blue)">Tracker ↗</a>` : ""}</span>
+              <span style="color:var(--muted);font-size:12px">${card.key}${card.url ? ` · <a href="${escapeHtml(card.url)}" target="_blank" rel="noreferrer" style="color:var(--blue)">Tracker ↗</a>` : ""}${ex.activeThreadUrl && /^https?:\/\//i.test(ex.activeThreadUrl) ? ` · <a href="${escapeHtml(ex.activeThreadUrl)}" target="_blank" rel="noreferrer" style="color:var(--blue)" title="Open this card's agent thread in T3 Code">T3 thread ↗</a>` : ""}</span>
               <div style="display:flex;align-items:center;gap:6px">
                 ${showColumnPicker ? `<select id="detailColumnSelect" class="lane-filter" title="Move card to custom column"><option value=""${!isCustomLane(curDisplay) ? " selected" : ""}>${card.lane === "in_progress" ? "In Progress (default)" : "Queue (default)"}</option>${customParkLanes.map((l) => `<option value="${escapeHtml(l.id)}"${curDisplay === l.id ? " selected" : ""}>${escapeHtml(l.label)}</option>`).join("")}</select>` : ""}
                 <button id="closeDetailBtn" class="sm">Close</button>
@@ -1838,11 +1881,12 @@
                       <a href="${escapeHtml(pr.url)}" target="_blank" rel="noreferrer">#${pr.number} ${escapeHtml(pr.title)}</a>
                       <div style="display:flex;gap:4px;align-items:center">
                         ${pr.state === "open" && pr.isDraft ? `<span class="chip draft">draft</span>` : ""}
+                        ${pr.isFork ? `<span class="chip" title="Branch lives in a fork; Fix PR is not available">fork</span>` : ""}
                         <span class="chip ${pr.checksState === "failing" ? "red" : pr.checksState === "passing" ? "green" : ""}">${pr.checksState}</span>
                         ${pr.reviewState === "approved" ? `<span class="chip green">approved</span>` : pr.reviewState === "changes_requested" ? `<span class="chip amber">changes</span>` : ""}
                         ${pr.mergeable === "conflicting" ? `<span class="chip red">conflicts</span>` : ""}
                         ${pr.state === "open" && pr.isDraft && !isBusyOrOrphaned ? `<button class="sm" data-action="mark-pr-ready" data-pr-id="${escapeHtml(pr.id)}" data-id="${escapeHtml(card.id)}">Mark ready</button>` : ""}
-                        ${pr.state === "open" && !isBusyOrOrphaned ? `<button class="sm" data-action="dispatch" data-mode="fix" data-pr-id="${escapeHtml(pr.id)}" data-pr="${pr.number}" data-id="${escapeHtml(card.id)}">Fix</button>` : ""}
+                        ${pr.state === "open" && !pr.isFork && !isBusyOrOrphaned ? `<button class="sm" data-action="dispatch" data-mode="fix" data-pr-id="${escapeHtml(pr.id)}" data-pr="${pr.number}" data-id="${escapeHtml(card.id)}">Fix</button>` : ""}
                       </div>
                     </div>
                   `).join("")}
@@ -2015,6 +2059,16 @@
           el.textContent = `${prefix} · ${relativeTime(iso).replace(" ago", "")}`;
         }
       }, 30_000);
+
+      // While this tab is visible, re-fetch the board every 2 minutes. GET /api/board marks the project as
+      // viewed (keeping it inside the hub's 5-minute smart-sync window) and triggers a sync when stale, so a
+      // board left open keeps picking up GitHub changes instead of freezing after 5 quiet minutes.
+      setInterval(() => {
+        if (hasLoadedOnce && document.visibilityState === "visible") scheduleLoadBoard(true);
+      }, 120_000);
+      document.addEventListener("visibilitychange", () => {
+        if (hasLoadedOnce && document.visibilityState === "visible") scheduleLoadBoard(true);
+      });
 
       // Header & filter bindings
       const setViewPref = (v) => { viewPref = v; localStorage.setItem("t3b.view", v); renderHeader(); renderMain(); };

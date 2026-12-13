@@ -294,3 +294,41 @@ describe("GitHubTrackerAdapter v1 correctness, isolation & pinning", () => {
     }
   });
 });
+
+describe("GitHubTrackerAdapter issue window", () => {
+  it("reports how many open issues exist so the board can say it is only showing the most recent ones", async () => {
+    resetGitHubRateLimitBreaker();
+    const runtime = new RuntimeStore(":memory:");
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      if (String(input).endsWith("/graphql") && bodyStr.includes("openIssues:")) {
+        assert.match(bodyStr, /totalCount/);
+        return new Response(
+          JSON.stringify({
+            data: {
+              viewer: { login: "me" },
+              rateLimit: { remaining: 4000, resetAt: "2026-12-13T00:00:00Z" },
+              repository: { id: "R_1", openIssues: { totalCount: 137, nodes: [] }, closedIssues: { nodes: [] } },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+    try {
+      const adapter = new GitHubTrackerAdapter({
+        owner: "acme",
+        repo: "big",
+        token: "gho_test",
+        runtimeStore: runtime,
+        fetchImpl: fakeFetch,
+      });
+      const outcome = await adapter.sync();
+      assert.equal(outcome.health.openIssuesTotal, 137);
+      assert.equal(outcome.health.openIssuesWindow, 50);
+    } finally {
+      runtime.close();
+    }
+  });
+});

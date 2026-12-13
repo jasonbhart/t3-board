@@ -74,7 +74,7 @@ interface GraphQlSyncResponse {
     readonly rateLimit?: { readonly remaining: number; readonly resetAt: string };
     readonly repository?: {
       readonly id: string;
-      readonly openIssues?: { readonly nodes?: readonly (GraphQlIssueNode | null)[] };
+      readonly openIssues?: { readonly totalCount?: number; readonly nodes?: readonly (GraphQlIssueNode | null)[] };
       readonly closedIssues?: { readonly nodes?: readonly (GraphQlIssueNode | null)[] };
     };
   };
@@ -82,6 +82,8 @@ interface GraphQlSyncResponse {
 }
 
 const API_BASE = "https://api.github.com";
+/** Open issues fetched per sync (most recently updated first). Cards with local state are always re-fetched. */
+const OPEN_ISSUES_WINDOW = 50;
 const RATE_LIMIT_FLOOR = 50;
 let cachedGhCliToken: string | null = null;
 /** Process-wide GitHub GraphQL circuit breaker shared across all repos using the same token. */
@@ -170,7 +172,7 @@ function mergeFresherDependencies(incoming: TrackerIssue, latest?: TrackerIssue)
 /**
  * Zero-pollution, single-batched-GraphQL GitHub adapter:
  * - Queries top 100 OPEN + 25 recently CLOSED issues in 1 GraphQL call.
- * - Uses `closedByPullRequestsReferences(last: 20, includeClosedPrs: true)` + `timelineItems(last: 20)` keyed by PR node ID.
+ * - Uses `closedByPullRequestsReferences(last: 5, includeClosedPrs: true)` + `timelineItems(last: 5)` keyed by PR node ID.
  * - Scopes active card pinning strictly to this repository (`listActiveCardIds(scope)` + `node.repository.nameWithOwner` check).
  * - Merges fresher `verifyDependencies` state at snapshot publication so concurrent syncs never revert verified blockers.
  * - Fetches both top-level reviews AND inline diff `reviewThreads` in `fetchPrFixContext`.
@@ -185,6 +187,7 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
   private readonly runtime: RuntimeStore;
   private readonly fetchImpl: typeof fetch;
   private issuesById = new Map<string, TrackerIssue>();
+  private openIssuesTotal: number | null = null;
 
   constructor(config: GitHubTrackerConfig) {
     this.owner = config.owner;
@@ -270,6 +273,7 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
       const repo = payload.data?.repository;
 
       const byId = new Map<string, TrackerIssue>();
+      if (typeof repo?.openIssues?.totalCount === "number") this.openIssuesTotal = repo.openIssues.totalCount;
       if (repo) {
         const allNodes = [
           ...(repo.openIssues?.nodes ?? []),
@@ -665,6 +669,8 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
       rateLimitResetAt: st.rateLimitResetAt,
       issueCount: this.issuesById.size,
       viewerLogin: st.viewerLogin,
+      openIssuesTotal: this.openIssuesTotal,
+      openIssuesWindow: OPEN_ISSUES_WINDOW,
     };
   }
 
@@ -862,7 +868,8 @@ query($owner: String!, $repo: String!) {
   rateLimit { remaining resetAt }
   repository(owner: $owner, name: $repo) {
     id
-    openIssues: issues(first: 50, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+    openIssues: issues(first: ${OPEN_ISSUES_WINDOW}, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      totalCount
       nodes { ${ISSUE_FIELDS_FRAGMENT} }
     }
     closedIssues: issues(first: 30, states: [CLOSED], orderBy: { field: UPDATED_AT, direction: DESC }) {
