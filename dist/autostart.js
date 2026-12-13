@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, posix } from "node:path";
 import { buildHubDaemonArgs } from "./hubDaemon.js";
 const SYSTEMD_UNIT = "t3-board.service";
 const LAUNCHD_LABEL = "dev.t3board.hub";
@@ -42,7 +42,7 @@ export function autostartPlan(platform, spec, uid) {
         const ctl = (...args) => ({ argv: ["systemctl", "--user", ...args] });
         return {
             kind: "systemd",
-            filePath: join(spec.home, ".config", "systemd", "user", SYSTEMD_UNIT),
+            filePath: posix.join(spec.home, ".config", "systemd", "user", SYSTEMD_UNIT),
             content,
             enable: [ctl("daemon-reload"), ctl("enable", SYSTEMD_UNIT)],
             restart: ctl("restart", SYSTEMD_UNIT),
@@ -51,7 +51,7 @@ export function autostartPlan(platform, spec, uid) {
         };
     }
     if (platform === "darwin") {
-        const filePath = join(spec.home, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
+        const filePath = posix.join(spec.home, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
         const target = `gui/${uid}/${LAUNCHD_LABEL}`;
         const content = [
             `<?xml version="1.0" encoding="UTF-8"?>`,

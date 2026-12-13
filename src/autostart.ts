@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, posix } from "node:path";
 import { buildHubDaemonArgs } from "./hubDaemon.ts";
 
 /**
@@ -87,7 +87,7 @@ export function autostartPlan(platform: NodeJS.Platform, spec: AutostartSpec, ui
     const ctl = (...args: string[]): AutostartCommand => ({ argv: ["systemctl", "--user", ...args] });
     return {
       kind: "systemd",
-      filePath: join(spec.home, ".config", "systemd", "user", SYSTEMD_UNIT),
+      filePath: posix.join(spec.home, ".config", "systemd", "user", SYSTEMD_UNIT),
       content,
       enable: [ctl("daemon-reload"), ctl("enable", SYSTEMD_UNIT)],
       restart: ctl("restart", SYSTEMD_UNIT),
@@ -97,7 +97,7 @@ export function autostartPlan(platform: NodeJS.Platform, spec: AutostartSpec, ui
   }
 
   if (platform === "darwin") {
-    const filePath = join(spec.home, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
+    const filePath = posix.join(spec.home, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
     const target = `gui/${uid}/${LAUNCHD_LABEL}`;
     const content = [
       `<?xml version="1.0" encoding="UTF-8"?>`,
