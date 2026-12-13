@@ -21,6 +21,8 @@ export class BoardHub {
     projects = new Map();
     listeners = new Set();
     registryPath;
+    /** False until `loadPersistedProjects` has run; until then, writes must keep on-disk entries. */
+    registryHydrated = false;
     boardsDir;
     liveBridgeFactory;
     liveWorktreeFactory;
@@ -34,30 +36,24 @@ export class BoardHub {
     }
     /** Load previously registered GitHub projects from `~/.t3-board/projects.json` (skipping broken/missing ones safely). */
     loadPersistedProjects() {
-        if (!this.registryPath || !existsSync(this.registryPath))
-            return;
-        try {
-            const raw = JSON.parse(readFileSync(this.registryPath, "utf8"));
-            for (const item of raw.projects ?? []) {
-                if (!item?.id || !item.projectDir || item.kind !== "github")
-                    continue;
-                if (!existsSync(item.projectDir))
-                    continue;
-                try {
-                    this.addProject({
-                        projectDir: item.projectDir,
-                        tracker: "github",
-                        repo: item.owner && item.repo ? `${item.owner}/${item.repo}` : item.id,
-                        eagerSync: false,
-                    });
-                }
-                catch {
-                    // Skip projects whose credentials or remote changed; user can re-add later
-                }
+        const persisted = this.readPersistedRegistry();
+        this.registryHydrated = true;
+        for (const item of persisted) {
+            if (!item?.id || !item.projectDir || item.kind !== "github")
+                continue;
+            if (!existsSync(item.projectDir))
+                continue;
+            try {
+                this.addProject({
+                    projectDir: item.projectDir,
+                    tracker: "github",
+                    repo: item.owner && item.repo ? `${item.owner}/${item.repo}` : item.id,
+                    eagerSync: false,
+                });
             }
-        }
-        catch {
-            // Ignore corrupt registry file
+            catch {
+                // Skip projects whose credentials or remote changed; user can re-add later
+            }
         }
     }
     /**
@@ -103,12 +99,31 @@ export class BoardHub {
         }
         return { discovered, totalT3Projects: t3Projects.length };
     }
+    readPersistedRegistry() {
+        if (!this.registryPath || !existsSync(this.registryPath))
+            return [];
+        try {
+            const raw = JSON.parse(readFileSync(this.registryPath, "utf8"));
+            return raw.projects ?? [];
+        }
+        catch {
+            return []; // Ignore corrupt registry file
+        }
+    }
     persistRegistry() {
         if (!this.registryPath)
             return;
         const githubProjects = [...this.projects.values()]
             .map((p) => p.info)
             .filter((p) => p.kind === "github");
+        if (!this.registryHydrated) {
+            // Cold start registers the primary project before hydrating: keep entries not yet loaded.
+            const known = new Set(githubProjects.map((p) => p.id));
+            for (const item of this.readPersistedRegistry()) {
+                if (item?.id && !known.has(item.id))
+                    githubProjects.push(item);
+            }
+        }
         mkdirSync(dirname(this.registryPath), { recursive: true });
         writeFileSync(this.registryPath, JSON.stringify({ projects: githubProjects }, null, 2) + "\n", "utf8");
     }

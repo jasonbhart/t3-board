@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { BoardMcpServer } from "../src/mcp/McpServer.ts";
 import { BoardHub } from "../src/runtime/BoardHub.ts";
 import { MissionControl } from "../src/runtime/MissionControl.ts";
@@ -154,6 +157,41 @@ describe("BoardHub multi-project concurrency & global MCP routing", () => {
     } finally {
       await server.close();
       hub.close();
+    }
+  });
+});
+
+describe("BoardHub project registry persistence", () => {
+  it("does not overwrite persisted projects when a primary project is registered before hydration (cold start)", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "t3-board-registry-"));
+    const registryPath = join(tmp, "projects.json");
+    const dirs = ["one", "two", "primary"].map((name) => {
+      const dir = join(tmp, name);
+      mkdirSync(dir);
+      return dir;
+    });
+    writeFileSync(
+      registryPath,
+      JSON.stringify({
+        projects: [
+          { id: "acme/one", name: "acme/one", kind: "github", projectDir: dirs[0], owner: "acme", repo: "one", addedAt: "2026-01-01T00:00:00.000Z" },
+          { id: "acme/two", name: "acme/two", kind: "github", projectDir: dirs[1], owner: "acme", repo: "two", addedAt: "2026-01-01T00:00:00.000Z" },
+        ],
+      }),
+    );
+    const hub = new BoardHub({ registryPath, boardsDir: join(tmp, "boards") });
+    try {
+      // cli `serve` registers the primary project first (and that persists), then hydrates the registry.
+      hub.addProject({ projectDir: dirs[2]!, tracker: "github", repo: "acme/primary", eagerSync: false });
+      hub.loadPersistedProjects();
+
+      const onDisk = (JSON.parse(readFileSync(registryPath, "utf8")) as { projects: { id: string }[] }).projects
+        .map((p) => p.id)
+        .sort();
+      assert.deepEqual(onDisk, ["acme/one", "acme/primary", "acme/two"]);
+    } finally {
+      hub.close();
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

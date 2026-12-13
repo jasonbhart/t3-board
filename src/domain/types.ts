@@ -51,6 +51,8 @@ export interface IssuePullRequest {
   readonly author?: string | null;
   /** True only when GitHub marks this PR as closing the issue (`closedByPullRequestsReferences`). */
   readonly isClosingPr: boolean;
+  /** True when the PR's head branch lives in a fork (not fetchable/pushable via `origin`). */
+  readonly isFork?: boolean;
   readonly headRef: string | null;
   readonly headSha: string | null;
   readonly checksState: "pending" | "passing" | "failing" | "unknown";

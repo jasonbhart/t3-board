@@ -261,6 +261,13 @@ export function resolveRuntimeMode(cfg, configErrMsg) {
     }
     return cfg.settings?.defaultRuntimeMode || "approval-required";
 }
+/**
+ * A T3 RPC that timed out: the server may still have acted on it (e.g. created the thread),
+ * so callers must treat the outcome as unknown rather than as a clean failure.
+ */
+export class T3LaunchTimeoutError extends Error {
+    name = "T3LaunchTimeoutError";
+}
 export function normalizeFsPath(p) {
     let abs = resolve(p);
     if (existsSync(abs)) {
@@ -747,7 +754,9 @@ export class LiveT3Bridge {
                 attachments: [],
             },
         };
-        const result = (await this.callWsRpc(cred, "orchestration.launchThread", payload));
+        // Worktree-bound launches can take a while on the T3 side; a timeout here is ambiguous
+        // (the thread may still be created), so it surfaces as T3LaunchTimeoutError.
+        const result = (await this.callWsRpc(cred, "orchestration.launchThread", payload, 60_000));
         const threadId = result?.threadId ?? result?.projection?.thread?.id;
         if (!threadId) {
             throw new Error("T3 Code RPC orchestration.launchThread did not return a threadId.");
@@ -762,7 +771,7 @@ export class LiveT3Bridge {
             verifiedWorktreePath,
         };
     }
-    async callWsRpc(cred, tag, payload) {
+    async callWsRpc(cred, tag, payload, timeoutMs = 15_000) {
         let activeCred = cred;
         let ticketRes = await this.fetchImpl(`${activeCred.serverUrl}/api/auth/websocket-ticket`, {
             method: "POST",
@@ -799,8 +808,9 @@ export class LiveT3Bridge {
             const reqId = randomUUID();
             const timeout = setTimeout(() => {
                 ws.close();
-                rejectPromise(new Error(`T3 WS RPC ${tag} timed out.`));
-            }, 15_000);
+                const msg = `T3 WS RPC ${tag} timed out.`;
+                rejectPromise(tag === "orchestration.launchThread" ? new T3LaunchTimeoutError(msg) : new Error(msg));
+            }, timeoutMs);
             ws.addEventListener("open", () => {
                 ws.send(JSON.stringify({ _tag: "Request", id: reqId, tag, payload, headers: [] }));
             });
@@ -882,6 +892,7 @@ export class MockT3Bridge {
     stoppedThreadIds = [];
     forceStoppedThreadIds = [];
     failNextLaunchWith = null;
+    failNextLaunchWithError = null;
     failNextStopWith = null;
     omitVerifiedWorktree = false;
     launchDelayMs = 0;
@@ -908,6 +919,11 @@ export class MockT3Bridge {
     async launchThread(input) {
         if (this.launchDelayMs > 0) {
             await new Promise((r) => setTimeout(r, this.launchDelayMs));
+        }
+        if (this.failNextLaunchWithError) {
+            const err = this.failNextLaunchWithError;
+            this.failNextLaunchWithError = null;
+            throw err;
         }
         if (this.failNextLaunchWith) {
             const msg = this.failNextLaunchWith;
