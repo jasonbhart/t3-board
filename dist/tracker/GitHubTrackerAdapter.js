@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
 const API_BASE = "https://api.github.com";
+/** Open issues fetched per sync (most recently updated first). Cards with local state are always re-fetched. */
+const OPEN_ISSUES_WINDOW = 50;
 const RATE_LIMIT_FLOOR = 50;
 let cachedGhCliToken = null;
 /** Process-wide GitHub GraphQL circuit breaker shared across all repos using the same token. */
@@ -85,7 +87,7 @@ function mergeFresherDependencies(incoming, latest) {
 /**
  * Zero-pollution, single-batched-GraphQL GitHub adapter:
  * - Queries top 100 OPEN + 25 recently CLOSED issues in 1 GraphQL call.
- * - Uses `closedByPullRequestsReferences(last: 20, includeClosedPrs: true)` + `timelineItems(last: 20)` keyed by PR node ID.
+ * - Uses `closedByPullRequestsReferences(last: 5, includeClosedPrs: true)` + `timelineItems(last: 5)` keyed by PR node ID.
  * - Scopes active card pinning strictly to this repository (`listActiveCardIds(scope)` + `node.repository.nameWithOwner` check).
  * - Merges fresher `verifyDependencies` state at snapshot publication so concurrent syncs never revert verified blockers.
  * - Fetches both top-level reviews AND inline diff `reviewThreads` in `fetchPrFixContext`.
@@ -99,6 +101,7 @@ export class GitHubTrackerAdapter {
     runtime;
     fetchImpl;
     issuesById = new Map();
+    openIssuesTotal = null;
     constructor(config) {
         this.owner = config.owner;
         this.repo = config.repo;
@@ -171,6 +174,8 @@ export class GitHubTrackerAdapter {
             const viewerLogin = payload.data?.viewer?.login ?? null;
             const repo = payload.data?.repository;
             const byId = new Map();
+            if (typeof repo?.openIssues?.totalCount === "number")
+                this.openIssuesTotal = repo.openIssues.totalCount;
             if (repo) {
                 const allNodes = [
                     ...(repo.openIssues?.nodes ?? []),
@@ -472,6 +477,8 @@ export class GitHubTrackerAdapter {
             rateLimitResetAt: st.rateLimitResetAt,
             issueCount: this.issuesById.size,
             viewerLogin: st.viewerLogin,
+            openIssuesTotal: this.openIssuesTotal,
+            openIssuesWindow: OPEN_ISSUES_WINDOW,
         };
     }
     async fetchIssuesByNodeIds(repoNodeId, ids) {
@@ -654,7 +661,8 @@ query($owner: String!, $repo: String!) {
   rateLimit { remaining resetAt }
   repository(owner: $owner, name: $repo) {
     id
-    openIssues: issues(first: 50, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+    openIssues: issues(first: ${OPEN_ISSUES_WINDOW}, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      totalCount
       nodes { ${ISSUE_FIELDS_FRAGMENT} }
     }
     closedIssues: issues(first: 30, states: [CLOSED], orderBy: { field: UPDATED_AT, direction: DESC }) {
