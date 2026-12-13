@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -57,6 +57,27 @@ export function loadOrCreateSessionToken(
     // Windows ignores POSIX chmod
   }
   return fresh;
+}
+
+/**
+ * Open (append) a log file readable only by the current user. The parent directory is created
+ * `0700` and the file `0600`; an existing file is tightened in case an older version created it
+ * world-readable.
+ */
+export function openPrivateLogFile(logPath: string): number {
+  mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
+  const fd = openSync(logPath, "a", 0o600);
+  try {
+    chmodSync(logPath, 0o600);
+  } catch {
+    // Windows ignores POSIX chmod
+  }
+  return fd;
+}
+
+/** Strip the hub session token from an auth URL before it is written anywhere persistent. */
+export function redactHubToken(url: string): string {
+  return url.replace(/([?&]token=)[^&#]*/g, "$1REDACTED");
 }
 
 /** Shared persistent session token for the multi-project hub on a given port. */

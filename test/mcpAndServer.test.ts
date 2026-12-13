@@ -4,7 +4,10 @@ import { BoardMcpServer } from "../src/mcp/McpServer.ts";
 import { MissionControl } from "../src/runtime/MissionControl.ts";
 import { RuntimeStore } from "../src/runtime/RuntimeStore.ts";
 import { MockWorktreeProvisioner } from "../src/runtime/WorktreeManager.ts";
-import { BoardServer } from "../src/server/BoardServer.ts";
+import { BoardServer, openPrivateLogFile, redactHubToken } from "../src/server/BoardServer.ts";
+import { chmodSync, closeSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { MockT3Bridge } from "../src/t3/T3Bridge.ts";
 import { MemoryTrackerAdapter } from "../src/tracker/MemoryTrackerAdapter.ts";
 
@@ -165,5 +168,39 @@ describe("BoardServer loopback auth + Streamable HTTP MCP + drag-and-drop API E2
       await server.close();
       runtime.close();
     }
+  });
+});
+
+describe("hub daemon log hygiene", () => {
+  it("creates the daemon log owner-only (0600) and tightens an existing world-readable log", { skip: process.platform === "win32" }, () => {
+    const tmp = mkdtempSync(join(tmpdir(), "t3-board-log-"));
+    try {
+      const logPath = join(tmp, "nested", "hub.log");
+      closeSync(openPrivateLogFile(logPath));
+      assert.equal(statSync(logPath).mode & 0o777, 0o600);
+      assert.equal(statSync(join(tmp, "nested")).mode & 0o777, 0o700);
+
+      chmodSync(logPath, 0o644);
+      closeSync(openPrivateLogFile(logPath));
+      assert.equal(statSync(logPath).mode & 0o777, 0o600);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("redacts the hub session token from URLs written to daemon output", () => {
+    assert.equal(
+      redactHubToken("http://127.0.0.1:7840/auth?token=s3cr3t_tok&project=acme%2Fapp"),
+      "http://127.0.0.1:7840/auth?token=REDACTED&project=acme%2Fapp",
+    );
+  });
+});
+
+describe("MCP initialize", () => {
+  it("reports the package version as serverInfo.version", async () => {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    const mcp = new BoardMcpServer({} as never);
+    const res = await mcp.handleJsonRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} } as never);
+    assert.equal((res.body as { result: { serverInfo: { version: string } } }).result.serverInfo.version, pkg.version);
   });
 });
