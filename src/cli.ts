@@ -8,7 +8,13 @@ import { buildHubDaemonArgs } from "./hubDaemon.ts";
 import { BoardMcpServer } from "./mcp/McpServer.ts";
 import { BoardHub } from "./runtime/BoardHub.ts";
 import { sha256Hex } from "./runtime/RuntimeStore.ts";
-import { BoardServer, loadOrCreateHubSessionToken, openPrivateLogFile, redactHubToken } from "./server/BoardServer.ts";
+import {
+  BoardServer,
+  ensurePrivateDir,
+  loadOrCreateHubSessionToken,
+  openPrivateLogFile,
+  redactHubToken,
+} from "./server/BoardServer.ts";
 import {
   autoPairWithLocalT3Code,
   defaultAuthPath,
@@ -447,6 +453,8 @@ async function main(): Promise<void> {
       flags.get("no-registry") === "true"
         ? null
         : join(homedir(), ".t3-board", "projects.json");
+    // Holds the project registry, per-repo databases and session tokens: owner-only.
+    ensurePrivateDir(join(homedir(), ".t3-board"));
     const hub = new BoardHub({ registryPath });
 
     // `--hub-only` (install/start/restart daemons): no primary project, and never a demo board.

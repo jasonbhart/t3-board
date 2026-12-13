@@ -4,8 +4,8 @@ import { BoardMcpServer } from "../src/mcp/McpServer.ts";
 import { MissionControl } from "../src/runtime/MissionControl.ts";
 import { RuntimeStore } from "../src/runtime/RuntimeStore.ts";
 import { MockWorktreeProvisioner } from "../src/runtime/WorktreeManager.ts";
-import { BoardServer, openPrivateLogFile, redactHubToken } from "../src/server/BoardServer.ts";
-import { chmodSync, closeSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { BoardServer, loadOrCreateSessionToken, openPrivateLogFile, redactHubToken } from "../src/server/BoardServer.ts";
+import { chmodSync, closeSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockT3Bridge } from "../src/t3/T3Bridge.ts";
@@ -183,6 +183,25 @@ describe("hub daemon log hygiene", () => {
       chmodSync(logPath, 0o644);
       closeSync(openPrivateLogFile(logPath));
       assert.equal(statSync(logPath).mode & 0o777, 0o600);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("tightens state directories that already exist with loose permissions (an older version made them)", { skip: process.platform === "win32" }, () => {
+    const tmp = mkdtempSync(join(tmpdir(), "t3-board-dirs-"));
+    try {
+      const stateDir = join(tmp, "state");
+      const sessions = join(stateDir, "sessions");
+      mkdirSync(sessions, { recursive: true, mode: 0o755 });
+      chmodSync(stateDir, 0o755);
+      chmodSync(sessions, 0o755);
+
+      closeSync(openPrivateLogFile(join(stateDir, "hub.log")));
+      assert.equal(statSync(stateDir).mode & 0o777, 0o700);
+
+      loadOrCreateSessionToken("hub", 7840, sessions);
+      assert.equal(statSync(sessions).mode & 0o777, 0o700);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

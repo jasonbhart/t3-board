@@ -327,6 +327,10 @@ describe("GitHubTrackerAdapter issue window", () => {
       const outcome = await adapter.sync();
       assert.equal(outcome.health.openIssuesTotal, 137);
       assert.equal(outcome.health.openIssuesWindow, 50);
+      // The issues themselves did not change (e.g. right after a restart), but the board still
+      // has to redraw to show the new total; an unchanged total is not a change.
+      assert.equal(outcome.changed, true);
+      assert.equal((await adapter.sync()).changed, false);
     } finally {
       runtime.close();
     }

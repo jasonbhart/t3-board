@@ -199,4 +199,44 @@ describe("BoardHub project registry persistence", () => {
       else process.env["GITHUB_TOKEN"] = prevToken;
     }
   });
+
+  it("keeps projects it could not load, keeps addedAt, and drops an entry only when the project is removed", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "t3-board-registry-"));
+    const registryPath = join(tmp, "projects.json");
+    const present = join(tmp, "present");
+    mkdirSync(present);
+    const missing = join(tmp, "missing-checkout");
+    const added = "2026-01-01T00:00:00.000Z";
+    writeFileSync(
+      registryPath,
+      JSON.stringify({
+        projects: [
+          { id: "acme/gone", name: "acme/gone", kind: "github", projectDir: missing, owner: "acme", repo: "gone", addedAt: added },
+          { id: "acme/here", name: "acme/here", kind: "github", projectDir: present, owner: "acme", repo: "here", addedAt: added },
+        ],
+      }),
+    );
+    const prevToken = process.env["GITHUB_TOKEN"];
+    process.env["GITHUB_TOKEN"] = "gho_test_dummy";
+    const hub = new BoardHub({ registryPath, boardsDir: join(tmp, "boards") });
+    const readDisk = () =>
+      (JSON.parse(readFileSync(registryPath, "utf8")) as { projects: { id: string; addedAt: string }[] }).projects;
+    try {
+      hub.loadPersistedProjects();
+      // Any later write (here: adding a project) must not erase the checkout that was missing at startup.
+      const extra = join(tmp, "extra");
+      mkdirSync(extra);
+      hub.addProject({ projectDir: extra, tracker: "github", repo: "acme/extra", eagerSync: false });
+      assert.deepEqual(readDisk().map((p) => p.id).sort(), ["acme/extra", "acme/gone", "acme/here"]);
+      assert.equal(readDisk().find((p) => p.id === "acme/here")?.addedAt, added);
+
+      await hub.removeProject("acme/here");
+      assert.deepEqual(readDisk().map((p) => p.id).sort(), ["acme/extra", "acme/gone"]);
+    } finally {
+      hub.close();
+      rmSync(tmp, { recursive: true, force: true });
+      if (prevToken === undefined) delete process.env["GITHUB_TOKEN"];
+      else process.env["GITHUB_TOKEN"] = prevToken;
+    }
+  });
 });

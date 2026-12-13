@@ -188,3 +188,83 @@ describe("Fix PR on pull requests from forks", () => {
     }
   });
 });
+
+describe("pressing Stop twice during a launch", () => {
+  it("keeps the card in `stopping` so no second run can start while the first thread is coming up", async () => {
+    const { tracker, runtime, bridge, control } = setup();
+    try {
+      const issue = await tracker.createIssue({ title: "Double stop", body: "x" });
+      bridge.launchDelayMs = 60;
+      const launch = control.dispatch(issue.id, "build");
+      await tick(15);
+      await control.stop(issue.id);
+      const second = await control.stop(issue.id);
+      assert.equal(second.execution.status, "stopping");
+      await assert.rejects(() => control.dispatch(issue.id, "build"), /already has an active step \(stopping\)/);
+      await assert.rejects(() => launch, /cancelled before startup completed/);
+      assert.equal(runtime.getExecution(issue.id).status, "stopped");
+      assert.equal(bridge.launchedThreads.length, 1);
+    } finally {
+      runtime.close();
+    }
+  });
+
+  it("a launch timeout after a double Stop still ends orphaned", async () => {
+    const { tracker, runtime, bridge, control } = setup();
+    try {
+      const issue = await tracker.createIssue({ title: "Double stop + timeout", body: "x" });
+      bridge.launchDelayMs = 60;
+      bridge.failNextLaunchWithError = new T3LaunchTimeoutError("T3 WS RPC orchestration.launchThread timed out.");
+      const launch = control.dispatch(issue.id, "build");
+      await tick(15);
+      await control.stop(issue.id);
+      await control.stop(issue.id);
+      await assert.rejects(() => launch, /timed out/);
+      assert.equal(runtime.getExecution(issue.id).status, "orphaned");
+    } finally {
+      runtime.close();
+    }
+  });
+
+  it("a card left `stopping` with no launch in flight (e.g. after a restart) can still be stopped", async () => {
+    const { tracker, runtime, control } = setup();
+    try {
+      const issue = await tracker.createIssue({ title: "Stuck stopping", body: "x" });
+      runtime.claimStep({ scope: tracker.scope, cardId: issue.id, mode: "build" });
+      runtime.beginStop(tracker.scope, issue.id);
+      const res = await control.stop(issue.id);
+      assert.equal(res.execution.status, "stopped");
+    } finally {
+      runtime.close();
+    }
+  });
+});
+
+describe("reopening an issue whose closing PR is merged", () => {
+  it("refuses before touching GitHub, because the card would stay in Done", async () => {
+    const { tracker, runtime, control } = setup();
+    try {
+      const issue = await tracker.createIssue({ title: "Shipped", body: "x" });
+      tracker.attachPullRequest(issue.id, {
+        id: "PR_merged",
+        number: 12,
+        repository: tracker.scope,
+        url: "https://github.com/demo/t3-board/pull/12",
+        title: "the fix",
+        state: "merged",
+        isDraft: false,
+        isClosingPr: true,
+        headRef: "fix",
+        headSha: "abcdef0123456789",
+        checksState: "passing",
+        reviewState: "approved",
+        mergeable: "unknown",
+      });
+      tracker.closeIssue(issue.id);
+      await assert.rejects(() => control.setIssueState(issue.id, "open"), /#12 is merged/);
+      assert.equal((await tracker.getIssue(issue.id))?.state, "closed");
+    } finally {
+      runtime.close();
+    }
+  });
+});

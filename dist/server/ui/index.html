@@ -657,12 +657,16 @@
 
       // Desktop notification when an agent newly needs you while this tab is in the background.
       let notifiedNeedsYou = null;
+      let notifiedProjectId = null;
       function notifyNewNeedsYou() {
         const waiting = state.cards.filter((c) => c.attention === "needs_you");
         const ids = new Set(waiting.map((c) => c.id));
-        const isFirstLoad = notifiedNeedsYou === null;
+        // A different project's first load is a baseline too, not a burst of "new" alerts.
+        const projectId = state.project?.id ?? null;
+        const isFirstLoad = notifiedNeedsYou === null || projectId !== notifiedProjectId;
         const fresh = isFirstLoad ? [] : waiting.filter((c) => !notifiedNeedsYou.has(c.id));
         notifiedNeedsYou = ids;
+        notifiedProjectId = projectId;
         if (!fresh.length || document.visibilityState === "visible") return;
         if (!("Notification" in window) || Notification.permission !== "granted") return;
         const first = fresh[0];
@@ -792,7 +796,7 @@
         const openTotal = state.health?.openIssuesTotal;
         const openWindow = state.health?.openIssuesWindow;
         if (typeof openTotal === "number" && typeof openWindow === "number" && openTotal > openWindow) {
-          parts.push(`<span style="color:var(--muted)" title="Each sync fetches the ${openWindow} most recently updated open issues. Older issues appear once they're updated on GitHub; cards you've worked on or placed in a column always stay.">showing ${openWindow} of ${openTotal} open issues</span>`);
+          parts.push(`<span style="color:var(--muted)" title="Each sync fetches the ${openWindow} most recently updated open issues. Older issues appear once they're updated on GitHub; cards you've worked on or placed in a column always stay.">${openWindow} most recent of ${openTotal} open issues</span>`);
         }
         document.getElementById("pulseSummary").innerHTML = parts.join(" · ");
 
@@ -1335,7 +1339,7 @@
           await api(endpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ orderedCardIds: filtered }),
+            body: JSON.stringify({ orderedCardIds: filtered, lane: targetLane }),
           });
           scheduleLoadBoard(true);
           return;
@@ -1424,6 +1428,12 @@
 
         if (targetLane === "queue") {
           if (card.lane === "done") {
+            const ok = await confirmDialog({
+              title: `Reopen ${card.key}?`,
+              message: `This will reopen "${card.title}" on ${state.tracker.scope || "your tracker"}.`,
+              confirmLabel: "Reopen Issue",
+            });
+            if (!ok) return;
             await api(`/api/cards/${encodeURIComponent(cardId)}/state`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },

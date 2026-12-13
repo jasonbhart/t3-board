@@ -273,6 +273,7 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
       const repo = payload.data?.repository;
 
       const byId = new Map<string, TrackerIssue>();
+      const previousOpenTotal = this.openIssuesTotal;
       if (typeof repo?.openIssues?.totalCount === "number") this.openIssuesTotal = repo.openIssues.totalCount;
       if (repo) {
         const allNodes = [
@@ -326,6 +327,7 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
                 p.author ?? null,
                 p.mergedAt ?? null,
                 p.isClosingPr,
+                p.isFork ?? false,
                 p.checksState,
                 p.reviewState,
                 p.mergeable,
@@ -334,7 +336,8 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
             .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
         );
 
-      const changed = digest([...this.issuesById.values()]) !== digest(fetched);
+      const changed =
+        digest([...this.issuesById.values()]) !== digest(fetched) || previousOpenTotal !== this.openIssuesTotal;
       this.issuesById = byId;
       this.runtime.saveSnapshot(this.scope, fetched, {
         rateLimitRemaining,
