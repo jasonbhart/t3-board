@@ -44,6 +44,7 @@ t3-board install
 `install` automatically:
 1. Pairs with your running T3 Code server via the official `t3 pair` CLI (least-privilege scopes: `orchestration:read`, `orchestration:operate`, `settings:write`) and saves the token (`0600`).
 2. Adds a **▶ T3 Board** script with seamless auto-unlock (`previewUrl` + `autoOpenPreview: true`) to every active project in T3 Code, preserving all of your existing project scripts.
+3. Starts the hub **at login** (a systemd user service on Linux, a LaunchAgent on macOS), so it is already listening when you click **▶ T3 Board**. T3 Code opens the preview the instant the script starts and doesn't retry, so a hub started on click shows an error page until you refresh. Pass `--autostart false` to skip this (or to remove it again). On Windows the hub still starts on click.
 
 > **Tip:** Pass `--all false` (`t3-board install --all false`) if you only want to install into projects that have a GitHub `origin` remote and skip scratch/local-only projects.
 
@@ -133,13 +134,14 @@ T3 Board is deliberately opinionated so it works cleanly on GitHub without custo
 
 ## Multi-Project Concurrency & Updates
 
-- **Multiple projects at once:** `t3-board install` and `t3-board open` run the hub as a **detached background daemon** (`~/.t3-board/hub.log`), so closing a project script terminal never kills the hub or drops agent MCP reports, and clicking **▶ T3 Board** in any project opens instantaneously (port `7840` is already listening before T3 Code's `autoOpenPreview` fires!).
+- **Multiple projects at once:** the hub runs in the background (`~/.t3-board/hub.log`), started at login by `t3-board install` (or by `t3-board open` on Windows), so closing a project script terminal never kills it or drops agent MCP reports. With start at login, port `7840` is already listening before T3 Code's `autoOpenPreview` fires.
 - **Updating after `git pull`:** Restart the background daemon cleanly in one command so port `7840` is immediately ready before you click **▶ T3 Board**:
   ```bash
   git -C ~/t3-board pull
   node ~/t3-board/dist/cli.js restart
   ```
-- **Manual daemon controls:** Use `start`, `restart`, `stop`, or `status` at any time (and `serve` if you want foreground output for debugging or systemd/launchd).
+- **Manual daemon controls:** Use `start`, `restart`, `stop`, or `status` at any time (and `serve` if you want foreground output for debugging). With start at login, these go through the login service, and `status` shows whether it's on.
+- **After moving Node or the checkout** (e.g. a new `nvm` version): run `t3-board install` again so the login service points at the new paths.
 
 ---
 
@@ -157,10 +159,10 @@ T3 Board is deliberately opinionated so it works cleanly on GitHub without custo
 ## CLI Reference
 
 ```text
-t3-board install   [--port 7840] [--all true|false]
-                   Auto-pair, add the T3 Board script to all active T3 Code projects, and start the background hub
+t3-board install   [--port 7840] [--all true|false] [--autostart true|false]
+                   Auto-pair, add the T3 Board script to all active T3 Code projects, and start the hub at login
 
-t3-board uninstall Remove only the T3 Board script from all T3 Code projects
+t3-board uninstall Remove the T3 Board script from all T3 Code projects, and the login service
 
 t3-board start     [--port 7840]
                    Start the detached background T3 Board hub daemon (logs to ~/.t3-board/hub.log)
@@ -196,6 +198,7 @@ t3-board status    [--project-dir path] [--port 7840]
 - **MCP shows `Unreachable` in Settings → Tools:** Make sure the T3 Board hub is running on that environment (click **▶ T3 Board** in any project on that machine), then click **Check again**.
 - **`gh auth` / GitHub sync error:** Run `gh auth status` on the host running T3 Board and sign in with `gh auth login` (or export `GITHUB_TOKEN`).
 - **Model selection error when dispatching:** Ensure at least one provider is authenticated and `ready` in T3 Code (T3 Board checks per-project `defaultModelSelection`, global `settings.defaultModelSelection`, `settings.fallbackModelSelection`, and the first ready provider's default model).
+- **Preview shows a connection error when you click ▶ T3 Board:** the hub wasn't running yet. Refresh the preview once, and run `t3-board install` so the hub starts at login (`t3-board status` shows whether it does).
 - **Changes didn't take effect after `git pull`:** Run `node ~/t3-board/dist/cli.js restart` (or `pkill -f "t3-board/dist/cli.js"` if upgrading from an older commit).
 
 ---
