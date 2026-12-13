@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildOrderedBoardLanes, canParkCardInCustomLane, deriveAttentionBucket, deriveCardLane, interpolateInstruction, resolveDisplayLane, selectPrimaryOpenPr, } from "../domain/stages.js";
-import { normalizeFsPath } from "../t3/T3Bridge.js";
+import { normalizeFsPath, T3LaunchTimeoutError } from "../t3/T3Bridge.js";
 import { sha256Hex } from "./RuntimeStore.js";
 /**
  * Local-first Mission Control executor:
@@ -34,7 +34,9 @@ export class MissionControl {
     listeners = new Set();
     syncTimer = null;
     syncInFlight = null;
+    reconcileGraceMs;
     constructor(options) {
+        this.reconcileGraceMs = options.reconcileGraceMs ?? 90_000;
         this.tracker = options.tracker;
         this.runtime = options.runtime;
         this.bridge = options.bridge;
@@ -100,7 +102,11 @@ export class MissionControl {
                     changed = true;
                 }
             }
-            else if ((remote === "idle" || remote === "not_found") && item.status === "running") {
+            else if ((remote === "idle" || remote === "not_found") &&
+                item.status === "running" &&
+                // T3 reports a thread as idle until its first run is queued (fresh launch, resume, reply),
+                // so only treat idle as "finished" once the step has been quiet for the grace window.
+                Date.now() - Date.parse(item.updatedAt) >= this.reconcileGraceMs) {
                 const issue = await this.tracker.getIssue(item.cardId);
                 const exec = this.runtime.getExecution(item.cardId);
                 const isDoneOnTracker = issue !== null &&
@@ -254,13 +260,25 @@ export class MissionControl {
         return this.toCardView(updated);
     }
     async reorderQueue(orderedCardIds) {
-        this.runtime.setPriorityOrder(this.tracker.scope, orderedCardIds);
+        // The UI reorders within a single system lane; record which one so the rank does not follow
+        // the card into another lane later.
+        const first = orderedCardIds[0] ? await this.tracker.getIssue(orderedCardIds[0]) : null;
+        const lane = first ? deriveCardLane(first, this.runtime.getExecution(first.id)) : "queue";
+        this.runtime.setPriorityOrder(this.tracker.scope, lane, orderedCardIds);
         this.emit("Updated queue order");
     }
     async dismissCard(cardIdOrKey) {
         const issue = await this.tracker.getIssue(cardIdOrKey);
         if (!issue)
             throw new Error(`Issue not found: ${cardIdOrKey}`);
+        const exec = this.runtime.getExecution(issue.id);
+        if (exec.status === "needs_you" && exec.activeThreadId) {
+            // Don't abandon a thread that is waiting for input: it would resume in the same worktree
+            // if anyone answered it in T3 Code.
+            const stopped = await this.stop(issue.id, "Stopped when returned to Queue");
+            if (stopped.execution.status !== "stopped")
+                return stopped;
+        }
         this.runtime.dismissToQueue(issue.id);
         this.emit(`Returned ${issue.key} to Queue`, issue.id);
         return this.toCardView(issue);
@@ -325,6 +343,9 @@ export class MissionControl {
             }
             if (!targetPr.headRef) {
                 throw new Error(`Cannot start Fix PR for #${targetPr.number}: PR head branch is unknown.`);
+            }
+            if (targetPr.isFork) {
+                throw new Error(`Cannot start Fix PR for #${targetPr.number}: its branch is from a fork, which T3 Board cannot fetch or push from origin yet. Check it out manually or ask the author to update it.`);
             }
             fixContext =
                 (await this.tracker.fetchPrFixContext(targetPr.number, targetPr.repository)) ?? {
@@ -433,7 +454,14 @@ export class MissionControl {
         }
         catch (err) {
             const msg = sanitizeErrorMessage(err, claimed.stepToken);
-            this.runtime.markLaunchFailed(issue.id, claimed.stepId, msg);
+            if (err instanceof T3LaunchTimeoutError) {
+                this.runtime.markLaunchOutcomeUnknown(issue.id, claimed.stepId, `${msg} T3 Code may still have started the thread — check T3 Code, then confirm Stop before retrying.`);
+            }
+            else {
+                this.runtime.markLaunchFailed(issue.id, claimed.stepId, msg);
+            }
+            // If Stop arrived mid-launch it left the step in `stopping`; settle it now that launch is over.
+            this.runtime.finishStop(issue.id, claimed.stepId, "stopped", "Stopped during launch.");
             this.emit(`Launch failed for ${issue.key}: ${msg}`, issue.id);
             throw new Error(msg);
         }
@@ -472,6 +500,11 @@ export class MissionControl {
             throw new Error(`Issue not found: ${cardIdOrKey}`);
         const { stepId, threadId, previousStatus } = this.runtime.beginStop(this.tracker.scope, issue.id);
         this.emit(`Stopping ${issue.key}`, issue.id);
+        if (!threadId && previousStatus === "starting") {
+            // Launch is still in flight: the dispatch path will stop the late thread (or mark it
+            // orphaned) and settle `stopping`. Finishing here would let a second run start alongside it.
+            return this.toCardView(issue);
+        }
         if (threadId) {
             const force = previousStatus === "orphaned";
             const res = await this.bridge.stopThread(threadId, { force });
@@ -777,9 +810,10 @@ export class MissionControl {
         const displayLane = resolveDisplayLane(systemLane, issue, execution, placementEntry?.laneId ?? null, validIds);
         const rank = displayLane !== systemLane && placementEntry
             ? placementEntry.rank
-            : priorities
-                ? (priorities.get(issue.id) ?? null)
-                : null;
+            : (() => {
+                const entry = priorities?.get(issue.id);
+                return entry && entry.lane === systemLane ? entry.rank : null;
+            })();
         return {
             ...issue,
             lane: systemLane,

@@ -513,6 +513,7 @@ export class GitHubTrackerAdapter {
                 isDraft: src.isDraft,
                 author: src.author?.login ?? existing?.author ?? null,
                 isClosingPr: isClosingPr || Boolean(existing?.isClosingPr),
+                isFork: src.isCrossRepository ?? existing?.isFork ?? false,
                 headRef: src.headRefName,
                 headSha: src.headRefOid,
                 checksState: mapChecksState(rollup),
@@ -577,6 +578,7 @@ const PR_FIELDS_FRAGMENT = `
   author { login }
   headRefName
   headRefOid
+  isCrossRepository
   repository { nameWithOwner }
   reviewDecision
   mergeable

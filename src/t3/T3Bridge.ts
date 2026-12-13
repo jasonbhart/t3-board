@@ -398,6 +398,14 @@ export function resolveRuntimeMode(
   return cfg.settings?.defaultRuntimeMode || "approval-required";
 }
 
+/**
+ * A T3 RPC that timed out: the server may still have acted on it (e.g. created the thread),
+ * so callers must treat the outcome as unknown rather than as a clean failure.
+ */
+export class T3LaunchTimeoutError extends Error {
+  override readonly name = "T3LaunchTimeoutError";
+}
+
 export function normalizeFsPath(p: string): string {
   let abs = resolve(p);
   if (existsSync(abs)) {
@@ -988,7 +996,9 @@ export class LiveT3Bridge implements T3Bridge {
       },
     };
 
-    const result = (await this.callWsRpc(cred, "orchestration.launchThread", payload)) as {
+    // Worktree-bound launches can take a while on the T3 side; a timeout here is ambiguous
+    // (the thread may still be created), so it surfaces as T3LaunchTimeoutError.
+    const result = (await this.callWsRpc(cred, "orchestration.launchThread", payload, 60_000)) as {
       readonly threadId?: string;
       readonly projection?: {
         readonly thread?: {
@@ -1016,6 +1026,7 @@ export class LiveT3Bridge implements T3Bridge {
     cred: T3PairingCredential,
     tag: string,
     payload: Record<string, unknown>,
+    timeoutMs = 15_000,
   ): Promise<unknown> {
     let activeCred = cred;
     let ticketRes = await this.fetchImpl(`${activeCred.serverUrl}/api/auth/websocket-ticket`, {
@@ -1054,8 +1065,9 @@ export class LiveT3Bridge implements T3Bridge {
       const reqId = randomUUID();
       const timeout = setTimeout(() => {
         ws.close();
-        rejectPromise(new Error(`T3 WS RPC ${tag} timed out.`));
-      }, 15_000);
+        const msg = `T3 WS RPC ${tag} timed out.`;
+        rejectPromise(tag === "orchestration.launchThread" ? new T3LaunchTimeoutError(msg) : new Error(msg));
+      }, timeoutMs);
 
       ws.addEventListener("open", () => {
         ws.send(JSON.stringify({ _tag: "Request", id: reqId, tag, payload, headers: [] }));
@@ -1147,6 +1159,7 @@ export class MockT3Bridge implements T3Bridge {
   readonly stoppedThreadIds: string[] = [];
   readonly forceStoppedThreadIds: string[] = [];
   failNextLaunchWith: string | null = null;
+  failNextLaunchWithError: Error | null = null;
   failNextStopWith: string | null = null;
   omitVerifiedWorktree = false;
   launchDelayMs = 0;
@@ -1186,6 +1199,11 @@ export class MockT3Bridge implements T3Bridge {
   async launchThread(input: LaunchThreadInput): Promise<LaunchThreadResult> {
     if (this.launchDelayMs > 0) {
       await new Promise((r) => setTimeout(r, this.launchDelayMs));
+    }
+    if (this.failNextLaunchWithError) {
+      const err = this.failNextLaunchWithError;
+      this.failNextLaunchWithError = null;
+      throw err;
     }
     if (this.failNextLaunchWith) {
       const msg = this.failNextLaunchWith;

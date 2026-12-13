@@ -94,6 +94,8 @@ export class BoardHub implements McpAgentController {
   private readonly projects = new Map<string, ManagedProject>();
   private readonly listeners = new Set<HubListener>();
   private readonly registryPath: string | null;
+  /** False until `loadPersistedProjects` has run; until then, writes must keep on-disk entries. */
+  private registryHydrated = false;
   private readonly boardsDir: string;
   private readonly liveBridgeFactory: () => T3Bridge;
   private readonly liveWorktreeFactory: () => WorktreeProvisioner;
@@ -114,27 +116,21 @@ export class BoardHub implements McpAgentController {
 
   /** Load previously registered GitHub projects from `~/.t3-board/projects.json` (skipping broken/missing ones safely). */
   loadPersistedProjects(): void {
-    if (!this.registryPath || !existsSync(this.registryPath)) return;
-    try {
-      const raw = JSON.parse(readFileSync(this.registryPath, "utf8")) as {
-        readonly projects?: readonly RegisteredProject[];
-      };
-      for (const item of raw.projects ?? []) {
-        if (!item?.id || !item.projectDir || item.kind !== "github") continue;
-        if (!existsSync(item.projectDir)) continue;
-        try {
-          this.addProject({
-            projectDir: item.projectDir,
-            tracker: "github",
-            repo: item.owner && item.repo ? `${item.owner}/${item.repo}` : item.id,
-            eagerSync: false,
-          });
-        } catch {
-          // Skip projects whose credentials or remote changed; user can re-add later
-        }
+    const persisted = this.readPersistedRegistry();
+    this.registryHydrated = true;
+    for (const item of persisted) {
+      if (!item?.id || !item.projectDir || item.kind !== "github") continue;
+      if (!existsSync(item.projectDir)) continue;
+      try {
+        this.addProject({
+          projectDir: item.projectDir,
+          tracker: "github",
+          repo: item.owner && item.repo ? `${item.owner}/${item.repo}` : item.id,
+          eagerSync: false,
+        });
+      } catch {
+        // Skip projects whose credentials or remote changed; user can re-add later
       }
-    } catch {
-      // Ignore corrupt registry file
     }
   }
 
@@ -181,11 +177,30 @@ export class BoardHub implements McpAgentController {
     return { discovered, totalT3Projects: t3Projects.length };
   }
 
+  private readPersistedRegistry(): readonly RegisteredProject[] {
+    if (!this.registryPath || !existsSync(this.registryPath)) return [];
+    try {
+      const raw = JSON.parse(readFileSync(this.registryPath, "utf8")) as {
+        readonly projects?: readonly RegisteredProject[];
+      };
+      return raw.projects ?? [];
+    } catch {
+      return []; // Ignore corrupt registry file
+    }
+  }
+
   private persistRegistry(): void {
     if (!this.registryPath) return;
     const githubProjects = [...this.projects.values()]
       .map((p) => p.info)
       .filter((p) => p.kind === "github");
+    if (!this.registryHydrated) {
+      // Cold start registers the primary project before hydrating: keep entries not yet loaded.
+      const known = new Set(githubProjects.map((p) => p.id));
+      for (const item of this.readPersistedRegistry()) {
+        if (item?.id && !known.has(item.id)) githubProjects.push(item);
+      }
+    }
     mkdirSync(dirname(this.registryPath), { recursive: true });
     writeFileSync(
       this.registryPath,

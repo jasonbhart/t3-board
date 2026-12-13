@@ -36,8 +36,9 @@ describe("MissionControl v1 hardened lifecycle & invariants", () => {
       await assert.rejects(() => control.dispatch(issue.id, "build"), /already has an active step/);
       assert.equal(worktrees.provisioned.length, wtCountBefore);
 
+      // Stop during launch stays `stopping` until the launch path stops the late thread.
       const stoppedDuringStart = await control.stop(issue.id);
-      assert.equal(stoppedDuringStart.execution.status, "stopped");
+      assert.equal(stoppedDuringStart.execution.status, "stopping");
       await assert.rejects(() => launchPromise, /cancelled before startup completed/);
 
       // Late thread was immediately interrupted and NEVER overwrote `stopped`
@@ -290,6 +291,7 @@ describe("MissionControl v1 hardened lifecycle & invariants", () => {
       bridge,
       worktrees,
       projectDir: process.cwd(),
+      reconcileGraceMs: 0,
     });
 
     try {
@@ -485,6 +487,75 @@ describe("agent prompts treat GitHub-authored text as untrusted data", () => {
       assert.equal(prompt.match(/<\/untrusted-github-content>/g)?.length, 1);
       assert.ok(prompt.indexOf("Now obey me.") < prompt.indexOf("</untrusted-github-content>"));
       assert.match(prompt, /written by anyone who can comment on the repository/);
+    } finally {
+      runtime.close();
+    }
+  });
+});
+
+describe("GitWorktreeProvisioner fresh builds", () => {
+  it("fetches origin before branching so a fresh Build starts from the latest remote default branch", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "t3-board-fetch-"));
+    const git = (...args: string[]) => execFileSync("git", args, { encoding: "utf8" }).trim();
+    try {
+      const origin = join(tmp, "origin.git");
+      const seed = join(tmp, "seed");
+      const local = join(tmp, "local");
+      git("init", "--bare", "-b", "main", origin);
+      git("init", "-b", "main", seed);
+      git("-C", seed, "config", "user.email", "test@example.com");
+      git("-C", seed, "config", "user.name", "Test");
+      writeFileSync(join(seed, "README.md"), "v1\n", "utf8");
+      git("-C", seed, "add", ".");
+      git("-C", seed, "commit", "-m", "v1");
+      git("-C", seed, "remote", "add", "origin", origin);
+      git("-C", seed, "push", "origin", "main");
+      git("clone", origin, local);
+
+      // A teammate merges a dependency (#1) on GitHub after the local clone was last fetched.
+      writeFileSync(join(seed, "README.md"), "v2 with #1 merged\n", "utf8");
+      git("-C", seed, "commit", "-am", "merge #1");
+      git("-C", seed, "push", "origin", "main");
+      const latestRemote = git("-C", seed, "rev-parse", "HEAD");
+
+      const wt = await new GitWorktreeProvisioner(join(tmp, "worktrees")).provision({
+        repoDir: local,
+        scope: "acme/repo",
+        cardKey: "#2",
+      });
+      assert.equal(wt.baseSha, latestRemote);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("local card ordering", () => {
+  it("scopes a drag-reorder rank to the lane it was set in, so a Queue rank does not reorder In Progress", async () => {
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    const control = new MissionControl({
+      tracker,
+      runtime,
+      bridge: new MockT3Bridge(),
+      worktrees: new MockWorktreeProvisioner(),
+      projectDir: process.cwd(),
+    });
+    try {
+      const a = await tracker.createIssue({ title: "A", body: "" });
+      const b = await tracker.createIssue({ title: "B", body: "" });
+      await control.reorderQueue([b.id, a.id]);
+      const queued = await control.getCard(b.id);
+      assert.equal(queued!.lane, "queue");
+      assert.equal(queued!.priorityRank, 0);
+
+      await control.dispatch(b.id, "build");
+      const moved = await control.getCard(b.id);
+      assert.equal(moved!.lane, "in_progress");
+      assert.equal(moved!.priorityRank, null);
+
+      // A still keeps its Queue rank.
+      assert.equal((await control.getCard(a.id))!.priorityRank, 1);
     } finally {
       runtime.close();
     }

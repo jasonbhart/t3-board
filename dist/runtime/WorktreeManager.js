@@ -132,7 +132,15 @@ export class GitWorktreeProvisioner {
                 throw new Error(`Could not check out PR branch '${branchName}' from origin: ${err instanceof Error ? err.message : String(err)}`);
             }
         }
-        // Fresh build: resolve explicit default base ref (fail closed if ambiguous & dirty)
+        // Fresh build: refresh remote-tracking refs so we branch from what is merged on the remote now
+        // (e.g. a just-merged dependency), not whatever this clone last fetched. Best-effort: offline or
+        // remote-less repos fall back to the local refs.
+        await execFileAsync("git", ["-C", repoRoot, "fetch", "--quiet", "origin"], {
+            encoding: "utf8",
+            timeout: 30_000,
+            env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        }).catch(() => { });
+        // Resolve explicit default base ref (fail closed if ambiguous & dirty)
         const baseRef = await this.resolveDefaultBaseRef(repoRoot);
         const baseSha = (await execFileAsync("git", ["-C", repoRoot, "rev-parse", baseRef], { encoding: "utf8" })).stdout.trim();
         await execFileAsync("git", ["-C", repoRoot, "worktree", "add", "-b", branchName, worktreePath, baseSha], { encoding: "utf8" });
@@ -178,7 +186,10 @@ export class GitWorktreeProvisioner {
 export class MockWorktreeProvisioner {
     provisioned = [];
     removed = [];
+    provisionDelayMs = 0;
     async provision(input) {
+        if (this.provisionDelayMs > 0)
+            await new Promise((r) => setTimeout(r, this.provisionDelayMs));
         const scopeHash = createHash("sha256").update(input.scope).digest("hex").slice(0, 8);
         const safeScope = `${input.scope.replace(/[^a-zA-Z0-9._-]+/g, "-")}-${scopeHash}`;
         const safeKey = input.cardKey.replace(/[^a-zA-Z0-9._-]+/g, "").toLowerCase() || "task";

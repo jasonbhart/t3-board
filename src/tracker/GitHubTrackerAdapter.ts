@@ -27,6 +27,7 @@ interface GraphQlPrNode {
   readonly author?: { readonly login: string } | null;
   readonly headRefName: string | null;
   readonly headRefOid: string | null;
+  readonly isCrossRepository?: boolean;
   readonly repository?: { readonly nameWithOwner: string } | null;
   readonly reviewDecision: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
   readonly mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
@@ -715,6 +716,7 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
         isDraft: src.isDraft,
         author: src.author?.login ?? existing?.author ?? null,
         isClosingPr: isClosingPr || Boolean(existing?.isClosingPr),
+        isFork: src.isCrossRepository ?? existing?.isFork ?? false,
         headRef: src.headRefName,
         headSha: src.headRefOid,
         checksState: mapChecksState(rollup),
@@ -781,6 +783,7 @@ const PR_FIELDS_FRAGMENT = `
   author { login }
   headRefName
   headRefOid
+  isCrossRepository
   repository { nameWithOwner }
   reviewDecision
   mergeable

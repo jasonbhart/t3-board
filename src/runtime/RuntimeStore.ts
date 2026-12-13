@@ -15,6 +15,7 @@ import type {
   TransitionInstructions,
   TransitionKey,
 } from "../domain/types.ts";
+import type { BoardLane } from "../domain/stages.ts";
 import { isCustomLaneAnchor, isCustomLaneDropAction, isTransitionKey } from "../domain/stages.ts";
 
 export interface ClaimStepInput {
@@ -191,6 +192,8 @@ export class RuntimeStore {
     this.ensureColumn("card_execution", "target_pr_id", "TEXT");
     this.ensureColumn("step_receipts", "payload_hash", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("step_receipts", "response_json", "TEXT NOT NULL DEFAULT ''");
+    // System lane a drag-reorder rank was set in (legacy rows: NULL, treated as `queue`)
+    this.ensureColumn("card_priorities", "lane", "TEXT");
   }
 
   private ensureColumn(table: string, col: string, definition: string): void {
@@ -202,32 +205,45 @@ export class RuntimeStore {
 
   // ── Snapshot + Scoped Active Card Preservation ────────────────────────────
 
-  /** Return active card IDs strictly scoped to this repository. */
+  /**
+   * Card IDs that must survive a snapshot sync even when they fall outside the fetched window:
+   * cards with local execution state (non-idle or a worktree) and cards parked in a custom column.
+   * Strictly scoped to this repository.
+   */
   listActiveCardIds(scope: string): readonly string[] {
     const rows = this.db
       .prepare(
         `SELECT card_id FROM card_execution
-         WHERE scope = ? AND (status != 'idle' OR worktree_path IS NOT NULL)`,
+         WHERE scope = ? AND (status != 'idle' OR worktree_path IS NOT NULL)
+         UNION
+         SELECT card_id FROM card_placements WHERE scope = ?`,
       )
-      .all(scope) as { card_id: string }[];
+      .all(scope, scope) as { card_id: string }[];
     return rows.map((r) => r.card_id);
   }
 
   /** Return executions in `running` or `needs_you` with a live T3 thread for reconciliation. */
   listLiveThreadExecutions(
     scope: string,
-  ): readonly { readonly cardId: string; readonly stepId: string; readonly threadId: string; readonly status: ExecutionStatus }[] {
+  ): readonly {
+    readonly cardId: string;
+    readonly stepId: string;
+    readonly threadId: string;
+    readonly status: ExecutionStatus;
+    readonly updatedAt: string;
+  }[] {
     const rows = this.db
       .prepare(
-        `SELECT card_id, step_id, active_thread_id, status FROM card_execution
+        `SELECT card_id, step_id, active_thread_id, status, updated_at FROM card_execution
          WHERE scope = ? AND status IN ('running', 'needs_you') AND active_thread_id IS NOT NULL AND step_id IS NOT NULL`,
       )
-      .all(scope) as { card_id: string; step_id: string; active_thread_id: string; status: string }[];
+      .all(scope) as { card_id: string; step_id: string; active_thread_id: string; status: string; updated_at: string }[];
     return rows.map((r) => ({
       cardId: r.card_id,
       stepId: r.step_id,
       threadId: r.active_thread_id,
       status: r.status as ExecutionStatus,
+      updatedAt: r.updated_at,
     }));
   }
 
@@ -380,22 +396,23 @@ export class RuntimeStore {
 
   // ── Local Queue Priority Ordering (Drag-and-Drop) ─────────────────────────
 
-  getPriorities(scope: string): ReadonlyMap<string, number> {
+  getPriorities(scope: string): ReadonlyMap<string, { readonly rank: number; readonly lane: BoardLane }> {
     const rows = this.db
-      .prepare(`SELECT card_id, rank FROM card_priorities WHERE scope = ? ORDER BY rank ASC`)
-      .all(scope) as { card_id: string; rank: number }[];
-    return new Map(rows.map((r) => [r.card_id, r.rank]));
+      .prepare(`SELECT card_id, rank, lane FROM card_priorities WHERE scope = ? ORDER BY rank ASC`)
+      .all(scope) as { card_id: string; rank: number; lane: string | null }[];
+    return new Map(rows.map((r) => [r.card_id, { rank: r.rank, lane: (r.lane ?? "queue") as BoardLane }]));
   }
 
-  setPriorityOrder(scope: string, orderedCardIds: readonly string[]): void {
+  /** Persist a drag-reorder within one system lane; ranks only apply while a card stays in that lane. */
+  setPriorityOrder(scope: string, lane: BoardLane, orderedCardIds: readonly string[]): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const upsert = this.db.prepare(
-        `INSERT INTO card_priorities (scope, card_id, rank)
-         VALUES (?, ?, ?)
-         ON CONFLICT(scope, card_id) DO UPDATE SET rank = excluded.rank`,
+        `INSERT INTO card_priorities (scope, card_id, rank, lane)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(scope, card_id) DO UPDATE SET rank = excluded.rank, lane = excluded.lane`,
       );
-      orderedCardIds.forEach((id, idx) => upsert.run(scope, id, idx));
+      orderedCardIds.forEach((id, idx) => upsert.run(scope, id, idx, lane));
       this.db.exec("COMMIT");
     } catch (err) {
       this.db.exec("ROLLBACK");
@@ -794,7 +811,7 @@ export class RuntimeStore {
     try {
       const existing = this.db
         .prepare(
-          `SELECT status, attempt, plan_markdown, plan_revision, approved_plan_revision
+          `SELECT status, attempt, plan_markdown, plan_revision, approved_plan_revision, active_thread_id
            FROM card_execution WHERE card_id = ?`,
         )
         .get(input.cardId) as Record<string, unknown> | undefined;
@@ -811,6 +828,11 @@ export class RuntimeStore {
           curStatus === "orphaned"
             ? `${label} has an unconfirmed orphaned thread. Confirm stop before starting a new run.`
             : `${label} already has an active step (${curStatus}).`,
+        );
+      }
+      if (curStatus === "needs_you" && existing?.["active_thread_id"]) {
+        throw new Error(
+          `${label} is waiting for your input in its T3 Code thread. Reply to it, or Stop it, before starting a new run.`,
         );
       }
 
@@ -1104,6 +1126,29 @@ export class RuntimeStore {
       if (Number(res.changes) > 0) {
         this.appendEventInTx(cardId, "error", `Launch failed: ${sanitizedMessage}`);
       }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /**
+   * A launch whose outcome is unknown (RPC timed out): T3 Code may have created the thread anyway,
+   * so quarantine as `orphaned` until the user confirms Stop instead of allowing a second writer.
+   */
+  markLaunchOutcomeUnknown(cardId: string, stepId: string, summary: string): void {
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const res = this.db
+        .prepare(
+          `UPDATE card_execution
+           SET status = 'orphaned', step_token_hash = NULL, summary = ?, updated_at = ?
+           WHERE card_id = ? AND step_id = ? AND status IN ('starting', 'stopping')`,
+        )
+        .run(summary, now, cardId, stepId);
+      if (Number(res.changes) > 0) this.appendEventInTx(cardId, "orphaned", summary);
       this.db.exec("COMMIT");
     } catch (err) {
       this.db.exec("ROLLBACK");
