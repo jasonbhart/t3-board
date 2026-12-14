@@ -288,6 +288,30 @@ describe("RuntimeStore stage claims and reports", () => {
     store.close();
   });
 
+  it("stage plan_ready without planMarkdown throws and changes nothing", () => {
+    const store = new RuntimeStore(":memory:");
+    const lane = store.createCustomLane(SCOPE, { label: "P", stageKind: "plan" });
+    const claim = store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan", stageLaneId: lane.id });
+    store.attachLaunchedThread("I_1", claim.stepId, "thr_1", null);
+    for (const md of ["", "   \n", undefined]) {
+      assert.throws(
+        () =>
+          store.recordStepReport({
+            cardId: "I_1", stepId: claim.stepId, rawToken: claim.stepToken, idempotencyKey: "k_empty",
+            payloadHash: "h", responseJson: "{}", nextStatus: "plan_ready", summary: "done",
+            planMarkdown: md,
+          }),
+        /plan_ready for a stage step requires planMarkdown/,
+      );
+    }
+    assert.equal(store.listArtifacts("I_1").length, 0);
+    assert.equal(store.getExecution("I_1").status, "running");
+    assert.notEqual(store.verifyStepToken(claim.stepToken), null);
+    report(store, "I_1", claim.stepId, claim.stepToken);
+    assert.equal(store.listArtifacts("I_1").length, 1);
+    store.close();
+  });
+
   it("non-stage plan reports still set planMarkdown", () => {
     const store = new RuntimeStore(":memory:");
     const claim = store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan" });

@@ -1663,6 +1663,14 @@ export class RuntimeStore {
         return { applied: false, execution: this.getExecution(input.cardId) };
       }
 
+      if (
+        input.nextStatus === "plan_ready" &&
+        current.stage_lane_id &&
+        !input.planMarkdown?.trim()
+      ) {
+        throw new Error("plan_ready for a stage step requires planMarkdown");
+      }
+
       this.db
         .prepare(
           `INSERT INTO step_receipts (step_id, idempotency_key, card_id, token_hash, reported_status, payload_hash, response_json, created_at)
