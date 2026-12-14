@@ -20,6 +20,7 @@ import type {
   ExecutionMode,
   IssuePullRequest,
   PrFixContext,
+  StageKind,
   SyncHealth,
   TrackerIssue,
   TransitionInstructions,
@@ -275,10 +276,21 @@ export class MissionControl {
     readonly anchor?: CustomLaneAnchor;
     readonly onDrop?: CustomLaneDropAction;
     readonly instruction?: string;
+    readonly stageKind?: StageKind | null;
+    readonly artifactPath?: string | null;
   }): CustomLaneRecord {
     const created = this.runtime.createCustomLane(this.tracker.scope, input);
     this.emit(`Added column "${created.label}"`);
     return created;
+  }
+
+  createStagePreset(preset: "plan" | "design_plan"): {
+    readonly lanes: readonly BoardLaneView[];
+    readonly created: readonly CustomLaneRecord[];
+  } {
+    const created = this.runtime.createStagePreset(this.tracker.scope, preset);
+    this.emit(preset === "plan" ? "Added Plan column" : "Added Design and Plan columns");
+    return { lanes: this.listBoardLanes(), created };
   }
 
   updateCustomLane(
@@ -288,6 +300,7 @@ export class MissionControl {
       readonly anchor?: CustomLaneAnchor;
       readonly onDrop?: CustomLaneDropAction;
       readonly instruction?: string;
+      readonly artifactPath?: string | null;
     },
   ): CustomLaneRecord {
     const updated = this.runtime.updateCustomLane(this.tracker.scope, laneId, patch);

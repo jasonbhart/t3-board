@@ -126,6 +126,19 @@ describe("BoardServer loopback auth + Streamable HTTP MCP + drag-and-drop API E2
       };
       assert.equal(createdLaneData.lanes[0]?.id, createdLaneData.lane.id);
 
+      const presetRes = await fetch(`${url}/api/lanes/preset`, {
+        method: "POST",
+        headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+        body: JSON.stringify({ preset: "plan" }),
+      });
+      assert.equal(presetRes.status, 201);
+      const presetData = (await presetRes.json()) as {
+        readonly created: readonly { readonly id: string }[];
+        readonly lanes: readonly { readonly id: string; readonly stageKind?: string | null }[];
+      };
+      assert.ok(presetData.lanes.some((l) => l.stageKind === "plan"));
+      assert.equal(presetData.created.length, 1);
+
       const instrRes = await fetch(`${url}/api/instructions`, {
         method: "PUT",
         headers: { Cookie: cookiePair, "Content-Type": "application/json" },

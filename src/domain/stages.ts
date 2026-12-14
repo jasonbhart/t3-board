@@ -115,6 +115,8 @@ export function buildOrderedBoardLanes(customLanes: readonly CustomLaneRecord[])
         anchor: l.anchor,
         onDrop: l.onDrop,
         instruction: l.instruction,
+        stageKind: l.stageKind,
+        artifactPath: l.artifactPath,
       }));
 
   const sys = (id: BoardLane): BoardLaneView => ({

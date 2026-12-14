@@ -5,6 +5,7 @@ export type AnyLaneId = BoardLane | CustomLaneId;
 export type CustomLaneAnchor = "before_queue" | "after_queue" | "before_done";
 export type CustomLaneDropAction = "park" | "plan" | "build";
 export type TransitionKey = "plan" | "build" | "fix" | "resume";
+export type StageKind = "design" | "plan";
 
 export interface CustomLaneRecord {
   readonly id: CustomLaneId;
@@ -13,6 +14,8 @@ export interface CustomLaneRecord {
   readonly position: number;
   readonly onDrop: CustomLaneDropAction;
   readonly instruction: string;
+  readonly stageKind: StageKind | null;
+  readonly artifactPath: string | null;
 }
 
 export interface BoardLaneView {
@@ -22,6 +25,28 @@ export interface BoardLaneView {
   readonly anchor?: CustomLaneAnchor;
   readonly onDrop?: CustomLaneDropAction;
   readonly instruction?: string;
+  readonly stageKind?: StageKind | null;
+  readonly artifactPath?: string | null;
+}
+
+export type ArtifactSource = "agent" | "legacy";
+
+export interface CardArtifact {
+  readonly id: string;
+  readonly scope: string;
+  readonly cardId: string;
+  readonly laneId: CustomLaneId;
+  readonly stageKind: StageKind;
+  readonly revision: number;
+  readonly markdown: string;
+  readonly source: ArtifactSource;
+  readonly feedback: string | null;
+  readonly threadId: string | null;
+  readonly threadUrl: string | null;
+  readonly upstreamArtifactId: string | null;
+  readonly viewedAt: string | null;
+  readonly approvedAt: string | null;
+  readonly createdAt: string;
 }
 
 export type TransitionInstructions = Readonly<Partial<Record<TransitionKey, string>>>;
@@ -142,6 +167,10 @@ export interface CardExecution {
   readonly targetPrId: string | null;
   readonly targetPrNumber: number | null;
   readonly reportedPrUrl: string | null;
+  readonly stageLaneId: CustomLaneId | null;
+  readonly stageKind: StageKind | null;
+  readonly stageUpstreamArtifactId: string | null;
+  readonly stageFeedback: string | null;
   readonly costUsd: number;
   readonly startedAt: string | null;
   readonly updatedAt: string;

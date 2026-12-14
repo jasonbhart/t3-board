@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import { buildOrderedBoardLanes } from "../src/domain/stages.ts";
 import type { TrackerIssue } from "../src/domain/types.ts";
 import { RuntimeStore } from "../src/runtime/RuntimeStore.ts";
 
@@ -45,6 +49,123 @@ describe("RuntimeStore snapshot pinning", () => {
       assert.deepEqual(store.loadSnapshot(SCOPE).map((i) => i.key).sort(), ["#1", "#2"]);
     } finally {
       store.close();
+    }
+  });
+});
+
+describe("stage columns schema", () => {
+  it("createStagePreset(design_plan) creates ordered Design and Plan stage lanes", () => {
+    const store = new RuntimeStore(":memory:");
+    try {
+      const lanes = store.createStagePreset(SCOPE, "design_plan");
+      assert.equal(lanes.length, 2);
+      assert.deepEqual(lanes.map((l) => l.stageKind), ["design", "plan"]);
+      assert.deepEqual(lanes.map((l) => l.label), ["Design", "Plan"]);
+      for (const l of lanes) {
+        assert.equal(l.anchor, "after_queue");
+        assert.equal(l.onDrop, "plan");
+      }
+      assert.ok(lanes[0]!.position < lanes[1]!.position);
+      assert.equal(store.listCustomLanes(SCOPE).length, 2);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("design_plan needs 2 free slots and creates nothing otherwise; plan still fits", () => {
+    const store = new RuntimeStore(":memory:");
+    try {
+      for (let i = 0; i < 5; i++) store.createCustomLane(SCOPE, { label: `Lane ${i}` });
+      assert.throws(() => store.createStagePreset(SCOPE, "design_plan"), /Needs 2 free columns/);
+      assert.equal(store.listCustomLanes(SCOPE).length, 5);
+      const plan = store.createStagePreset(SCOPE, "plan");
+      assert.equal(plan.length, 1);
+      assert.equal(plan[0]!.stageKind, "plan");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("restricts stage lanes to after Queue and forbids moving or changing onDrop", () => {
+    const store = new RuntimeStore(":memory:");
+    try {
+      assert.throws(
+        () => store.createCustomLane(SCOPE, { label: "P", stageKind: "plan", anchor: "before_done" }),
+        /after Queue/,
+      );
+      const lane = store.createCustomLane(SCOPE, { label: "P", stageKind: "plan", onDrop: "build" });
+      assert.equal(lane.onDrop, "plan");
+      assert.throws(() => store.updateCustomLane(SCOPE, lane.id, { anchor: "before_queue" }));
+      assert.throws(() => store.updateCustomLane(SCOPE, lane.id, { onDrop: "park" }));
+      const updated = store.updateCustomLane(SCOPE, lane.id, { artifactPath: "docs/{{issue.key}}.md" });
+      assert.equal(updated.artifactPath, "docs/{{issue.key}}.md");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("validates artifact paths", () => {
+    const store = new RuntimeStore(":memory:");
+    try {
+      assert.throws(
+        () => store.createCustomLane(SCOPE, { label: "A", stageKind: "plan", artifactPath: "../x.md" }),
+        /artifact path/,
+      );
+      assert.throws(
+        () => store.createCustomLane(SCOPE, { label: "A", stageKind: "plan", artifactPath: "/abs/x.md" }),
+        /artifact path/,
+      );
+      store.createCustomLane(SCOPE, { label: "A", stageKind: "design", artifactPath: "docs/a.md" });
+      assert.throws(
+        () => store.createCustomLane(SCOPE, { label: "B", stageKind: "plan", artifactPath: "docs/a.md" }),
+        /artifact path/,
+      );
+      const b = store.createCustomLane(SCOPE, { label: "B", stageKind: "plan", artifactPath: "docs/b.md" });
+      assert.throws(() => store.updateCustomLane(SCOPE, b.id, { artifactPath: "docs/a.md" }), /artifact path/);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("carries stageKind through buildOrderedBoardLanes and defaults to null", () => {
+    const store = new RuntimeStore(":memory:");
+    try {
+      const plain = store.createCustomLane(SCOPE, { label: "Plain" });
+      assert.equal(plain.stageKind, null);
+      assert.equal(plain.artifactPath, null);
+      const stage = store.createCustomLane(SCOPE, { label: "P", stageKind: "plan" });
+      const view = buildOrderedBoardLanes(store.listCustomLanes(SCOPE));
+      assert.equal(view.find((l) => l.id === stage.id)?.stageKind, "plan");
+      assert.equal(view.find((l) => l.id === plain.id)?.stageKind, null);
+      const read = store.getCustomLane(SCOPE, plain.id);
+      assert.equal(read?.stageKind, null);
+      assert.equal(read?.artifactPath, null);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("new cards have null stage execution fields", () => {
+    const store = new RuntimeStore(":memory:");
+    try {
+      const exec = store.getExecution("I_new");
+      assert.equal(exec.stageLaneId, null);
+      assert.equal(exec.stageKind, null);
+      assert.equal(exec.stageUpstreamArtifactId, null);
+      assert.equal(exec.stageFeedback, null);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("migrating a database file twice is idempotent", () => {
+    const dir = mkdtempSync(join(tmpdir(), "t3board-"));
+    try {
+      const file = join(dir, "rt.db");
+      new RuntimeStore(file).close();
+      assert.doesNotThrow(() => new RuntimeStore(file).close());
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

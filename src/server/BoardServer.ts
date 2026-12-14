@@ -568,6 +568,20 @@ export class BoardServer {
 
     // ── Custom Columns & Transition Instructions ──────────────────────────
 
+    if (method === "POST" && url.pathname === "/api/lanes/preset") {
+      const body = await readJsonBody(req);
+      const preset = body["preset"];
+      if (preset !== "plan" && preset !== "design_plan") {
+        return sendJson(res, 400, { error: "preset must be plan or design_plan" });
+      }
+      try {
+        const { created, lanes } = control.createStagePreset(preset);
+        return sendJson(res, 201, { created, lanes });
+      } catch (err) {
+        return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
     if (method === "POST" && url.pathname === "/api/lanes") {
       const body = await readJsonBody(req);
       const label = typeof body["label"] === "string" ? body["label"].trim() : "";
@@ -587,6 +601,7 @@ export class BoardServer {
           anchor: anchorRaw as CustomLaneAnchor,
           onDrop: onDropRaw as CustomLaneDropAction,
           instruction,
+          ...(typeof body["artifactPath"] === "string" ? { artifactPath: body["artifactPath"] } : {}),
         });
         return sendJson(res, 201, { lane, lanes: control.listBoardLanes() });
       } catch (err) {
@@ -630,6 +645,9 @@ export class BoardServer {
             ...(typeof body["anchor"] === "string" ? { anchor: body["anchor"] as CustomLaneAnchor } : {}),
             ...(typeof body["onDrop"] === "string" ? { onDrop: body["onDrop"] as CustomLaneDropAction } : {}),
             ...(typeof body["instruction"] === "string" ? { instruction: body["instruction"] } : {}),
+            ...(typeof body["artifactPath"] === "string" || body["artifactPath"] === null
+              ? { artifactPath: body["artifactPath"] as string | null }
+              : {}),
           });
           return sendJson(res, 200, { lane, lanes: control.listBoardLanes() });
         } catch (err) {
