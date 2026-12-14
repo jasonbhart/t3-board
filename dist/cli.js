@@ -444,6 +444,10 @@ async function main() {
                     repo: explicitRepoStr,
                 })
                 : null;
+            if (viaService && !serviceAttached) {
+                console.error(`T3 Board hub started on http://${host}:${port} but this project could not be attached. Check ${logPath}`);
+                process.exit(1);
+            }
             const scope = serviceAttached?.id ??
                 explicitRepoStr ??
                 (envInfo.remote?.forge === "github"

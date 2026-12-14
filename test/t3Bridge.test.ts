@@ -142,6 +142,7 @@ describe("T3Bridge v0.1.16 wire protocol compatibility", () => {
         cliEntryPath: "/opt/t3-board/dist/cli.js",
         port: 7840,
         hubToken: "tok_hub_123",
+        platform: "linux",
       });
 
       assert.equal(res.updated.length, 1);
@@ -155,10 +156,25 @@ describe("T3Bridge v0.1.16 wire protocol compatibility", () => {
       const boardScript = updatedProj.scripts[1]!;
       assert.equal(boardScript.id, "t3-board");
       assert.match(boardScript.command, /--tracker auto/);
+      // Exit the shell on success so T3 Code closes the terminal it forced open
+      assert.match(boardScript.command, / && exit$/);
+      // ...in a fresh terminal of its own, never one of the user's idle shells
+      assert.equal(boardScript.stopOnSettle, true);
       assert.equal(
         boardScript.previewUrl,
         "http://127.0.0.1:7840/auth?token=tok_hub_123&project=acme%2Fmy-app",
       );
+
+      // Windows PowerShell 5.1 can't parse `&&`: no exit, and so no fresh terminal per click
+      await installT3BoardIntoProjects(bridge, {
+        cliEntryPath: "C:/t3-board/dist/cli.js",
+        port: 7840,
+        hubToken: "tok_hub_123",
+        platform: "win32",
+      });
+      const winScript = bridge.mockProjects.find((p) => p.id === "proj_gh")!.scripts.find((s) => s.id === "t3-board")!;
+      assert.doesNotMatch(winScript.command, /exit/);
+      assert.equal(winScript.stopOnSettle, undefined);
 
       // Uninstall removes ONLY `t3-board` and keeps `dev` intact
       const removed = await uninstallT3BoardFromProjects(bridge);

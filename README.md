@@ -64,6 +64,7 @@ This single MCP server handles agent callbacks (`board_get_task`, `board_report_
 ### 3. Open T3 Board
 Open any project in T3 Code and click **▶ T3 Board** in the top bar:
 - T3 Board binds `127.0.0.1:7840` immediately and auto-opens inside T3 Code's Browser surface, already unlocked to that project's live GitHub issues and PRs.
+- T3 Code opens its terminal drawer for every project script. The T3 Board script runs in a fresh terminal of its own (never one of your shells) and exits it once it succeeds, so the terminal closes again by itself. If something fails, it stays open with the error. (On Windows it stays open either way.)
 - Use the **project dropdown** in the header to switch between any of your repos, or click **`+`** to add a local repo path / **Import from T3 Code**.
 - Return to **Settings → Tools** and click **Check again** to verify `t3-board` shows **Connected (2 tools)**.
 
