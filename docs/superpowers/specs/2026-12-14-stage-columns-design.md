@@ -1,6 +1,6 @@
 # Stage Columns: optional Design → Plan → Build on the board
 
-Status: Draft v3 · 2026-12-14. Round 3 review fixes and owner decisions merged; targeted round 4 review comes next.
+Status: Draft v4 · 2026-12-14. Round 4 fixes merged: the drop rules are now one ordered list.
 
 Origin: council of Fable, Astra, Grok and Carbon.
 
@@ -98,11 +98,30 @@ The v1 draft's `confirm_drop` column is **dropped**. Confirm behavior is now fix
 - `placeCardInCustomLane` dispatches before it writes the placement, so for stage launches the claim itself must **upsert** `card_placements` to the target stage column in the same transaction (Carbon, Astra).
 - Build launches and `stage_kind = NULL` launches still delete the placement, as today.
 
-**Sticky statuses:** a card in a stage column stays there while its status is any of these, provided it has no worktree and no open PR (Carbon added `stopping` and `orphaned`):
+**Sticky rule:**
 
-- `starting`, `running`, `stopping`, `needs_you`, `plan_ready`
-- `stopped`, `failed`, `orphaned`
-- `idle` with an approved artifact in that stage
+- A card with a stage placement is shown in that stage column unless one of these holds:
+  - it has a worktree;
+  - it has an open PR;
+  - it is closed.
+- This replaces the status list in v2, which missed cases (Carbon).
+
+**Stage state.** Each stage of a card has a resting state, **derived from `card_artifacts`**. It is not read from `card_execution.status` (Carbon):
+
+| State | Meaning |
+|---|---|
+| none | No artifact in this stage yet. |
+| unviewed | The latest revision has never been viewed. |
+| viewed | The latest revision has been viewed but not approved. |
+| approved | The latest revision is approved and not stale. |
+| stale | The latest revision was built on an upstream artifact that is no longer the current approved one (§3.6). |
+
+**Moves that launch nothing reset the card's status.** This applies to a backward move, Return to Queue, or re-entering a stage that already has an artifact:
+
+- A non-active status (`plan_ready`, `stopped`, `failed`, `orphaned`) resets to `idle`.
+- `stage_lane_id` is cleared.
+
+Resume and Revise therefore never message the wrong stage's thread (Carbon).
 
 `deriveCardLane()` stays the authoritative lane; the stage column only changes where the card is shown.
 
@@ -113,50 +132,67 @@ The v1 draft's `confirm_drop` column is **dropped**. Confirm behavior is now fix
 | Working | `starting`, `running` | "Designing…" or "Planning…" | no |
 | Agent asked | `needs_you` | "? Agent asked" | yes |
 | Ready for review | `plan_ready`, latest revision not approved | "Spec v2 ready" | yes |
-| Approved, next stage not started | status set to `idle` on Approve only; `card_artifacts.approved_at` set | "✓ Spec v2" | **no** |
+| Idle with a draft | `idle`, stage state unviewed or viewed | "Spec v2 draft" | no |
+| Approved, next stage not started | `idle`, stage state approved | "✓ Spec v2" | **no** |
+| Stale | `idle`, stage state stale | "⚠ Plan v3 stale" | no |
 | Stopped or failed | as today | as today, plus a Resume action | as today |
 
 `deriveAttentionBucket` must stop counting an approved latest revision as Needs-you (Grok, Astra, Fable, Carbon).
 
-**Now view:** below 940px the Auto view switches to Now. Now currently hides running and `needs_you` cards in custom columns; that filter must leave stage-column cards alone (Grok, Carbon).
+**Now view:**
+
+- Below 940px the Auto view switches to Now.
+- Now already lists running and `needs_you` cards at the top. A stage card appears **once**:
+  - in that top group, tagged with its stage, while it needs attention or is running;
+  - otherwise under its stage group (Carbon, Grok).
 
 **Return to Queue:**
 
 - Keeps every artifact row and approval.
-- Re-dropping the card into a stage column shows the existing artifact. It doesn't start a new run until you choose Revise.
+- Behaves as today: it stops a running agent and dismisses a finished one.
+- Re-dropping the card into a stage that already has an artifact shows that artifact and launches nothing (§3.3, rule 6).
 - Artifacts of a deleted stage column stay reviewable from the card's drawer under "Earlier stages". **[call]** (Astra, Grok)
 
 ### 3.3 Dragging, consequences and confirms
 
 `laneDropHint` and `canDropOnLane` already exist; they are refactored into one pure function, `dropConsequence(card, lane)` (Fable). It is keyed off `displayLane`, not `lane` (Carbon). The drag labels and the keyboard menu both use it.
 
-**Confirm policy [call]:**
-
-- **Launches never confirm.** This matches today's Queue → In Progress and existing launch-on-drop columns (Carbon).
-- **Approvals always confirm** with one line, accepted with Enter. Existing columns are unaffected because they never approve (Astra, Carbon).
-
 **Entry rule: optional and forgiving.** The owner asked for "the most flexible but best UX"; this rule is the author's answer, awaiting confirmation.
 
-- **Optional.** Any card can go from Queue to any stage, skip stages, or go straight to In Progress.
-- **The safe path is the one-gesture path.** Moving an approved artifact forward is a single drop.
-- **Skipping is allowed, never silent.** Dropping past an unapproved artifact works. The label names exactly what will be left out, and a one-line confirm follows.
-- **Nothing is trapped.** Backward drags move the card without launching anything, and Return to Queue always works.
-- **Approved work always carries forward.** Unapproved drafts never reach a prompt.
+- **Optional.** Any card can enter any stage, skip stages, or go straight to In Progress.
+- **The safe path is one gesture.** Moving an approved artifact forward is a single drop.
+- **Skipping is allowed, never silent.** Leaving out an existing draft is allowed. The label names what is left out, and a confirm follows.
+- **Nothing is trapped.** Backward moves never launch anything, and Return to Queue always works.
+- **Only current approved work is sent.** Prompts get approved, non-stale artifacts only.
 
-| From → To | Label | On drop |
-|---|---|---|
-| Queue → Design | "Start design · agent, no worktree" | Launch, no confirm. Card stays. |
-| Queue → Plan | "Start planning · no spec" | Launch. Card stays. |
-| Stage, revision N `plan_ready`, viewed → next stage | "Approve spec v2 & start planning" | Confirm, approve N, launch next. |
-| Stage, revision N never viewed → next stage | "Review spec v2 first" | Opens the drawer with the target preselected. |
-| Stage, approved → next stage | "Start planning from spec v2" | Launch, no confirm. |
-| Plan `plan_ready`, viewed → In Progress | "Approve plan v3 & build · creates worktree" | Confirm, approve, build. |
-| Design `plan_ready` or approved → In Progress (skipping Plan) | "Approve spec v2 & build (no plan)" | Confirm, approve, build with the spec. |
-| Card with an unapproved artifact → past it (for example Plan with plan v3 unapproved → In Progress) | "Build without plan v3 · draft is not sent" | Confirm, then launch. Only approved artifacts go into the prompt. |
-| Backward (Plan → Design) | "Move back to Design · no agent" | Moves the card with no launch and keeps all artifacts. Revise in the drawer continues the dialogue. Downstream artifacts go stale once a new spec is approved. |
-| Any card while running or `needs_you` | "Busy" or "Answer the agent first" | Refused. |
-| Blocked card → In Progress | "Blocked by #12" | Refused. |
-| No stage columns, Queue → In Progress | unchanged | One drop, no confirm. |
+**`dropConsequence(card, target)` is an ordered list; the first matching rule wins.** All four members asked for this in round 4.
+
+1. **Target is Queue.** Behaves as today: stops a running agent and dismisses a finished one, keeping every artifact. Label: "Return to Queue · keeps spec v2".
+2. **The card is busy** (`starting`, `running`, `stopping`, `needs_you`). Refused: "Busy" or "Answer the agent first".
+3. **The card has a worktree or an open PR, and the target is a stage.** Refused: "Already building · revise in its T3 thread".
+4. **The card is blocked, and the target would launch something.** Refused: "Blocked by #12". `dispatch` already rejects both plan and build for blocked cards.
+5. **Backward to a stage left of the current one.** Moves the card, launches nothing, and resets its status (§3.2). Labels:
+   - "Move back to Design · shows spec v2"; or
+   - "Move back to Design · no spec yet". The drawer then offers **Start design**.
+6. **Leaving gate.** The card is in stage S, S has an artifact, and the move is forward:
+   - **S unviewed or stale:** opens the drawer with the target preselected. Label: "Review plan v3 first". Nothing launches or is approved.
+   - **S viewed but unapproved:** this drop will approve the latest revision of S. Continue to rule 7; the confirm reads "Approve plan v3 & …".
+   - **S approved:** continue to rule 7.
+7. **Target is a stage T:**
+   - **T has an artifact:** moves the card and launches nothing. Label: "Move to Plan · shows plan v3", or "· plan v3 stale".
+   - **T is empty:** launches T with every approved upstream artifact. Labels: "Start planning · uses spec v2 · agent, no worktree", or "Start planning · no spec · agent, no worktree".
+8. **Target is In Progress or a build-on-drop column:** builds. The label lists what is sent and what isn't:
+   - "Build with spec v2, plan v3 · creates worktree"
+   - "Build with spec v2 · skips Plan"
+   - "Build with spec v2 · plan v4 draft not sent"
+   - "Build with spec v2 · plan v3 stale, not sent"
+
+**Rules for every drop:**
+
+- **Skips are counted only over stages strictly between the card and the target** (Grok, Carbon). The stage the card is leaving always goes through rule 6, so a drop can never both approve and discard the same draft.
+- **A drop confirms only if** it approves something (rule 6) or leaves out an existing draft or stale artifact (rule 8). Every other launch is one drop with no confirm, as today.
+- **Existing launch-on-drop columns and boards without stage columns are unchanged.** Their cards have no artifacts, so rule 8 never confirms for them (K2).
+- **Explicit buttons don't confirm.** The drawer's Approve buttons are already deliberate (Fable).
 
 The labels say "agent, no worktree", not "read-only". Stage threads run in the project root under the default runtime mode, so the "no file writes" rule is only prompt text (Carbon).
 
@@ -168,7 +204,7 @@ The labels say "agent, no worktree", not "read-only". Stage threads run in the p
 - the legacy Approve & Build button
 - custom build-on-drop columns
 
-For a card in a stage chain, Build uses the stage artifacts, never the legacy `plan_markdown` slot.
+For a card in a stage chain, Build uses the stage artifacts, never the legacy `plan_markdown` slot. Every path sends exactly what rule 8's label says.
 
 **Keyboard:** `m` on a focused card opens a new "Move to…" menu. It lists every lane with its `dropConsequence` label. Arrow keys choose and Enter runs, including any confirm. The board has no keyboard move today, so this is new work (§9).
 
@@ -190,7 +226,10 @@ The existing **detail drawer, widened**, is the review surface. All four members
   - "T3 thread ↗".
 - **Body:** the rendered markdown. Issue body and summary are collapsed below it.
 - **Sticky footer:**
-  - **Approve & start {next}**: `Cmd/Ctrl+Enter` when the feedback box is *not* focused. On the last stage it reads "Approve & build".
+  - **Approve & start {next}**: `Cmd/Ctrl+Enter` when the feedback box is *not* focused.
+    - "next" is the next stage column to the right, or Build.
+    - When rule 6 opened the drawer, it names the target the user dropped on instead ("Approve & build").
+  - In a stage with no artifact, the footer shows only **Start {stage}** and Return to Queue.
   - **Approve only**: `Shift+Enter`.
   - **Revise** (`r`) focuses the feedback box. `Cmd/Ctrl+Enter` inside the box sends the Revise.
   - **Return to Queue**.
@@ -217,7 +256,9 @@ The existing **detail drawer, widened**, is the review surface. All four members
 **Explicit final signal (Astra):**
 
 - Only a `plan_ready` report creates an approvable artifact.
-- An agent that stops in prose leaves the card `stopped` with **Resume**. Resume keeps the placement and repeats the `board_report_status` contract.
+- An agent that stops in prose leaves the card `stopped` with **Resume**.
+  - Resume keeps the placement and repeats the `board_report_status` contract.
+  - If the thread is gone, it falls back to a fresh stage run (Astra).
 - Thread prose is **never** captured as a spec. Grok and Astra overruled v1's fallback.
 
 **Revise is a new `claimReviseStep`.** All four members found that v1's "reuse the resume path" can't work:
@@ -229,11 +270,12 @@ The existing **detail drawer, widened**, is the review surface. All four members
 
 `claimReviseStep(cardId, artifactId, expectedRevision)`:
 
-1. Accepts `plan_ready` and approved `idle`.
+1. Accepts any non-busy status where that stage has an artifact: `plan_ready`, `idle`, `stopped`, `failed` or `orphaned`.
 2. Keeps the placement.
 3. Binds to **`card_artifacts.thread_id` of that artifact**, so revising a spec messages the Design thread, not the Plan thread.
 4. Mints a new step token.
-5. Sends a prompt that restates plan mode, the stage preset and the `plan_ready` + `planMarkdown` contract, followed by your feedback.
+5. Sends a prompt that restates plan mode, the stage preset and the `plan_ready` + `planMarkdown` contract. It then gives the **current approved upstream artifacts** and your feedback.
+6. Records the upstream artifact IDs captured at claim time as the new revision's `upstream_artifact_id` (Astra).
 
 If the thread is missing, or T3 reports `not_found`, it falls back to a fresh `dispatch("plan")` seeded with the current artifact and your feedback. Budget: about 1 day (Fable).
 
@@ -257,7 +299,8 @@ card_artifacts(
 
 - Launching a stage or Build injects every approved upstream artifact in its lineage as `### Approved Spec (v2)` and `### Approved Plan (v3)`.
 - **Stale** is computed when read, not stored: an artifact is stale if its `upstream_artifact_id` is not the latest approved revision of its predecessor.
-- If a spec is re-approved while Plan is running, the plan that arrives is shown as stale ("built on spec v2; spec is now v3") and can't be approved until it is revised.
+- If a spec is re-approved while Plan is running, the plan that arrives is shown as stale ("built on spec v2; spec is now v3"). It can't be approved until it is revised.
+- A stale artifact keeps its `approved_at`, but it is **never sent**: rule 6 sends it to review, and rule 8 lists it as "stale, not sent" (Astra, Carbon).
 
 **Storage:**
 
@@ -360,18 +403,19 @@ Artifacts live in SQLite on each machine in v1. Team visibility comes from opt-i
 |---|---|---|
 | 1 | `stage_kind=plan` sticky column and preset, claim-time placement, `card_artifacts` + `viewed_at`, drawer review, Approve only, attention fix, `claimReviseStep`, `dropConsequence` refactor, confirm policy, Now filter fix, grid widths | 6 |
 | 1b | `m` "Move to…" menu | 1 |
-| 2 | Design preset, chaining + stale, Q&A reply in drawer, transition resolver for every launch path, skip/backward drops | 4 |
+| 2 | Design preset, chaining + stale, Q&A reply in drawer, transition resolver for every launch path, ordered drop rules incl. skip/backward | 4.5 |
 | 3 | Opt-in repo files at Build | 1.5 |
-| | **Total** | **12.5** |
+| | **Total** | **13** |
 
-This is above the 1–2 week target. The owner chose to ship all phases as one release. **owner**
+This is above the 1–2 week target. The owner chose to ship all phases as one release. **owner** Round 4's ordered drop rules added about half a day.
 
 **Kill tests:**
 
 - **K1, chaining (Grok, Astra), in CI:**
   1. A scripted card goes through 3 Design replies, then spec vN is approved and the card is dropped on Plan. The plan prompt must contain spec vN verbatim.
   2. Plan vM is approved and the card is dropped on In Progress. The build prompt must contain spec vN and plan vM.
-  3. Re-approving the spec must make a Build drop refuse.
+  3. Re-approving the spec makes plan vM stale. A Build drop from Plan must then open plan review, and a Build drop that skips Plan must not send plan vM.
+  4. A table-driven test of `dropConsequence` covers every rule. No (state, target) pair may match two outcomes.
 - **K2, zero change (Fable, Astra):**
   - On a board with no stage columns, every existing drop produces the same server calls and lane results as before, and Queue → In Progress is one drop with no confirm.
   - Existing launch-on-drop columns behave identically.
@@ -411,7 +455,7 @@ This is above the 1–2 week target. The owner chose to ship all phases as one r
 **Owner decisions after round 3:**
 
 - **O1, strictness:** the owner asked for "the most flexible but best UX". The author's answer is "optional and forgiving" (§3.3). It is awaiting owner confirmation.
-- **O2, release:** all phases ship in one release, about 12.5 days. **owner**
+- **O2, release:** all phases ship in one release, about 13 days. **owner**
 - **O3, discoverability:** the presets live in the column menu, plus a dismissible one-line hint on the board and a README section. The default board is otherwise unchanged. **owner**
 - **O4, main-checkout safety:** prompt only, with no git-status guard. **owner**
 
