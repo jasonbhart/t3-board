@@ -169,3 +169,54 @@ describe("stage columns schema", () => {
     }
   });
 });
+
+describe("RuntimeStore artifacts", () => {
+  const base = {
+    scope: SCOPE,
+    cardId: "I_1",
+    laneId: "custom:plan" as const,
+    stageKind: "plan" as const,
+    markdown: "# plan",
+    source: "agent" as const,
+    feedback: null,
+    threadId: null,
+    threadUrl: null,
+    upstreamArtifactId: null,
+  };
+
+  it("increments revisions per card and lane", () => {
+    const store = new RuntimeStore(":memory:");
+    const a = store.insertArtifact(base);
+    const b = store.insertArtifact(base);
+    const other = store.insertArtifact({ ...base, laneId: "custom:design", stageKind: "design" });
+    assert.deepEqual([a.revision, b.revision, other.revision], [1, 2, 1]);
+    assert.equal(store.listArtifacts("I_1").length, 3);
+    assert.equal(store.listArtifactsForScope(SCOPE).get("I_1")?.length, 3);
+    assert.equal(store.getArtifact(b.id)?.revision, 2);
+    store.close();
+  });
+
+  it("only approves the latest revision with a matching expected revision", () => {
+    const store = new RuntimeStore(":memory:");
+    const a = store.insertArtifact(base);
+    const b = store.insertArtifact(base);
+    assert.throws(() => store.setArtifactApproved(a.id, 1), /latest/);
+    assert.throws(() => store.setArtifactApproved(b.id, 1), /expected v1/);
+    const approved = store.setArtifactApproved(b.id, 2);
+    assert.notEqual(approved.approvedAt, null);
+    store.close();
+  });
+
+  it("keeps the first viewed_at on repeated views", async () => {
+    const store = new RuntimeStore(":memory:");
+    const a = store.insertArtifact(base);
+    assert.equal(store.markArtifactViewed(a.id), true);
+    const first = store.getArtifact(a.id)?.viewedAt;
+    assert.notEqual(first, null);
+    await new Promise((r) => setTimeout(r, 5));
+    store.markArtifactViewed(a.id);
+    assert.equal(store.getArtifact(a.id)?.viewedAt, first);
+    assert.equal(store.markArtifactViewed("missing"), false);
+    store.close();
+  });
+});

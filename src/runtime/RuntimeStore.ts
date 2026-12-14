@@ -3,6 +3,8 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  ArtifactSource,
+  CardArtifact,
   CardExecution,
   CustomLaneAnchor,
   CustomLaneDropAction,
@@ -66,6 +68,44 @@ interface CustomLaneRow {
 
 function isStageKind(value: unknown): value is StageKind {
   return value === "design" || value === "plan";
+}
+
+interface ArtifactRow {
+  id: string;
+  scope: string;
+  card_id: string;
+  lane_id: string;
+  stage_kind: string;
+  revision: number;
+  markdown: string;
+  source: string;
+  feedback: string | null;
+  thread_id: string | null;
+  thread_url: string | null;
+  upstream_artifact_id: string | null;
+  viewed_at: string | null;
+  approved_at: string | null;
+  created_at: string;
+}
+
+function mapArtifactRow(r: ArtifactRow): CardArtifact {
+  return {
+    id: r.id,
+    scope: r.scope,
+    cardId: r.card_id,
+    laneId: r.lane_id as CustomLaneId,
+    stageKind: r.stage_kind as StageKind,
+    revision: Number(r.revision),
+    markdown: r.markdown,
+    source: r.source as ArtifactSource,
+    feedback: r.feedback,
+    threadId: r.thread_id,
+    threadUrl: r.thread_url,
+    upstreamArtifactId: r.upstream_artifact_id,
+    viewedAt: r.viewed_at,
+    approvedAt: r.approved_at,
+    createdAt: r.created_at,
+  };
 }
 
 function mapCustomLaneRow(r: CustomLaneRow): CustomLaneRecord {
@@ -1595,6 +1635,109 @@ export class RuntimeStore {
       this.db.exec("ROLLBACK");
       throw err;
     }
+  }
+
+  insertArtifact(
+    input: Omit<CardArtifact, "id" | "revision" | "createdAt" | "viewedAt" | "approvedAt">,
+  ): CardArtifact {
+    const id = `art_${randomUUID().slice(0, 12)}`;
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare(`SELECT COALESCE(MAX(revision), 0) AS rev FROM card_artifacts WHERE card_id = ? AND lane_id = ?`)
+        .get(input.cardId, input.laneId) as { rev: number };
+      const revision = Number(row.rev) + 1;
+      this.db
+        .prepare(
+          `INSERT INTO card_artifacts (id, scope, card_id, lane_id, stage_kind, revision, markdown, source,
+             feedback, thread_id, thread_url, upstream_artifact_id, viewed_at, approved_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+        )
+        .run(
+          id,
+          input.scope,
+          input.cardId,
+          input.laneId,
+          input.stageKind,
+          revision,
+          input.markdown,
+          input.source,
+          input.feedback,
+          input.threadId,
+          input.threadUrl,
+          input.upstreamArtifactId,
+          now,
+        );
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return this.getArtifact(id)!;
+  }
+
+  listArtifacts(cardId: string): readonly CardArtifact[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM card_artifacts WHERE card_id = ? ORDER BY lane_id, revision`)
+      .all(cardId) as unknown as ArtifactRow[];
+    return rows.map(mapArtifactRow);
+  }
+
+  /** All artifacts in a scope grouped by card id, in one query (for the board view). */
+  listArtifactsForScope(scope: string): ReadonlyMap<string, readonly CardArtifact[]> {
+    const rows = this.db
+      .prepare(`SELECT * FROM card_artifacts WHERE scope = ? ORDER BY card_id, lane_id, revision`)
+      .all(scope) as unknown as ArtifactRow[];
+    const out = new Map<string, CardArtifact[]>();
+    for (const r of rows) {
+      const list = out.get(r.card_id) ?? [];
+      list.push(mapArtifactRow(r));
+      out.set(r.card_id, list);
+    }
+    return out;
+  }
+
+  getArtifact(id: string): CardArtifact | null {
+    const row = this.db.prepare(`SELECT * FROM card_artifacts WHERE id = ?`).get(id) as unknown as
+      | ArtifactRow
+      | undefined;
+    return row ? mapArtifactRow(row) : null;
+  }
+
+  /** Idempotent: keeps the first `viewed_at`. Returns whether the artifact exists. */
+  markArtifactViewed(id: string): boolean {
+    const res = this.db
+      .prepare(`UPDATE card_artifacts SET viewed_at = COALESCE(viewed_at, ?) WHERE id = ?`)
+      .run(new Date().toISOString(), id);
+    return Number(res.changes) > 0;
+  }
+
+  setArtifactApproved(id: string, expectedRevision: number): CardArtifact {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db.prepare(`SELECT * FROM card_artifacts WHERE id = ?`).get(id) as unknown as
+        | ArtifactRow
+        | undefined;
+      if (!row) throw new Error(`Artifact ${id} not found.`);
+      const maxRow = this.db
+        .prepare(`SELECT MAX(revision) AS rev FROM card_artifacts WHERE card_id = ? AND lane_id = ?`)
+        .get(row.card_id, row.lane_id) as { rev: number };
+      if (Number(maxRow.rev) !== row.revision) {
+        throw new Error("Only the latest revision of a stage can be approved.");
+      }
+      if (row.revision !== expectedRevision) {
+        throw new Error(`Artifact revision changed (expected v${expectedRevision}, found v${row.revision}).`);
+      }
+      this.db
+        .prepare(`UPDATE card_artifacts SET approved_at = COALESCE(approved_at, ?) WHERE id = ?`)
+        .run(new Date().toISOString(), id);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return this.getArtifact(id)!;
   }
 
   private appendEventInTx(cardId: string, kind: ExecutionEvent["kind"], summary: string): void {
