@@ -168,6 +168,8 @@ The badge follows the stage state, so a stale or approved `plan_ready` card neve
 
 **`dropConsequence(card, target)` is an ordered list; the first matching rule wins.** All four members asked for this in round 4.
 
+**Evaluation order: 0, 1, 3, 2, 4, 5, 6, 7, 8.** Rules 1 and 3 are checked before rule 2, so a running card can still drop on In Review as it does today. Checking rule 2 first would break K2. Outcomes for stage, In Progress and build targets are the same either way. (Amended after the plan review, council round 6, 4/4.)
+
 0. **Target is the card's own column.** Reorders only; nothing else happens (Fable, Carbon).
 1. **Target is Queue.** Behaves as today: stops a running agent and dismisses a finished one, keeping every artifact. Label: "Return to Queue · keeps spec v2".
 2. **The card is busy** (`starting`, `running`, `stopping`, `needs_you`, `orphaned`). Refused with one of these labels:
@@ -475,6 +477,10 @@ This is above the 1–2 week target. The owner chose to ship all phases as one r
 - **O2, release:** all phases ship in one release, about 13 days. **owner**
 - **O3, discoverability:** the presets live in the column menu, plus a dismissible one-line hint on the board and a README section. The default board is otherwise unchanged. **owner**
 - **O4, main-checkout safety:** prompt only, with no git-status guard. **owner**
+
+**Amendment after the plan review (council round 6, 4/4):**
+
+- **A1:** rules evaluate in the order 0, 1, 3, 2, 4–8 (§3.3), to keep K2.
 
 ## 12. Left to the builder
 
