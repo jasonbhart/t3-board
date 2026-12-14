@@ -344,7 +344,10 @@ export class MissionControl {
 
     if (laneId === null) {
       this.runtime.setCardPlacement(this.tracker.scope, issue.id, null);
-      this.runtime.resetAfterMove(issue.id);
+      // Only stage executions are re-based; boards without stage columns keep today's behavior.
+      if (this.runtime.getExecution(issue.id).stageLaneId !== null) {
+        this.runtime.resetAfterMove(issue.id);
+      }
       this.emit(`Returned ${issue.key} to default column`, issue.id);
       return { card: this.toCardView(issue) };
     }

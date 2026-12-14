@@ -742,6 +742,26 @@ describe("stage columns display", () => {
     }
   });
 
+  it("keeps a stopped card stopped when returned to Queue from a plain column (K2)", async () => {
+    const ctx = setup();
+    try {
+      const plain = ctx.control.createCustomLane({ label: "Plain" });
+      const issue = await ctx.tracker.createIssue({ title: "T", body: "" });
+      await ctx.control.dispatch(issue.id, "build");
+      await ctx.control.stop(issue.id);
+      const before = (await ctx.control.getCard(issue.id))!;
+      assert.equal(before.execution.status, "stopped");
+      await ctx.control.placeCardInCustomLane(issue.id, plain.id);
+      await ctx.control.placeCardInCustomLane(issue.id, null);
+      const after = (await ctx.control.getCard(issue.id))!;
+      assert.equal(after.execution.status, "stopped");
+      assert.ok(after.execution.summary);
+      assert.equal(after.execution.summary, before.execution.summary);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
   it("shows a card with a merged closing PR in Done even when placed in a stage", async () => {
     const ctx = setup();
     try {
