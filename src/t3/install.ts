@@ -18,6 +18,7 @@ export async function installT3BoardIntoProjects(
     readonly port: number;
     readonly hubToken: string;
     readonly includeNonGitHub?: boolean;
+    readonly platform?: NodeJS.Platform;
   },
 ): Promise<InstallIntoT3Result> {
   if (!bridge.listProjects || !bridge.upsertProjectScript) {
@@ -47,9 +48,11 @@ export async function installT3BoardIntoProjects(
     }
 
     const scope = ghScope ?? "demo/t3-board";
-    const command = ghScope
+    const openCommand = ghScope
       ? `node "${options.cliEntryPath}" open --tracker auto --project-dir "${proj.workspaceRoot}" --port ${options.port}`
       : `node "${options.cliEntryPath}" open --tracker memory --port ${options.port}`;
+    const exitSuffix = closeTerminalOnSuccess(options.platform ?? process.platform);
+    const command = openCommand + exitSuffix;
 
     const script: T3ProjectScript = {
       id: "t3-board",
@@ -57,6 +60,10 @@ export async function installT3BoardIntoProjects(
       command,
       icon: "play",
       runOnWorktreeCreate: false,
+      // Makes T3 Code start a fresh terminal instead of typing into one of the user's idle
+      // shells, which `&& exit` would otherwise close. Only paired with the exit: without it,
+      // every click would leave another terminal behind.
+      ...(exitSuffix ? { stopOnSettle: true } : {}),
       previewUrl: `http://127.0.0.1:${options.port}/auth?token=${encodeURIComponent(options.hubToken)}&project=${encodeURIComponent(scope)}`,
       autoOpenPreview: true,
     };
@@ -66,6 +73,18 @@ export async function installT3BoardIntoProjects(
   }
 
   return { updated, skipped };
+}
+
+/**
+ * T3 Code forces its terminal drawer open whenever a project script runs, and the script
+ * config has no switch to stop that. `open` returns within a second or two (it attaches to the
+ * hub, or starts it detached), so on success we exit the shell: T3 Code then closes that
+ * terminal, and the drawer too when it was the only one. On failure the shell stays up so the
+ * error remains readable. Windows is left alone: Windows PowerShell 5.1 can't parse `&&`.
+ * The script also sets `stopOnSettle`, so T3 Code runs it in a fresh terminal of its own.
+ */
+export function closeTerminalOnSuccess(platform: NodeJS.Platform): string {
+  return platform === "win32" ? "" : " && exit";
 }
 
 /** Remove the `t3-board` script from every T3 Code project (leaving all other scripts intact). */
