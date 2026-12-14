@@ -803,10 +803,12 @@ export class MissionControl {
     }
 
     // Capture any custom column instruction BEFORE claimStep atomically clears placement!
+    // R7: a placement fallback that is a stage lane is not a source; its instruction is for the stage run only.
+    const placedLaneId = this.runtime.getCardPlacement(this.tracker.scope, issue.id);
     const effectiveSourceLaneId =
       options?.sourceLaneId ??
       stageLane?.id ??
-      this.runtime.getCardPlacement(this.tracker.scope, issue.id);
+      (placedLaneId !== null && !stageIds.has(placedLaneId) ? placedLaneId : null);
     const sourceCustomLane = effectiveSourceLaneId
       ? this.runtime.getCustomLane(this.tracker.scope, effectiveSourceLaneId)
       : null;

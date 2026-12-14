@@ -1341,6 +1341,118 @@ describe("stage move resolver (moveCard)", () => {
     }
   });
 
+  it("throws ConfirmRequiredError when the recompute after the awaits finds a different kind (C10)", async () => {
+    const ctx = setup();
+    try {
+      const { ConfirmRequiredError } = await import("../src/runtime/MissionControl.ts");
+      const issue = await ctx.tracker.createIssue({ title: "C10", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, ctx.plan.id);
+      const plan1 = addArtifact(ctx, issue.id, ctx.plan, "PLAN 1", { view: true });
+      const original = ctx.tracker.verifyDependencies.bind(ctx.tracker);
+      ctx.tracker.verifyDependencies = async (cardId: string) => {
+        addArtifact(ctx, issue.id, ctx.plan, "PLAN 2");
+        return original(cardId);
+      };
+
+      await assert.rejects(
+        () => ctx.control.moveCard(issue.id, "in_progress", { confirmed: true }),
+        (err: unknown) => {
+          assert.ok(err instanceof ConfirmRequiredError);
+          assert.equal(err.consequence.kind, "review");
+          return true;
+        },
+      );
+      assert.equal(ctx.runtime.getArtifact(plan1.id)!.approvedAt, null);
+      assert.equal(ctx.worktrees.provisioned.length, 0);
+      assert.equal(ctx.bridge.launchedThreads.length, 0);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("throws ConfirmRequiredError when only send changes after the awaits, with the same kind and label (C10)", async () => {
+    const ctx = setup(null);
+    try {
+      const { ConfirmRequiredError } = await import("../src/runtime/MissionControl.ts");
+      const stage = (label: string, stageKind: "design" | "plan") =>
+        ctx.control.createCustomLane({ label, anchor: "after_queue", onDrop: "plan", stageKind });
+      const designA = stage("Design A", "design");
+      const designB = stage("Design B", "design");
+      const plan = stage("Plan", "plan");
+      const issue = await ctx.tracker.createIssue({ title: "Send", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, designB.id);
+      const specB = addArtifact(ctx, issue.id, designB, "SPEC B", { view: true });
+
+      const before = (await ctx.control.getCard(issue.id))!.drops[plan.id]!;
+      assert.equal(before.kind, "launch_stage");
+
+      // The approved spec in Design A is unlinked: it changes send.notSent but not the launch label.
+      const original = ctx.tracker.getIssue.bind(ctx.tracker);
+      let calls = 0;
+      ctx.tracker.getIssue = async (id: string) => {
+        calls += 1;
+        if (calls === 2) addArtifact(ctx, issue.id, designA, "SPEC A", { approve: true });
+        return original(id);
+      };
+
+      await assert.rejects(
+        () => ctx.control.moveCard(issue.id, plan.id, { confirmed: true }),
+        (err: unknown) => {
+          assert.ok(err instanceof ConfirmRequiredError);
+          assert.equal(err.consequence.kind, "launch_stage");
+          assert.equal(err.consequence.kind === "launch_stage" && err.consequence.label, before.label);
+          assert.equal(err.consequence.kind === "launch_stage" && err.consequence.send.notSent.length, 1);
+          return true;
+        },
+      );
+      assert.equal(ctx.runtime.getArtifact(specB.id)!.approvedAt, null);
+      assert.equal(ctx.bridge.launchedThreads.length, 0);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("does not send a stage column's instruction to a build launched from that stage (R7)", async () => {
+    const ctx = setup();
+    try {
+      ctx.control.updateCustomLane(ctx.plan.id, { instruction: "STAGE-ONLY-INSTRUCTION" });
+      const issue = await ctx.tracker.createIssue({ title: "R7", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, ctx.plan.id);
+      addArtifact(ctx, issue.id, ctx.plan, "PLAN", { view: true });
+
+      const res = await ctx.control.moveCard(issue.id, "in_progress", { confirmed: true });
+      assert.equal(res.consequence.kind, "build");
+      const prompt = ctx.bridge.launchedThreads.at(-1)!.prompt;
+      assert.ok(prompt.includes("PLAN"));
+      assert.ok(!prompt.includes("STAGE-ONLY-INSTRUCTION"));
+      assert.ok(!prompt.includes('From column "Plan"'));
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("still sends a build column's instruction for an explicit build-column drop (R7)", async () => {
+    const ctx = setup();
+    try {
+      const ship = ctx.control.createCustomLane({
+        label: "Ship",
+        anchor: "before_done",
+        onDrop: "build",
+        instruction: "SHIP-INSTRUCTION",
+      });
+      const issue = await ctx.tracker.createIssue({ title: "Ship", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, ctx.plan.id);
+      addArtifact(ctx, issue.id, ctx.plan, "PLAN", { view: true });
+
+      await ctx.control.moveCard(issue.id, ship.id, { confirmed: true });
+      const prompt = ctx.bridge.launchedThreads.at(-1)!.prompt;
+      assert.ok(prompt.includes('From column "Ship"'));
+      assert.ok(prompt.includes("SHIP-INSTRUCTION"));
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
   it("approves the spec and moves without launching (row z)", async () => {
     const ctx = setup();
     try {
