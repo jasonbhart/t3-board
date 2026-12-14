@@ -406,3 +406,111 @@ describe("RuntimeStore stage claims and reports", () => {
     store.close();
   });
 });
+
+describe("RuntimeStore claimReviseStep", () => {
+  function setup() {
+    const store = new RuntimeStore(":memory:");
+    const design = store.createCustomLane(SCOPE, { label: "Design", stageKind: "design" });
+    const plan = store.createCustomLane(SCOPE, { label: "Plan", stageKind: "plan" });
+    const claim = store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan", stageLaneId: design.id });
+    store.attachLaunchedThread("I_1", claim.stepId, "thr_design", "http://t/thr_design");
+    store.recordStepReport({
+      cardId: "I_1", stepId: claim.stepId, rawToken: claim.stepToken, idempotencyKey: "k1",
+      payloadHash: "h", responseJson: "{}", nextStatus: "plan_ready", summary: "spec", planMarkdown: "# spec",
+    });
+    const spec = store.listArtifacts("I_1")[0]!;
+    return { store, design, plan, spec };
+  }
+  const revise = (spec: { id: string }, over: Partial<Parameters<RuntimeStore["claimReviseStep"]>[0]> = {}) => ({
+    scope: SCOPE,
+    cardId: "I_1",
+    artifactId: spec.id,
+    expectedRevision: 1,
+    upstreamArtifactId: null,
+    feedback: "tighten scope",
+    hasWorktreeOrPrOrClosed: false,
+    ...over,
+  });
+
+  it("claims a plan step on the artifact's thread and lane with the revise context", () => {
+    const { store, design, plan, spec } = setup();
+    store.setCardPlacement(SCOPE, "I_1", plan.id);
+    const claimed = store.claimReviseStep(revise(spec, { upstreamArtifactId: "art_up" }));
+    assert.equal(claimed.threadId, "thr_design");
+    assert.equal(claimed.attempt, 2);
+    const ex = store.getExecution("I_1");
+    assert.equal(ex.status, "starting");
+    assert.equal(ex.mode, "plan");
+    assert.equal(ex.activeThreadId, "thr_design");
+    assert.equal(ex.activeThreadUrl, "http://t/thr_design");
+    assert.equal(ex.stageLaneId, design.id);
+    assert.equal(ex.stageKind, "design");
+    assert.equal(ex.stageUpstreamArtifactId, "art_up");
+    assert.equal(ex.stageFeedback, "tighten scope");
+    assert.equal(store.getCardPlacement(SCOPE, "I_1"), design.id);
+    assert.equal(store.verifyStepToken(claimed.stepToken)?.stepId, claimed.stepId);
+
+    store.attachLaunchedThread("I_1", claimed.stepId, claimed.threadId!, null);
+    store.recordStepReport({
+      cardId: "I_1", stepId: claimed.stepId, rawToken: claimed.stepToken, idempotencyKey: "k2",
+      payloadHash: "h", responseJson: "{}", nextStatus: "plan_ready", summary: "v2", planMarkdown: "# spec v2",
+    });
+    const v2 = store.listArtifacts("I_1").find((a) => a.revision === 2)!;
+    assert.equal(v2.feedback, "tighten scope");
+    assert.equal(v2.laneId, design.id);
+    assert.equal(v2.upstreamArtifactId, "art_up");
+    store.close();
+  });
+
+  it("accepts idle, stopped and failed, and returns a null thread for an artifact without one", () => {
+    const { store, design } = setup();
+    const imported = store.insertArtifact({
+      scope: SCOPE, cardId: "I_1", laneId: design.id, stageKind: "design", markdown: "# imp",
+      source: "agent", feedback: null, threadId: null, threadUrl: null, upstreamArtifactId: null,
+    });
+    store.resetAfterMove("I_1");
+    assert.equal(store.getExecution("I_1").status, "idle");
+    const c1 = store.claimReviseStep(revise(imported, { expectedRevision: 2 }));
+    assert.equal(c1.threadId, null);
+    assert.equal(store.getExecution("I_1").activeThreadId, null);
+    store.markLaunchFailed("I_1", c1.stepId, "boom");
+    const c2 = store.claimReviseStep(revise(imported, { expectedRevision: 2 }));
+    store.attachLaunchedThread("I_1", c2.stepId, "thr_x", null);
+    store.beginStop(SCOPE, "I_1");
+    store.finishStop("I_1", c2.stepId, "stopped", "Stopped");
+    store.claimReviseStep(revise(imported, { expectedRevision: 2 }));
+    assert.equal(store.getExecution("I_1").status, "starting");
+    store.close();
+  });
+
+  it("refuses active, needs_you and orphaned steps, worktree/PR/closed cards, and changed revisions", () => {
+    const { store, design, spec } = setup();
+    const before = store.getExecution("I_1");
+    assert.throws(() => store.claimReviseStep(revise(spec, { hasWorktreeOrPrOrClosed: true })));
+    assert.throws(() => store.claimReviseStep(revise(spec, { expectedRevision: 2 })), /revision changed/);
+    store.insertArtifact({
+      scope: SCOPE, cardId: "I_1", laneId: design.id, stageKind: "design", markdown: "# v2",
+      source: "agent", feedback: null, threadId: null, threadUrl: null, upstreamArtifactId: null,
+    });
+    assert.throws(() => store.claimReviseStep(revise(spec)), /revision changed/);
+    const after = store.getExecution("I_1");
+    assert.equal(after.status, before.status);
+    assert.equal(after.attempt, before.attempt);
+    assert.equal(after.stageFeedback, null);
+
+    const v2 = store.listArtifacts("I_1").find((a) => a.revision === 2)!;
+    const running = store.claimReviseStep(revise(v2, { expectedRevision: 2 }));
+    assert.throws(() => store.claimReviseStep(revise(v2, { expectedRevision: 2 })), /active step/);
+    store.attachLaunchedThread("I_1", running.stepId, "thr_design", null);
+    store.recordStepReport({
+      cardId: "I_1", stepId: running.stepId, rawToken: running.stepToken, idempotencyKey: "q",
+      payloadHash: "h", responseJson: "{}", nextStatus: "needs_you", summary: "question?",
+    });
+    assert.throws(() => store.claimReviseStep(revise(v2, { expectedRevision: 2 })));
+    store.beginStop(SCOPE, "I_1");
+    store.finishStop("I_1", running.stepId, "orphaned", "orphan");
+    assert.throws(() => store.claimReviseStep(revise(v2, { expectedRevision: 2 })), /orphaned/);
+    assert.equal(store.getExecution("I_1").status, "orphaned");
+    store.close();
+  });
+});

@@ -1127,6 +1127,121 @@ export class RuntimeStore {
   }
 
   /**
+   * Revise (spec §3.5): claim a `plan` step that continues the artifact's own thread in its stage lane.
+   * Accepts `plan_ready`, `idle`, `stopped` or `failed` only, never a card with a worktree, an open PR
+   * or in Done (C11), and only for the lane's latest revision at `expectedRevision`.
+   */
+  claimReviseStep(input: {
+    readonly scope: string;
+    readonly cardId: string;
+    readonly cardLabel?: string;
+    readonly artifactId: string;
+    readonly expectedRevision: number;
+    readonly upstreamArtifactId: string | null;
+    readonly feedback: string;
+    readonly hasWorktreeOrPrOrClosed: boolean;
+  }): ClaimedStep & { readonly threadId: string | null } {
+    const now = new Date().toISOString();
+    const stepId = `step_${randomUUID().slice(0, 12)}`;
+    const stepToken = randomBytes(24).toString("base64url");
+    const tokenHash = sha256Hex(stepToken);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const label = input.cardLabel ?? input.cardId;
+      const existing = this.db
+        .prepare(`SELECT status, attempt FROM card_execution WHERE card_id = ?`)
+        .get(input.cardId) as { status?: string; attempt?: number } | undefined;
+      const curStatus = existing?.status ?? "idle";
+      if (curStatus === "orphaned") {
+        throw new Error(`${label} has an unconfirmed orphaned thread. Confirm stop before revising.`);
+      }
+      if (curStatus === "starting" || curStatus === "running" || curStatus === "stopping") {
+        throw new Error(`${label} already has an active step (${curStatus}).`);
+      }
+      if (curStatus !== "plan_ready" && curStatus !== "idle" && curStatus !== "stopped" && curStatus !== "failed") {
+        throw new Error(`Cannot revise ${label} while it is ${curStatus}.`);
+      }
+      if (input.hasWorktreeOrPrOrClosed) {
+        throw new Error(`Cannot revise ${label}: it already has a worktree, an open PR or is closed.`);
+      }
+
+      const row = this.db.prepare(`SELECT * FROM card_artifacts WHERE id = ?`).get(input.artifactId) as unknown as
+        | ArtifactRow
+        | undefined;
+      if (!row || row.card_id !== input.cardId) throw new Error(`Artifact ${input.artifactId} not found.`);
+      const maxRow = this.db
+        .prepare(`SELECT MAX(revision) AS rev FROM card_artifacts WHERE card_id = ? AND lane_id = ?`)
+        .get(row.card_id, row.lane_id) as { rev: number };
+      if (Number(maxRow.rev) !== row.revision || row.revision !== input.expectedRevision) {
+        throw new Error(
+          `Artifact revision changed (expected v${input.expectedRevision}, latest is v${Number(maxRow.rev)}).`,
+        );
+      }
+      const stageLane = this.getCustomLane(input.scope, row.lane_id);
+      if (!stageLane || !stageLane.stageKind) {
+        throw new Error(`Stage column not found: ${row.lane_id}`);
+      }
+
+      const nextAttempt = Number(existing?.attempt ?? 0) + 1;
+      this.db
+        .prepare(
+          `INSERT INTO card_execution (
+            card_id, scope, status, mode, step_id, step_token_hash, attempt, summary,
+            active_thread_id, active_thread_url, reported_pr_url, target_pr_id, target_pr_number,
+            started_at, updated_at, stage_lane_id, stage_kind, stage_upstream_artifact_id, stage_feedback
+          ) VALUES (?, ?, 'starting', 'plan', ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(card_id) DO UPDATE SET
+            scope = excluded.scope,
+            status = 'starting',
+            mode = 'plan',
+            step_id = excluded.step_id,
+            step_token_hash = excluded.step_token_hash,
+            attempt = excluded.attempt,
+            summary = excluded.summary,
+            active_thread_id = excluded.active_thread_id,
+            active_thread_url = excluded.active_thread_url,
+            reported_pr_url = NULL,
+            target_pr_id = NULL,
+            target_pr_number = NULL,
+            started_at = excluded.started_at,
+            updated_at = excluded.updated_at,
+            stage_lane_id = excluded.stage_lane_id,
+            stage_kind = excluded.stage_kind,
+            stage_upstream_artifact_id = excluded.stage_upstream_artifact_id,
+            stage_feedback = excluded.stage_feedback`,
+        )
+        .run(
+          input.cardId,
+          input.scope,
+          stepId,
+          tokenHash,
+          nextAttempt,
+          `Revising ${row.stage_kind === "design" ? "spec" : "plan"} v${row.revision} (attempt ${nextAttempt})…`,
+          row.thread_id,
+          row.thread_url,
+          now,
+          now,
+          row.lane_id,
+          stageLane.stageKind,
+          input.upstreamArtifactId,
+          input.feedback,
+        );
+      this.upsertPlacementTx(input.scope, input.cardId, row.lane_id as CustomLaneId);
+      this.appendEventInTx(
+        input.cardId,
+        "dispatched",
+        `Revise ${row.stage_kind === "design" ? "spec" : "plan"} v${row.revision} (attempt #${nextAttempt})`,
+      );
+      this.db.exec("COMMIT");
+      return { stepId, stepToken, attempt: nextAttempt, threadId: row.thread_id };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /**
    * Atomically claim a `stopped` or `failed` card back into `starting` to continue its
    * existing T3 thread (`active_thread_id`, worktree, branch, and target PR are preserved),
    * minting a fresh per-step capability token for the resumed run.

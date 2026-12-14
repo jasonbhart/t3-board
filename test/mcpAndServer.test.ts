@@ -351,6 +351,19 @@ describe("stage move and artifact routes", () => {
 
       const badApprove = await post(`/api/artifacts/${spec.id}/approve`, { expectedRevision: 7 });
       assert.equal(badApprove.status, 409);
+
+      const unknownRevise = await post(`/api/artifacts/art_nope/revise`, { expectedRevision: 1, feedback: "f" });
+      assert.equal(unknownRevise.status, 404);
+      const badRevise = await post(`/api/artifacts/${spec.id}/revise`, { expectedRevision: 1 });
+      assert.equal(badRevise.status, 400);
+      const busyRevise = await post(`/api/artifacts/${spec.id}/revise`, { expectedRevision: 1, feedback: "f" });
+      assert.equal(busyRevise.status, 409);
+      await control.stop(issue.id);
+      const reviseRes = await post(`/api/artifacts/${spec.id}/revise`, { expectedRevision: 1, feedback: "tighten" });
+      assert.equal(reviseRes.status, 200);
+      const revised = (await reviseRes.json()) as { card: { displayLane: string; execution: { stageFeedback: string } } };
+      assert.equal(revised.card.displayLane, design.id);
+      assert.equal(revised.card.execution.stageFeedback, "tighten");
     } finally {
       await server.close();
       runtime.close();

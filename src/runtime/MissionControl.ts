@@ -41,7 +41,7 @@ import type {
 } from "../domain/types.ts";
 import { normalizeFsPath, T3LaunchTimeoutError, type T3Bridge } from "../t3/T3Bridge.ts";
 import type { TrackerAdapter } from "../tracker/TrackerAdapter.ts";
-import { sha256Hex, type RuntimeStore } from "./RuntimeStore.ts";
+import { sha256Hex, type ClaimedStep, type RuntimeStore } from "./RuntimeStore.ts";
 import type { WorktreeProvisioner } from "./WorktreeManager.ts";
 
 export interface BoardEvent {
@@ -552,6 +552,82 @@ export class MissionControl {
     if (opts.launchNext) {
       return (await this.moveCard(issue.id, opts.launchNext, { confirmed: true })).card;
     }
+    return this.toCardView(issue);
+  }
+
+  /**
+   * Revise (spec §3.5): send the user's feedback on a spec or plan back to the thread that wrote it,
+   * with the upstream artifacts the lane would receive today (C3/C4). A lost or missing thread falls
+   * back to a fresh stage launch in the artifact's lane.
+   */
+  async reviseArtifact(
+    cardIdOrKey: string,
+    artifactId: string,
+    expectedRevision: number,
+    feedback: string,
+  ): Promise<BoardCardView> {
+    const trimmed = feedback.trim();
+    if (!trimmed) throw new Error("Revision feedback cannot be empty.");
+    const issue = await this.tracker.getIssue(cardIdOrKey);
+    if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
+    const artifact = this.runtime.getArtifact(artifactId);
+    if (!artifact || artifact.cardId !== issue.id) {
+      throw new Error(`Artifact ${artifactId} not found on ${issue.key}.`);
+    }
+    const ctx = this.boardContext(false);
+    const idx = ctx.stageRefs.findIndex((r) => r.id === artifact.laneId);
+    if (idx < 0) throw new Error(DELETED_STAGE_MESSAGE);
+    const stageLane = ctx.stageRefs[idx]!;
+    const card = this.resolveCard(issue, ctx);
+    const sent = planSend(ctx.stageRefs.slice(0, idx), card.artifacts);
+    const hasWorktreeOrPrOrClosed =
+      card.execution.worktreePath !== null ||
+      issue.pullRequests.some((pr) => pr.state === "open") ||
+      card.systemLane === "done";
+
+    const claimed = this.runtime.claimReviseStep({
+      scope: this.tracker.scope,
+      cardId: issue.id,
+      cardLabel: issue.key,
+      artifactId: artifact.id,
+      expectedRevision,
+      upstreamArtifactId: sent.headId,
+      feedback: trimmed,
+      hasWorktreeOrPrOrClosed,
+    });
+    const label = artifactLabel(artifact.stageKind, artifact.revision);
+    const fallback = async (reason: string): Promise<BoardCardView> => {
+      this.runtime.markLaunchFailed(issue.id, claimed.stepId, reason);
+      const res = await this.dispatch(issue.id, "plan", {
+        stageLaneId: stageLane.id,
+        stageFeedback: trimmed,
+        extraInstruction: revisionRequestLines(artifact, trimmed).join("\n"),
+      });
+      return res.card;
+    };
+
+    if (!claimed.threadId) return fallback(`${label} has no T3 thread; starting a new thread.`);
+    const threadId = claimed.threadId;
+    const outcome = await this.sendToClaimedThread(issue, claimed, threadId, artifact.threadUrl, {
+      verb: "Revise",
+      checkExists: true,
+      message: () =>
+        this.buildPrompt({
+          issue,
+          mode: "plan",
+          stepToken: claimed.stepToken,
+          approvedPlan: null,
+          fixContext: null,
+          sourceCustomLane: this.runtime.getCustomLane(this.tracker.scope, stageLane.id),
+          stageKind: stageLane.stageKind,
+          upstreamArtifacts: sent.send,
+          stageRevision: { current: artifact, feedback: trimmed },
+        }),
+    });
+    if (outcome === "not_found") {
+      return fallback(`T3 thread ${threadId} no longer exists; starting a new thread.`);
+    }
+    this.emit(`Revising ${label} for ${issue.key}`, issue.id);
     return this.toCardView(issue);
   }
 
@@ -1073,6 +1149,8 @@ export class MissionControl {
    * Continue a `stopped` or `failed` card inside its existing T3 Code thread via `message.dispatch`,
    * preserving full conversation context and worktree while minting a fresh step capability token.
    * Falls back to a fresh `dispatch` if the card has no existing thread ID.
+   * A stage step (spec §3.5) restates its stage's report contract, and falls back to a fresh stage
+   * launch in the same lane when T3 Code no longer has the thread.
    */
   async resume(
     cardIdOrKey: string,
@@ -1082,7 +1160,25 @@ export class MissionControl {
     if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
     const exec = this.runtime.getExecution(issue.id);
 
+    let stageLane: StageLaneRef | null = null;
+    if (exec.stageLaneId) {
+      const refs = stageLaneRefs(buildOrderedBoardLanes(this.runtime.listCustomLanes(this.tracker.scope)));
+      stageLane = refs.find((r) => r.id === exec.stageLaneId) ?? null;
+      if (!stageLane) throw new Error(DELETED_STAGE_MESSAGE);
+    }
+    const stageFallback = (lane: StageLaneRef, cardId: string) => {
+      const extra = [options?.extraInstruction?.trim(), stageFeedbackInstruction(exec.stageFeedback)]
+        .filter(Boolean)
+        .join("\n\n");
+      return this.dispatch(cardId, "plan", {
+        stageLaneId: lane.id,
+        ...(exec.stageFeedback ? { stageFeedback: exec.stageFeedback } : {}),
+        ...(extra ? { extraInstruction: extra } : {}),
+      });
+    };
+
     if (!exec.activeThreadId) {
+      if (stageLane) return stageFallback(stageLane, issue.id);
       return this.dispatch(issue.id, exec.mode ?? "build", {
         extraInstruction: options?.extraInstruction,
         forceIgnoreDependencies: options?.forceIgnoreDependencies,
@@ -1114,6 +1210,7 @@ export class MissionControl {
         );
       }
     }
+    const resumedIssue = issue;
 
     const parkedLaneId = this.runtime.getCardPlacement(this.tracker.scope, issue.id);
     const parkedCustomLane = parkedLaneId
@@ -1126,61 +1223,95 @@ export class MissionControl {
       cardLabel: issue.key,
     });
 
-    try {
-      const transitionBlock = this.resolveTransitionInstructionBlock({
-        issue,
-        transitionKey: "resume",
-        sourceCustomLane: parkedCustomLane,
-        branchName: exec.branchName,
-      });
-      const promptLines = [
-        options?.extraInstruction?.trim()
-          ? `Continue working on **${issue.key}** with this instruction:\n\n${options.extraInstruction.trim()}`
-          : `Continue working on **${issue.key}** from where you left off.`,
-        ...(transitionBlock ? ["", "### Transition Instructions", transitionBlock] : []),
-        "",
-        `When done or blocked, call \`board_report_status\` with your updated \`stepToken: "${claimed.stepToken}"\`.`,
-      ];
-
-      await this.bridge.sendThreadMessage({
-        threadId: claimed.threadId,
-        message: promptLines.join("\n"),
-      });
-
-      const attached = this.runtime.attachLaunchedThread(
+    const outcome = await this.sendToClaimedThread(issue, claimed, claimed.threadId, claimed.threadUrl, {
+      verb: "Resume",
+      checkExists: stageLane !== null,
+      message: () => {
+        const transitionBlock = this.resolveTransitionInstructionBlock({
+          issue: resumedIssue,
+          transitionKey: "resume",
+          sourceCustomLane: parkedCustomLane,
+          branchName: exec.branchName,
+        });
+        const reporting = stageLane
+          ? [
+              "### Reporting Back to T3 Board",
+              ...stagePresetLines(stageLane.stageKind, claimed.stepToken),
+              `- If you already finished the ${stageLane.stageKind === "design" ? "spec" : "plan"} before you stopped, report it now as above.`,
+            ]
+          : [
+              `When done or blocked, call \`board_report_status\` with your updated \`stepToken: "${claimed.stepToken}"\`.`,
+            ];
+        return [
+          options?.extraInstruction?.trim()
+            ? `Continue working on **${resumedIssue.key}** with this instruction:\n\n${options.extraInstruction.trim()}`
+            : `Continue working on **${resumedIssue.key}** from where you left off.`,
+          ...(transitionBlock ? ["", "### Transition Instructions", transitionBlock] : []),
+          "",
+          ...reporting,
+        ].join("\n");
+      },
+    });
+    if (outcome === "not_found" && stageLane) {
+      this.runtime.markLaunchFailed(
         issue.id,
         claimed.stepId,
-        claimed.threadId,
-        claimed.threadUrl,
+        `T3 thread ${claimed.threadId} no longer exists; starting a new thread.`,
       );
+      return stageFallback(stageLane, issue.id);
+    }
+
+    this.emit(`Resumed ${issue.key}`, issue.id);
+    return {
+      card: this.toCardView(issue),
+      stepId: claimed.stepId,
+      stepToken: claimed.stepToken,
+    };
+  }
+
+  /**
+   * Send `message` into a claimed `starting` step's existing thread and move it to `running`.
+   * With `checkExists`, a thread T3 Code reports as `not_found` is not sent to: the step stays
+   * `starting` and the caller falls back. Any other failure marks the step failed and is thrown.
+   */
+  private async sendToClaimedThread(
+    issue: TrackerIssue,
+    claimed: ClaimedStep,
+    threadId: string,
+    threadUrl: string | null,
+    opts: { readonly verb: "Resume" | "Revise"; readonly checkExists: boolean; readonly message: () => string },
+  ): Promise<"sent" | "not_found"> {
+    try {
+      if (opts.checkExists && (await this.bridge.getThreadStatus(threadId)) === "not_found") {
+        return "not_found";
+      }
+      await this.bridge.sendThreadMessage({ threadId, message: opts.message() });
+
+      const attached = this.runtime.attachLaunchedThread(issue.id, claimed.stepId, threadId, threadUrl);
       if (!attached) {
         const stopRes = await this.bridge
-          .stopThread(claimed.threadId, { force: false })
-          .catch(() => ({ stopped: false, detail: "Stop call threw during late-resume cleanup." }));
+          .stopThread(threadId, { force: false })
+          .catch(() => ({
+            stopped: false,
+            detail: `Stop call threw during late-${opts.verb.toLowerCase()} cleanup.`,
+          }));
         if (!stopRes.stopped) {
           this.runtime.markOrphanedLateLaunch(
             issue.id,
             claimed.stepId,
-            claimed.threadId,
-            claimed.threadUrl,
-            stopRes.detail ??
-              `Resume finished after Stop and thread ${claimed.threadId} could not be confirmed stopped.`,
+            threadId,
+            threadUrl,
+            stopRes.detail ?? `${opts.verb} finished after Stop and thread ${threadId} could not be confirmed stopped.`,
           );
           this.emit(`Late thread orphaned for ${issue.key}`, issue.id);
         }
-        throw new Error(`Resume for ${issue.key} was cancelled before continuing.`);
+        throw new Error(`${opts.verb} for ${issue.key} was cancelled before continuing.`);
       }
-
-      this.emit(`Resumed ${issue.key}`, issue.id);
-      return {
-        card: this.toCardView(issue),
-        stepId: claimed.stepId,
-        stepToken: claimed.stepToken,
-      };
+      return "sent";
     } catch (err) {
       const msg = sanitizeErrorMessage(err, claimed.stepToken);
       this.runtime.markLaunchFailed(issue.id, claimed.stepId, msg);
-      this.emit(`Resume failed for ${issue.key}: ${msg}`, issue.id);
+      this.emit(`${opts.verb} failed for ${issue.key}: ${msg}`, issue.id);
       throw new Error(msg);
     }
   }
@@ -1428,15 +1559,7 @@ export class MissionControl {
     }
 
     if (stageRevision) {
-      const noun = stageRevision.current.stageKind === "design" ? "Spec" : "Plan";
-      lines.push(
-        "",
-        `### ${noun} to Revise (v${stageRevision.current.revision})`,
-        fenceUntrusted(`current-${noun.toLowerCase()}`, stageRevision.current.markdown),
-        "",
-        "### Revision Feedback",
-        fenceUntrusted("revision-feedback", stageRevision.feedback),
-      );
+      lines.push("", "### Revision Request", ...revisionRequestLines(stageRevision.current, stageRevision.feedback));
     }
 
     if (fixContext && mode === "fix") {
@@ -1640,6 +1763,32 @@ function stagePresetLines(kind: StageKind, stepToken: string): readonly string[]
     `- When the plan is ready, call \`board_report_status\` with \`status: "plan_ready"\`, \`planMarkdown\` set to the full plan in markdown, \`summary\`, and \`stepToken: "${stepToken}"\`.`,
     fallback,
   ];
+}
+
+/** Resume or Revise of a stage step whose column is gone (spec §3.5). */
+const DELETED_STAGE_MESSAGE = "This stage column was deleted; return the card to Queue";
+
+/** Body of the `### Revision Request` section: the revision being revised and the user's feedback, both fenced. */
+function revisionRequestLines(current: CardArtifact, feedback: string): readonly string[] {
+  const label = artifactLabel(current.stageKind, current.revision);
+  const noun = current.stageKind === "design" ? "spec" : "plan";
+  return [
+    `Revise ${label} below using the user's feedback, then report the complete revised ${noun}.`,
+    "",
+    `#### Current ${label}`,
+    fenceUntrusted(`current-${noun}`, current.markdown),
+    "",
+    "#### Feedback",
+    fenceUntrusted("revision-feedback", feedback),
+  ];
+}
+
+/** The stage's stored feedback, fenced, for a fresh stage thread that replaces a lost one. */
+function stageFeedbackInstruction(feedback: string | null): string | undefined {
+  if (!feedback?.trim()) return undefined;
+  return ["Address this feedback on the previous revision:", fenceUntrusted("revision-feedback", feedback)].join(
+    "\n",
+  );
 }
 
 /** "Revise this plan first: built on spec v2; spec is now v3". */

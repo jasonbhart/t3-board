@@ -858,7 +858,7 @@ export class BoardServer {
       }
     }
 
-    const artifactMatch = /^\/api\/artifacts\/([^/]+)\/(viewed|approve)$/.exec(url.pathname);
+    const artifactMatch = /^\/api\/artifacts\/([^/]+)\/(viewed|approve|revise)$/.exec(url.pathname);
     if (method === "POST" && artifactMatch?.[1]) {
       const artifactId = decodeURIComponent(artifactMatch[1]);
       if (artifactMatch[2] === "viewed") {
@@ -873,6 +873,24 @@ export class BoardServer {
       const expectedRevision = body["expectedRevision"];
       if (typeof expectedRevision !== "number" || !Number.isInteger(expectedRevision)) {
         return sendJson(res, 400, { error: "expectedRevision must be an integer" });
+      }
+      if (artifactMatch[2] === "revise") {
+        const feedback = body["feedback"];
+        if (typeof feedback !== "string" || !feedback.trim()) {
+          return sendJson(res, 400, { error: "feedback must be a non-empty string" });
+        }
+        let cardKey: string;
+        try {
+          cardKey = control.artifactCardId(artifactId);
+        } catch (err) {
+          return sendJson(res, 404, { error: err instanceof Error ? err.message : String(err) });
+        }
+        try {
+          const card = await control.reviseArtifact(cardKey, artifactId, expectedRevision, feedback);
+          return sendJson(res, 200, { card });
+        } catch (err) {
+          return sendConflict(res, err);
+        }
       }
       const launchNext = body["launchNext"] ?? null;
       if (launchNext !== null && !isAnyLaneId(launchNext)) {
