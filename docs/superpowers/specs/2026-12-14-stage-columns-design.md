@@ -1,13 +1,13 @@
 # Stage Columns: optional Design → Plan → Build on the board
 
-Status: Draft v1 · 2026-12-14. Written after council rounds 1 and 2; round 3 review comes next.
+Status: Draft v2 · 2026-12-14. Round 3 review fixes merged; owner decisions are pending.
 
 Origin: council of Fable, Astra, Grok and Carbon.
 
-- **Selection vote** (Borda, 4 points for 1st down to 1 for 4th): D 16, A 8, B 8, C 8. All four members ranked D first.
-- **Review verdicts:** pending (round 3).
+- **Selection vote** (Borda count, 4 points for first place down to 1 for fourth): D 16, A 8, B 8, C 8. All four members ranked D first.
+- **Round 3 verdicts:** all four said "ship with fixes". Every fix below cites who raised it.
 
-Markers:
+**Markers:**
 
 - **[call]** means the author or council decided it and the owner has not confirmed it.
 - **owner** means the owner decided it.
@@ -16,283 +16,406 @@ Markers:
 
 T3 Board is a Kanban board for T3 Code. Each card is a GitHub issue, and moving a card can launch an AI agent. Today the only pre-build step is a single Plan action, and a card that is planning jumps to In Progress.
 
-This feature turns pre-build work into optional **stage columns**. A team can run any of these:
+This feature makes pre-build work optional **stage columns**:
 
 - **Default:** Queue → In Progress (build). No change from today.
 - **Plan first:** Queue → **Plan** → In Progress. The card stays in Plan while the agent plans and while the plan waits for review.
-- **Superpowers-style:** Backlog → **Design** → **Plan** → In Progress. This mirrors the Claude Superpowers process:
-  1. Design is a conversation that ends in a spec.
-  2. Plan turns the approved spec into a task-by-task implementation plan.
-  3. Build implements the plan and opens a PR.
+- **Superpowers-style:** Queue → **Design** → **Plan** → In Progress. Design is a conversation that ends in a spec. Plan turns the approved spec into a task-by-task plan. Build implements the plan and opens a PR.
+  - Each approved **artifact** (a spec or a plan) feeds the next stage.
+  - Queue plays the role of "Backlog"; the presets add no separate Backlog column. **[call]** (Grok, Carbon)
 
-Each approved output, called an **artifact**, feeds the next stage.
+**Success (owner):** broad open-source adoption by T3 Code users. A newcomer finds the default board unchanged. A power user adds stages in one click.
 
-**Success (owner):** broad open-source adoption by T3 Code users. A newcomer must find the default board unchanged. A power user must be able to add stages in one click.
-
-Owner constraints:
+**Owner constraints:**
 
 - Custom columns that launch Plan or Build on drop stay. **owner**
-- A solo maintainer should be able to build it in about 1–2 weeks.
-- It must be comfortable at 600–1000px and fully usable from the keyboard.
+- About 2 weeks of work for one maintainer.
+- Comfortable at 600–1000px and keyboard-operable.
 - Every drag states its consequence before the drop.
 - Nothing is written to GitHub by default.
 
 ## 2. Goals, non-goals, anti-goals
 
-**Goals**
+**Goals:**
 
-- A sticky Plan column, available as a one-click preset.
-- Several stage columns, chained left to right. Each stage's approved artifact goes into the next stage's prompt.
-- A Design stage you can talk to: the agent asks one question at a time, and you answer from the card.
-- One review surface for every artifact, with approval bound to an exact revision.
+- A sticky Plan column, added from a one-click preset.
+- Design and Plan stages chained left to right, each approved artifact injected into the next stage's prompt.
+- A Design stage you can talk to from the card.
+- One review surface for artifacts, with approval bound to an exact, viewed revision.
 
-**Non-goals for v1**
+**Non-goals for v1:**
 
-- A workflow builder: no graphs, edges, conditions or branching.
-- Block-level comments.
-- A rich diff viewer.
-- A multi-card Review Inbox.
-- Task-by-task execution checkpoints inside Build. Build stays one agent run that ends in a PR.
+- A workflow builder: no graphs, edges or conditions.
+- Block comments, a diff viewer, a Review Inbox.
+- Human editing of artifacts.
+- Posting artifacts as issue comments.
+- Collapsible rails.
+- Task-by-task checkpoints inside Build.
 
-**Anti-goals** (failure even if it technically works)
+**Anti-goals** (failure even if it technically works):
 
-- A team that adds no stage columns notices anything different.
-- A drop launches an agent or approves an artifact the user didn't expect.
-- An approved spec silently fails to reach the plan prompt, or a plan reaches Build without the spec it came from.
+- A board with no stage columns behaves differently from today.
+- An existing launch-on-drop column changes behavior.
+- A drop launches or approves something the user didn't expect.
+- An approved spec silently fails to reach Plan, or Build runs without the approved upstream artifacts.
 - Abandoned ideas leave branches, files or comments on GitHub.
+- A pre-build stage dirties the user's main checkout without the user being told.
 
 ## 3. Core experience
 
 ### 3.1 Stage columns (data model) [call]
 
-A **stage column** is an existing custom column with `on_drop = 'plan'` plus three new optional fields on `custom_lanes`:
+A **stage column** is a custom column with `on_drop = 'plan'` and a new optional field on `custom_lanes`:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `stage_kind` | `'design' \| 'plan' \| NULL` | Selects the prompt preset and the artifact label ("Spec" or "Plan"). NULL keeps today's behavior, where the card jumps to In Progress. |
-| `confirm_drop` | `INTEGER DEFAULT 1` | Whether a drop that launches or approves asks for a one-line confirm. The confirm has a "Don't ask again for this column" checkbox. |
-| `artifact_path` | `TEXT NULL` | Opt-in repo path template, for example `docs/superpowers/specs/{date}-{issue}-{slug}-design.md`. NULL keeps the artifact local. See §3.6. |
+| `stage_kind` | `'design' \| 'plan' \| NULL` | NULL keeps today's behavior exactly: the card jumps to In Progress. Setting it makes the column sticky, picks the prompt preset and labels the artifact "Spec" or "Plan". |
+| `artifact_path` | `TEXT NULL` | Opt-in repo path template, written at Build (§3.6). |
 
-Rules:
+The v1 draft's `confirm_drop` column is **dropped**. Confirm behavior is now fixed by the kind of drop (§3.3), so existing columns can't change. Raised by Fable, Grok and Carbon.
 
-- The pipeline is the order of the board's columns from left to right. A stage's **predecessor** is the nearest stage column to its left.
-- There are no edges and no transition table.
-- **Presets** in the column menu:
-  - **"+ Plan column":** stage_kind `plan`, anchored `after_queue`.
-  - **"+ Design → Plan":** two columns, `design` then `plan`.
-- Users can rename columns and edit their instructions afterwards.
+**Rules:**
 
-### 3.2 Card states in a stage column
+- Stage columns may only use `anchor = 'after_queue'`. Raised by Astra, Fable, Grok and Carbon.
+- A stage's **predecessor** is the nearest stage column to its left, in the board's current order. Park or build columns in between are ignored.
+- Prompts follow the artifact lineage (`upstream_artifact_id`), not column order. Reordering columns never rewrites history.
+- Stage columns count toward the existing 6-custom-column cap. The "+ Design → Plan" preset needs two free slots; if they aren't free, it is disabled and the reason is shown.
 
-A card **stays in its stage column** while its execution status is `starting`, `running`, `needs_you` or `plan_ready`, or `stopped`/`failed` with no worktree and no open PR. This widens `canParkCardInCustomLane` and stops `claimStep` from deleting the placement for stage launches. `deriveCardLane()` remains the authoritative system lane, and the stage column is only how the card is displayed. **[call]**, raised by Grok and Carbon.
+**Presets** in the column menu, all `after_queue`:
 
-| Status | Card badge | Counts in "Needs you" |
+- **"+ Plan column"**: `stage_kind = plan`.
+- **"+ Design → Plan"**: two columns, `design` then `plan`.
+
+### 3.2 Card state in a stage column
+
+**Execution:**
+
+- Both stages dispatch `mode: "plan"`. Design is not a new execution mode, because `recordStepReport` accepts `plan_ready` only from plan mode (Grok, Carbon).
+- `card_execution` gains `stage_lane_id`, which records which stage the step belongs to (Fable).
+- `stage_kind` **replaces** `buildPrompt`'s "draft an implementation plan" paragraph with the stage's own preset (Grok, Astra).
+
+**Placement:**
+
+- `placeCardInCustomLane` dispatches before it writes the placement, so for stage launches the claim itself must **upsert** `card_placements` to the target stage column in the same transaction (Carbon, Astra).
+- Build launches and `stage_kind = NULL` launches still delete the placement, as today.
+
+**Sticky statuses:** a card in a stage column stays there while its status is any of these, provided it has no worktree and no open PR (Carbon added `stopping` and `orphaned`):
+
+- `starting`, `running`, `stopping`, `needs_you`, `plan_ready`
+- `stopped`, `failed`, `orphaned`
+- `idle` with an approved artifact in that stage
+
+`deriveCardLane()` stays the authoritative lane; the stage column only changes where the card is shown.
+
+**Badges and the Needs-you count:**
+
+| State | How it's derived | Badge | Needs-you count |
+|---|---|---|---|
+| Working | `starting`, `running` | "Designing…" or "Planning…" | no |
+| Agent asked | `needs_you` | "? Agent asked" | yes |
+| Ready for review | `plan_ready`, latest revision not approved | "Spec v2 ready" | yes |
+| Approved, next stage not started | status set to `idle` on Approve only; `card_artifacts.approved_at` set | "✓ Spec v2" | **no** |
+| Stopped or failed | as today | as today, plus a Resume action | as today |
+
+`deriveAttentionBucket` must stop counting an approved latest revision as Needs-you (Grok, Astra, Fable, Carbon).
+
+**Now view:** below 940px the Auto view switches to Now. Now currently hides running and `needs_you` cards in custom columns; that filter must leave stage-column cards alone (Grok, Carbon).
+
+**Return to Queue:**
+
+- Keeps every artifact row and approval.
+- Re-dropping the card into a stage column shows the existing artifact. It doesn't start a new run until you choose Revise.
+- Artifacts of a deleted stage column stay reviewable from the card's drawer under "Earlier stages". **[call]** (Astra, Grok)
+
+### 3.3 Dragging, consequences and confirms
+
+`laneDropHint` and `canDropOnLane` already exist; they are refactored into one pure function, `dropConsequence(card, lane)` (Fable). It is keyed off `displayLane`, not `lane` (Carbon). The drag labels and the keyboard menu both use it.
+
+**Confirm policy [call]:**
+
+- **Launches never confirm.** This matches today's Queue → In Progress and existing launch-on-drop columns (Carbon).
+- **Approvals always confirm** with one line, accepted with Enter. Existing columns are unaffected because they never approve (Astra, Carbon).
+
+**Entry rule [call] (decision O1):**
+
+- Stages are optional per card: a card can go from Queue to any stage, or straight to In Progress.
+- Once a card has an artifact in the chain, moving it right requires the stages it is leaving to be approved.
+
+| From → To | Label | On drop |
 |---|---|---|
-| starting / running | spinner, "Designing…" or "Planning…" | no |
-| needs_you | "? Agent asked" | yes |
-| plan_ready | "Spec v2 ready" or "Plan v3 ready" | yes |
-| approved (no successor launched) | "✓ Spec v2" | no |
-| stopped / failed | as today | as today |
+| Queue → Design | "Start design · agent, no worktree" | Launch, no confirm. Card stays. |
+| Queue → Plan | "Start planning · no spec" | Launch. Card stays. |
+| Stage, revision N `plan_ready`, viewed → next stage | "Approve spec v2 & start planning" | Confirm, approve N, launch next. |
+| Stage, revision N never viewed → next stage | "Review spec v2 first" | Opens the drawer with the target preselected. |
+| Stage, approved → next stage | "Start planning from spec v2" | Launch, no confirm. |
+| Plan `plan_ready`, viewed → In Progress | "Approve plan v3 & build · creates worktree" | Confirm, approve, build. |
+| Design `plan_ready` or approved → In Progress (skipping Plan) | "Approve spec v2 & build (no plan)" | Confirm, approve, build with the spec. |
+| Card with an unapproved upstream → In Progress | "Approve spec v2 first" | Refused. |
+| Backward (Plan → Design) | "Use Revise in the drawer" | Refused in v1. |
+| Any card while running or `needs_you` | "Busy" or "Answer the agent first" | Refused. |
+| Blocked card → In Progress | "Blocked by #12" | Refused. |
+| No stage columns, Queue → In Progress | unchanged | One drop, no confirm. |
 
-A card shows in its stage column **and** in the Needs-you count. That count is a counter, not a second card. **[call]**
+The labels say "agent, no worktree", not "read-only". Stage threads run in the project root under the default runtime mode, so the "no file writes" rule is only prompt text (Carbon).
 
-Fallbacks:
+**Handoff integrity (Astra):** the server, not the UI, decides every launch path. Every path checks the artifact lineage and blockers atomically before launch:
 
-- If a stage column is deleted, its cards fall back to their derived system lane, as parked cards do today.
-- A failed planner leaves the card in the column with a Retry action.
+- drag
+- `m` menu
+- the drawer buttons
+- the legacy Approve & Build button
+- custom build-on-drop columns
 
-### 3.3 Dragging and stating the consequence
+For a card in a stage chain, Build uses the stage artifacts, never the legacy `plan_markdown` slot.
 
-While you drag a card, each column shows a one-line label naming the action **for that card**. Columns where the drop isn't allowed are dimmed and show the reason. This takes A's verb labels and D's dimming.
-
-| From → To | Label shown | On drop |
-|---|---|---|
-| Queue → Design or Plan column | "Start design · launches 1 agent" or "Start planning · read-only agent" | Confirm (if `confirm_drop`), then launch. The card stays. |
-| Stage (plan_ready, revision N, **viewed**) → next stage | "Approve spec v2 & start planning" | Confirm, then approve revision N and launch the next stage. |
-| Stage (plan_ready, revision N, **never opened**) → next stage | "Review spec v2 first" | Opens the review drawer with the target pre-selected. Nothing is approved. |
-| Stage (approved) → next stage | "Start planning from spec v2" | Confirm, then launch. |
-| Plan column (plan_ready) → In Progress | "Approve plan v3 & build · creates worktree" | Confirm, then approve and build. |
-| Any stage while running or needs_you | "Busy: agent is working" or "Answer the agent first" | Refused. |
-| Any → In Progress while blocked | "Blocked by #12" | Refused. |
-| Queue → In Progress with no stage columns | unchanged from today | One drop, **no confirm**. |
-
-How the drag approval split was settled:
-
-- Fable, Grok and Carbon wanted confirm-then-approve. Astra wanted the drag to open review.
-- The "never opened → open review" rule is Fable's, and it covers Astra's concern: nobody can approve an artifact they have never looked at.
-- The rule is **[call]**. Whether to keep it is decision D2 in §11.
-
-Every approval checks again, right before launch, that the revision is still the one shown and that the card has no open blockers. If either check fails, the drop is refused. This was a shared non-negotiable from round 1.
-
-Keyboard:
-
-- `m` on a focused card opens a new "Move to…" menu listing every lane with the same labels. The board has no keyboard move today, so this fills an existing gap. **[call]**
-- Arrow keys move through the choices, and Enter runs the selected one, including its confirm.
+**Keyboard:** `m` on a focused card opens a new "Move to…" menu. It lists every lane with its `dropConsequence` label. Arrow keys choose and Enter runs, including any confirm. The board has no keyboard move today, so this is new work (§9).
 
 ### 3.4 Reviewing an artifact
 
-The review happens in **the existing detail drawer, widened**. All four members chose this. **[call]**
+The existing **detail drawer, widened**, is the review surface. All four members agreed. **[call]**
 
-- **Width:**
-  - `min(680px, 100%)`.
-  - Under 760px the drawer covers the whole board.
-  - `f` toggles full width at any size.
-- **Order when an artifact is ready:**
-  - Sticky header: revision selector `v1 · v2 · v3`, the "from spec v2" link to its upstream artifact, and a "T3 thread ↗" link.
-  - The rendered markdown artifact.
-  - The issue body and the summary, collapsed.
+**Width (fixed per Fable and Carbon; v1's numbers didn't add up):**
+
+- At 1000px wide and above, the drawer is `min(680px, 55vw)` beside the board.
+- Below 1000px it **overlays the whole board**.
+- `f` toggles full width.
+
+**Layout when an artifact exists:**
+
+- **Sticky header:**
+  - Revision selector `v1 · v2 · v3`.
+  - "from spec v2" lineage link; a stale warning sits here (§3.6).
+  - "T3 thread ↗".
+- **Body:** the rendered markdown. Issue body and summary are collapsed below it.
 - **Sticky footer:**
-  - **Approve & start {next stage}** (`Cmd/Ctrl+Enter`). On the last stage it reads "Approve & build".
-  - **Approve only** (`Shift+Enter`).
-  - **Revise** (`r`): focuses the feedback box.
+  - **Approve & start {next}**: `Cmd/Ctrl+Enter` when the feedback box is *not* focused. On the last stage it reads "Approve & build".
+  - **Approve only**: `Shift+Enter`.
+  - **Revise** (`r`) focuses the feedback box. `Cmd/Ctrl+Enter` inside the box sends the Revise.
   - **Return to Queue**.
   - `Esc` closes the drawer.
-- **Approve only** records the approval and leaves the card in its column with "✓ Spec v2". This suits research or docs work, and async handoffs. All four members wanted it.
-- **Revise** sends your note to the **existing** thread (§3.5) and the agent produces revision N+1. Feedback is stored with the revision it came from.
-- **Human Edit** is open decision D1 (§11).
+
+**Viewed:**
+
+- `card_artifacts.viewed_at` is set by an explicit `POST /artifacts/:id/viewed`, which the drawer sends once the artifact body has been visible for 2 seconds.
+- An automatic refresh doesn't count unless that revision was already the one on screen (Fable, Grok, Carbon, Astra).
 
 ### 3.5 Conversation: the Design stage and Revise
 
-This reuses the existing `needs_you` and `replyToCard` loop. **[call]**, raised by all four members.
+**The Design loop** reuses `needs_you` and `replyToCard`:
 
-1. The Design preset tells the agent to ask **one question at a time** by calling `board_report_status(status: "needs_you", summary: <question>)`. The agent can then propose approaches. When the human agrees, it reports `plan_ready` with the spec markdown.
-2. The drawer shows the latest question and the previous exchanges. A multi-line reply box sends the answer through `replyToCard`, which uses the warm thread and keeps the step token. "T3 thread ↗" opens the full transcript for long discussions.
-3. **Explicit final signal** (Astra): only a `plan_ready` report creates an approvable artifact. An agent that stops in plain prose leaves the card `stopped` with a "Resume" action. That output is never turned into a spec.
-4. **Revise uses the warm thread.** Today `plan_ready` clears the step token (`RuntimeStore` keeps it only for `needs_you`). So Revise reuses the existing **resume** path: `claimStep` issues a new token, and `sendThreadMessage` goes to `active_thread_id`, in plan mode, with the feedback. If the thread is gone, Revise falls back to a fresh planner run seeded with the current artifact and the feedback. Raised by Grok and Carbon.
+- The preset tells the agent to ask **one question at a time** via `board_report_status(status: "needs_you", summary: <question>)`.
+- The agent proposes 2–3 approaches, then reports `plan_ready` with the spec once you agree.
 
-### 3.6 Artifacts and chaining
+**History [call]:**
 
-**Storage** **[call]**:
+- Today only the latest `summary` and a roughly 117-character reply preview are stored (Fable, Carbon, Astra).
+- The drawer therefore shows **the latest question in full** plus a multi-line reply box.
+- Earlier exchanges live behind "T3 thread ↗". Storing full Q&A text is deferred.
 
-- A new SQLite table, `card_artifacts(scope, card_id, lane_id, stage_kind, revision, markdown, source TEXT, feedback TEXT, approved_at, thread_id, upstream_artifact_id)`.
-- It replaces the single `plan_markdown`/`plan_revision` slot for stage cards. The old slot stays for the existing Plan button without columns.
-- Revisions are never changed after they are written.
+**Explicit final signal (Astra):**
+
+- Only a `plan_ready` report creates an approvable artifact.
+- An agent that stops in prose leaves the card `stopped` with **Resume**. Resume keeps the placement and repeats the `board_report_status` contract.
+- Thread prose is **never** captured as a spec. Grok and Astra overruled v1's fallback.
+
+**Revise is a new `claimReviseStep`.** All four members found that v1's "reuse the resume path" can't work:
+
+- `claimResumeStep` rejects `plan_ready`.
+- `claimStep` nulls `active_thread_id`.
+- Both delete the placement.
+- `active_thread_id` is overwritten once Plan runs.
+
+`claimReviseStep(cardId, artifactId, expectedRevision)`:
+
+1. Accepts `plan_ready` and approved `idle`.
+2. Keeps the placement.
+3. Binds to **`card_artifacts.thread_id` of that artifact**, so revising a spec messages the Design thread, not the Plan thread.
+4. Mints a new step token.
+5. Sends a prompt that restates plan mode, the stage preset and the `plan_ready` + `planMarkdown` contract, followed by your feedback.
+
+If the thread is missing, or T3 reports `not_found`, it falls back to a fresh `dispatch("plan")` seeded with the current artifact and your feedback. Budget: about 1 day (Fable).
+
+### 3.6 Artifacts, chaining and storage
+
+**Table** **[call]**:
+
+```
+card_artifacts(
+  id, scope, card_id, lane_id, stage_kind, revision,
+  markdown, source, feedback, thread_id, upstream_artifact_id,
+  viewed_at, approved_at, created_at
+)
+```
+
+- Rows are immutable apart from `viewed_at` and `approved_at`.
+- When a stage step reports `plan_ready`, `recordStepReport` writes a new revision, using `card_execution.stage_lane_id` to tell Design from Plan.
+- The legacy `plan_markdown` slot stays for the Plan button on cards that aren't in a stage chain. The Plan button on a card that *is* in a chain writes to `card_artifacts`.
 
 **Chaining:**
 
-- Launching a stage or Build injects every **approved** upstream artifact into the prompt under headings: `### Approved Spec (v2)`, then `### Approved Plan (v3)`. This extends how Build already appends `### Approved Plan`.
-- If an upstream artifact is re-approved at a new revision, downstream approvals are marked **stale**. The card shows "Plan built on spec v2; spec is now v3". The next drop asks for review again. Raised by Fable and Astra.
+- Launching a stage or Build injects every approved upstream artifact in its lineage as `### Approved Spec (v2)` and `### Approved Plan (v3)`.
+- **Stale** is computed when read, not stored: an artifact is stale if its `upstream_artifact_id` is not the latest approved revision of its predecessor.
+- If a spec is re-approved while Plan is running, the plan that arrives is shown as stale ("built on spec v2; spec is now v3") and can't be approved until it is revised.
 
-**Default: local only.** Nothing touches the repo or GitHub until Build.
+**Storage:**
 
-**Opt-in repo files:** when a column has an `artifact_path`, Build writes each approved artifact to its path in the new worktree. They become the **first commit on the Build branch**, so the spec and plan are reviewed in the PR next to the code. Abandoned ideas leave nothing behind. Raised by Fable and Carbon. The timing is open decision D3 (§11).
+- **Default: local SQLite only.** Nothing touches the repo or GitHub before Build.
+- **Opt-in repo files** (column `artifact_path`): after Build has provisioned the worktree and before the agent starts, the board writes each approved artifact to its path and commits it as the **first commit on the Build branch**. The spec and plan are then reviewed in the PR alongside the code.
+  - Template variables: `{date}`, `{issue}`, `{slug}`.
+  - `{slug}` is `[a-z0-9-]`, at most 50 characters, built from the title.
+  - The resolved path must stay inside the worktree.
+  - The commit runs the repo's normal hooks. If it fails, the files are left uncommitted and the build prompt tells the agent to commit them.
+  - A resumed Build skips files whose content already matches.
 
-**Opt-in issue comment:** a per-column toggle posts the approved artifact as an issue comment. This is open decision D4 (§11).
+**Main-checkout guard [call]** (Carbon's concern):
 
-### 3.7 The Superpowers skill inside a stage [call]
+- Before a stage step starts, the board records `git status --porcelain` of the project root.
+- If the output differs after the step reports, the card shows "⚠ Agent changed files in your checkout" with the list.
+- It warns but doesn't block. Decision O4 covers blocking.
 
-If an agent has the Superpowers skills installed, `brainstorming` and `writing-plans` would write and commit files in the project checkout. The pre-build stages run without a worktree, so that would dirty the user's main checkout.
+### 3.7 Superpowers skills inside a stage [call]
 
-So the Design and Plan presets tell the agent to:
+The Design and Plan presets tell the agent to use the Superpowers `brainstorming` and `writing-plans` **process** if it has them:
 
-- use those skills' **process**: one question at a time, propose 2–3 approaches, and for plans, bite-sized tasks with files and tests;
-- **not** write or commit files;
-- return the document through `board_report_status`.
+- one question at a time;
+- propose 2–3 approaches;
+- bite-sized tasks naming files and tests.
 
-The board writes the files itself, and only on the opt-in path in §3.6.
+The presets also tell the agent **not to write or commit files** and to return the document through `board_report_status`. The board writes files only on the opt-in path in §3.6.
 
 ## 4. Coming back
 
-- The "Needs you" counter already gathers questions and ready artifacts.
-- Badges on the cards show where each card is: "? Agent asked", "Spec v2 ready", "✓ Plan v3".
-- No other retention features; this is a tool.
+The Needs-you counter and the card badges ("? Agent asked", "Spec v2 ready", "✓ Plan v3") are the whole return loop.
 
 ## 5. Multiple users
 
-- Artifacts are per machine in SQLite in v1. A teammate on another machine can't see them unless the team opts into issue comments (D4) or repo files (D3).
-- Two people approving the same card is out of scope. The board is single-user and runs on localhost.
+Artifacts live in SQLite on each machine in v1. Team visibility comes from opt-in repo files in the PR. Two people approving the same card isn't covered, because the board is single-user and runs on localhost.
 
 ## 6. Platforms and input
 
 | Action | Mouse | Keyboard |
 |---|---|---|
-| Add stages | Column menu, then a preset | Column menu via `Tab`, then Enter |
-| Move a card to a stage | Drag, read the label, drop | `m`, arrows, Enter |
-| Answer the agent | Reply box in the drawer | `r`, type, `Cmd/Ctrl+Enter` |
+| Add stages | Column menu, then preset | `Tab` to column menu, then Enter |
+| Move a card | Drag, read the label, drop | `m`, arrow keys, Enter |
+| Answer the agent | Reply box | `r`, type, `Cmd/Ctrl+Enter` |
 | Approve & advance / Approve only | Footer buttons | `Cmd/Ctrl+Enter` / `Shift+Enter` |
-| Expand the review | `f` button | `f` |
+| Expand review | `f` button | `f` |
 
-Widths:
+**Widths [call]** (Fable, Carbon):
 
-- **Under 760px:** the drawer covers the board. Columns scroll horizontally as they do today.
-- **760–1000px:** stage columns can be **collapsed to a 28px rail** showing their name and count. Click or Enter expands them. Raised by Astra and Carbon. **[call]**
-- **Test (Grok's):** at 800px, one Plan column plus the four system lanes must show In Progress without horizontal scrolling. If it doesn't, stage columns collapse by default when they are empty.
+- `.board-grid.has-custom` uses `minmax(185px, 1fr)` below 1100px.
+- **Test:** at 1024px, Queue, Plan, In Progress and In Review are visible together without horizontal scrolling.
+- Between 940 and 1024px, In Progress is reachable with one horizontal scroll.
+- Below 940px, Auto switches to Now, as today, and Now groups stage cards under their stage.
+- The v1 draft's "800px, no scroll" test was unachievable: four system lanes need 840px today.
 
 ## 7. Look and feel
 
-- Use the existing board styling.
-- Stage columns get a small kind glyph: ✎ for Design, ☰ for Plan.
-- Drag labels use the column header style and show no colour by default. The dimmed-and-reason style marks a column where the drop is refused.
-- **Readability test:** a first-time user predicts what a drop will do, from the label alone, in at least 4 of 5 cases.
+- Use the existing styles.
+- Add a kind glyph: ✎ for Design, ☰ for Plan.
+- Drag labels use the column header style.
+- Refused drops are dimmed and show the reason.
+- **Readability test:** first-time users predict the outcome of a drop from its label alone in at least 4 of 5 cases.
 
 ## 8. Technical approach [call]
 
-- **Domain:**
-  - Widen `canParkCardInCustomLane` for stage columns.
-  - In `claimStep`, keep the placement when the launch comes from a stage column.
-  - Add `stage_kind`, `confirm_drop` and `artifact_path` to `custom_lanes` through a migration.
-- **Runtime:**
-  - Add the `card_artifacts` table and a `recordStepReport` hook that writes a revision row whenever a stage step reports `plan_ready`.
-  - Make `dispatch` aware of stages, adding the upstream artifacts to the prompt.
-  - Add `approveArtifact(cardId, artifactId, revision, { launchNext })`.
-  - Revise goes through the resume path.
-- **Build:** after the worktree is provisioned and before the agent starts, materialize the opt-in artifacts and commit them.
-- **UI:**
-  - drag labels from a pure `dropConsequence(card, lane)` function, which is unit-tested and also used by the `m` menu;
-  - drawer layout for artifacts;
-  - the column presets.
-- **Tests:**
-  - a table-driven `dropConsequence` test;
-  - an end-to-end chaining test (§9 K1);
-  - a regression test that a board with no stage columns behaves exactly as today.
+**Domain:**
+
+- `stage_kind` and `artifact_path` on `custom_lanes`, with an `after_queue`-only check.
+- `stage_lane_id` on `card_execution`.
+- Stage-aware `canParkCardInCustomLane`.
+- `deriveAttentionBucket` treats an approved revision as not needing attention.
+- A pure `dropConsequence`.
+
+**Runtime:**
+
+- `card_artifacts`.
+- The claim upserts the placement for stage launches.
+- `claimReviseStep`.
+- `approveArtifact(cardId, artifactId, revision, { launchNext })`, which checks lineage and blockers atomically.
+- One server-side transition resolver used by every launch path.
+- Stage presets in `buildPrompt`.
+- The main-checkout guard.
+
+**Build:** materializes and commits opt-in artifacts.
+
+**UI:**
+
+- Drawer layout and widths.
+- The `m` menu.
+- The Now filter fix.
+- Presets.
+- `viewed_at` ping.
+
+**Tests:**
+
+- Table-driven `dropConsequence`.
+- K1 and K2 below.
+- `claimReviseStep` thread binding: revising a spec after Plan has run must message the Design thread.
 
 ## 9. Phases and gates
 
-| Phase | Scope | Estimate |
+| Phase | Scope | Days |
 |---|---|---|
-| 1 | Sticky Plan column, drag labels and confirm, widened review drawer, Approve only, Revise on the warm thread, `card_artifacts` | about 5 days |
-| 2 | Design stage: `stage_kind`, presets, chaining, stale marking, Q&A reply in the drawer | about 4 days |
-| 3 | Opt-in repo files at Build, opt-in issue comment, collapsible rails | about 2 days |
+| 1 | `stage_kind=plan` sticky column and preset, claim-time placement, `card_artifacts` + `viewed_at`, drawer review, Approve only, attention fix, `claimReviseStep`, `dropConsequence` refactor, confirm policy, Now filter fix, grid widths | 6 |
+| 1b | `m` "Move to…" menu | 1 |
+| 2 | Design preset, chaining + stale, Q&A reply in drawer, transition resolver for every launch path, main-checkout guard | 4 |
+| 3 | Opt-in repo files at Build | 1.5 |
+| | **Total** | **12.5** |
 
-The kill tests below are concrete pass/fail checks. Fail any one and we rethink the column-based handoff.
+This is above the 1–2 week target. Decision O2 covers how to ship it.
 
-- **K1, chaining (Grok):** a scripted card goes through 3 Design replies, then spec vN is approved, then the card is dropped on Plan. The plan prompt must contain spec vN word for word. Run it in CI.
-- **K2, zero change (Grok):** on a board with no custom columns, Queue → In Progress is one drop with no confirm, and the board's DOM and behaviour match the pre-feature snapshot.
-- **K3, predictability (Fable and Astra):** show a prototype at 800px with Design and Plan to 5–8 T3 Code users. **Fail** if 2 or more of 5 (or 3 of 8) misjudge what a drop will do, start a build too early, or can't find where to answer the agent within 30 seconds.
-- **K4, capture (Carbon):** dogfood on 10 real issues. **Fail** if more than 25% of Design turns end in prose without a `board_report_status` call. The fallback is to capture the stage's markdown from the T3 thread itself.
+**Kill tests:**
+
+- **K1, chaining (Grok, Astra), in CI:**
+  1. A scripted card goes through 3 Design replies, then spec vN is approved and the card is dropped on Plan. The plan prompt must contain spec vN verbatim.
+  2. Plan vM is approved and the card is dropped on In Progress. The build prompt must contain spec vN and plan vM.
+  3. Re-approving the spec must make a Build drop refuse.
+- **K2, zero change (Fable, Astra):**
+  - On a board with no stage columns, every existing drop produces the same server calls and lane results as before, and Queue → In Progress is one drop with no confirm.
+  - Existing launch-on-drop columns behave identically.
+  - This is checked on behavior, not on a DOM snapshot.
+- **K3, predictability (Fable, Astra):** a prototype at 1024px with Design and Plan, tested by 5–8 T3 Code users. It **fails** if 2 of 5 (or 3 of 8) mispredict a drop, start a build too early, or can't find where to answer the agent within 30 seconds.
+- **K4, capture (Carbon):** dogfooding on 10 real issues. It **fails** if more than 25% of Design steps end without a `board_report_status` call. The remedy is stronger preset wording and the Resume reminder, never capturing prose.
 
 ## 10. Approaches considered
 
 | Approach | Verdict |
 |---|---|
-| **D: Sticky Plan Columns + Plan Sheet (Carbon)** | **Won, 16 points, all members ranked it first.** It is the only pitch with several sticky columns and warm-thread revise, which the multi-stage requirement needs. Its three approve shortcuts, heading-quote buttons and cost labels were trimmed. |
-| A: Plan Lane + Reader (Fable) | 8 points. Its per-card drag labels were adopted. The block-comment reader, diff and revision keys were cut as over budget. Its author ranked it 3rd. |
-| B: Plan Lane, drag opens review (Astra) | 8 points. Adopted: Approve only, the rule that an explicit final signal is needed, and stale marking. A drag that only opens review was rejected because it doubles every handoff, though a softer form survives as "never opened → review". The full-panel reader exists only under 760px. |
-| C: Home column (Grok) | 8 points. Adopted: keeping the change minimal by leaving lane derivation untouched, and the existing drawer. Rejected: one stored plan and cold revise, which can't chain a spec into a plan. Its author ranked it 3rd. |
-| Review Inbox (Fable and Astra, runner-up) | Deferred; the Needs-you counter covers it for v1. |
-| 5th system lane + Triage Deck (Carbon, runner-up) | Rejected: changes ripple through all lane logic. |
+| **D: Sticky Plan Columns + Plan Sheet (Carbon)** | **Won with 16 points; every member ranked it first.** It was the only pitch with several sticky columns and revising inside the agent's existing thread. Its three approve shortcut chords, heading quotes, cost pills and per-column confirm flag were trimmed. |
+| A: Plan Lane + Reader (Fable) | 8 points. The per-card drag labels were adopted. The block-comment reader, diff and revision keys were cut. Its own author ranked it 3rd. |
+| B: Plan Lane, drag opens review (Astra) | 8 points. Adopted: Approve only, the explicit final signal, stale marking and the handoff resolver. Rejected: drag only opening review, which survives as the "never viewed → review" rule. |
+| C: Home column (Grok) | 8 points. Adopted: no change to lane derivation, reuse of the existing drawer, plan-mode-only execution. Rejected: a single stored plan with cold revise. |
+| Review Inbox | Deferred. The Needs-you counter covers it. |
+| 5th system lane + Triage Deck | Rejected because it ripples through all lane logic. |
+| Collapsible 28px rails | Cut in round 3 (Carbon, Fable). A rail can't show drop labels mid-drag. |
+| Opt-in issue comments | Cut in round 3 (all four). The tracker has no comment API, re-approvals would spam the issue, and repo files already cover sharing. |
+| Human Edit | Deferred past v1 (all four in round 3). |
 
 ## 11. Decisions log
 
-**Owner decisions made**
+**Owner decisions:**
 
 - Custom columns keep Plan and Build on drop. **owner**
 - Success means open-source adoption by T3 Code users. **owner**
-- Backlog → Design → Plan → Implement must be possible, modelled on Superpowers. **owner**
+- A Design → Plan → Implement path is required, modelled on Superpowers. **owner**
 
-**Open, to decide before Phase 1 starts**
+**Resolved by unanimous round 3 vote** (owner may override):
 
-- **D1, human Edit of an artifact.** A markdown textarea that saves a revision marked "human". The council split 2–2: Grok and Carbon include it, Fable and Astra defer it. Recommendation: **defer to Phase 3**. Repo-file users can edit in their editor, and Revise covers the rest.
-- **D2, drag-to-approve.** Recommendation: **confirm, then approve; if the revision was never opened, open review instead** (3 of 4 members, with the guard covering the 4th).
-- **D3, when opt-in artifacts reach the repo.**
-  - (a) As the first commit on the Build branch (recommended; Fable and Carbon). Nothing is written before Build, and the PR reviews spec, plan and code together.
-  - (b) On approval, to a docs branch (Astra). Closer to Superpowers, but it creates a worktree before Build.
-  - (c) Not in v1 (Grok).
-- **D4, opt-in issue comment.** Recommendation: **include as a per-column toggle, off by default** (Fable, Grok and Carbon; Astra would leave it out).
+- **D1:** human Edit is deferred past v1.
+- **D2:** a drag approves after one confirm; a never-viewed revision opens review instead.
+- **D3:** opt-in artifacts become the first commit on the Build branch.
+- **D4:** issue comments are cut from v1.
+
+**Open owner decisions:**
+
+- **O1, stage strictness:** optional per card, enforced once a card is in a chain (recommended); fully free; or mandatory.
+- **O2, release scope:** 12.5 days in total. Recommended: ship Phases 1–2 as one release and repo files as the next.
+- **O3, discoverability:** where "+ Plan column" is offered.
+- **O4, main-checkout safety:** warn after the fact (recommended), or block a stage launch when the root is dirty.
 
 ## 12. Left to the builder
 
-- Exact wording of the Design and Plan presets. They must state the one-question rule, the no-file-writes rule and the `plan_ready` contract.
-- Migrating existing `plan_markdown` rows (optional; leaving them in the legacy slot is fine).
-- The glyphs, the width of collapsed rails, and animation.
-- How many previous Q&A turns the drawer shows (suggest the last 3, with older ones behind "Show all").
+- Exact preset wording. It must state the one-question rule, the no-file-writes rule and the `plan_ready` contract.
+- Glyphs, label copy and animation.
+- Whether to migrate legacy `plan_markdown` rows. Leaving them is fine.
