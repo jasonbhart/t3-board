@@ -1,6 +1,6 @@
 # Stage Columns: optional Design → Plan → Build on the board
 
-Status: Draft v2 · 2026-12-14. Round 3 review fixes merged; owner decisions are pending.
+Status: Draft v3 · 2026-12-14. Round 3 review fixes and owner decisions merged; targeted round 4 review comes next.
 
 Origin: council of Fable, Astra, Grok and Carbon.
 
@@ -59,7 +59,6 @@ This feature makes pre-build work optional **stage columns**:
 - A drop launches or approves something the user didn't expect.
 - An approved spec silently fails to reach Plan, or Build runs without the approved upstream artifacts.
 - Abandoned ideas leave branches, files or comments on GitHub.
-- A pre-build stage dirties the user's main checkout without the user being told.
 
 ## 3. Core experience
 
@@ -136,10 +135,13 @@ The v1 draft's `confirm_drop` column is **dropped**. Confirm behavior is now fix
 - **Launches never confirm.** This matches today's Queue → In Progress and existing launch-on-drop columns (Carbon).
 - **Approvals always confirm** with one line, accepted with Enter. Existing columns are unaffected because they never approve (Astra, Carbon).
 
-**Entry rule [call] (decision O1):**
+**Entry rule: optional and forgiving.** The owner asked for "the most flexible but best UX"; this rule is the author's answer, awaiting confirmation.
 
-- Stages are optional per card: a card can go from Queue to any stage, or straight to In Progress.
-- Once a card has an artifact in the chain, moving it right requires the stages it is leaving to be approved.
+- **Optional.** Any card can go from Queue to any stage, skip stages, or go straight to In Progress.
+- **The safe path is the one-gesture path.** Moving an approved artifact forward is a single drop.
+- **Skipping is allowed, never silent.** Dropping past an unapproved artifact works. The label names exactly what will be left out, and a one-line confirm follows.
+- **Nothing is trapped.** Backward drags move the card without launching anything, and Return to Queue always works.
+- **Approved work always carries forward.** Unapproved drafts never reach a prompt.
 
 | From → To | Label | On drop |
 |---|---|---|
@@ -150,8 +152,8 @@ The v1 draft's `confirm_drop` column is **dropped**. Confirm behavior is now fix
 | Stage, approved → next stage | "Start planning from spec v2" | Launch, no confirm. |
 | Plan `plan_ready`, viewed → In Progress | "Approve plan v3 & build · creates worktree" | Confirm, approve, build. |
 | Design `plan_ready` or approved → In Progress (skipping Plan) | "Approve spec v2 & build (no plan)" | Confirm, approve, build with the spec. |
-| Card with an unapproved upstream → In Progress | "Approve spec v2 first" | Refused. |
-| Backward (Plan → Design) | "Use Revise in the drawer" | Refused in v1. |
+| Card with an unapproved artifact → past it (for example Plan with plan v3 unapproved → In Progress) | "Build without plan v3 · draft is not sent" | Confirm, then launch. Only approved artifacts go into the prompt. |
+| Backward (Plan → Design) | "Move back to Design · no agent" | Moves the card with no launch and keeps all artifacts. Revise in the drawer continues the dialogue. Downstream artifacts go stale once a new spec is approved. |
 | Any card while running or `needs_you` | "Busy" or "Answer the agent first" | Refused. |
 | Blocked card → In Progress | "Blocked by #12" | Refused. |
 | No stage columns, Queue → In Progress | unchanged | One drop, no confirm. |
@@ -267,11 +269,11 @@ card_artifacts(
   - The commit runs the repo's normal hooks. If it fails, the files are left uncommitted and the build prompt tells the agent to commit them.
   - A resumed Build skips files whose content already matches.
 
-**Main-checkout guard [call]** (Carbon's concern):
+**Main-checkout safety: prompt only.** **owner**
 
-- Before a stage step starts, the board records `git status --porcelain` of the project root.
-- If the output differs after the step reports, the card shows "⚠ Agent changed files in your checkout" with the list.
-- It warns but doesn't block. Decision O4 covers blocking.
+- The stage presets tell the agent not to write files (§3.7).
+- The board adds no git-status checks or blocking.
+- Drop labels say "no worktree" so users know where the agent runs.
 
 ### 3.7 Superpowers skills inside a stage [call]
 
@@ -335,7 +337,6 @@ Artifacts live in SQLite on each machine in v1. Team visibility comes from opt-i
 - `approveArtifact(cardId, artifactId, revision, { launchNext })`, which checks lineage and blockers atomically.
 - One server-side transition resolver used by every launch path.
 - Stage presets in `buildPrompt`.
-- The main-checkout guard.
 
 **Build:** materializes and commits opt-in artifacts.
 
@@ -359,11 +360,11 @@ Artifacts live in SQLite on each machine in v1. Team visibility comes from opt-i
 |---|---|---|
 | 1 | `stage_kind=plan` sticky column and preset, claim-time placement, `card_artifacts` + `viewed_at`, drawer review, Approve only, attention fix, `claimReviseStep`, `dropConsequence` refactor, confirm policy, Now filter fix, grid widths | 6 |
 | 1b | `m` "Move to…" menu | 1 |
-| 2 | Design preset, chaining + stale, Q&A reply in drawer, transition resolver for every launch path, main-checkout guard | 4 |
+| 2 | Design preset, chaining + stale, Q&A reply in drawer, transition resolver for every launch path, skip/backward drops | 4 |
 | 3 | Opt-in repo files at Build | 1.5 |
 | | **Total** | **12.5** |
 
-This is above the 1–2 week target. Decision O2 covers how to ship it.
+This is above the 1–2 week target. The owner chose to ship all phases as one release. **owner**
 
 **Kill tests:**
 
@@ -407,12 +408,12 @@ This is above the 1–2 week target. Decision O2 covers how to ship it.
 - **D3:** opt-in artifacts become the first commit on the Build branch.
 - **D4:** issue comments are cut from v1.
 
-**Open owner decisions:**
+**Owner decisions after round 3:**
 
-- **O1, stage strictness:** optional per card, enforced once a card is in a chain (recommended); fully free; or mandatory.
-- **O2, release scope:** 12.5 days in total. Recommended: ship Phases 1–2 as one release and repo files as the next.
-- **O3, discoverability:** where "+ Plan column" is offered.
-- **O4, main-checkout safety:** warn after the fact (recommended), or block a stage launch when the root is dirty.
+- **O1, strictness:** the owner asked for "the most flexible but best UX". The author's answer is "optional and forgiving" (§3.3). It is awaiting owner confirmation.
+- **O2, release:** all phases ship in one release, about 12.5 days. **owner**
+- **O3, discoverability:** the presets live in the column menu, plus a dismissible one-line hint on the board and a README section. The default board is otherwise unchanged. **owner**
+- **O4, main-checkout safety:** prompt only, with no git-status guard. **owner**
 
 ## 12. Left to the builder
 
