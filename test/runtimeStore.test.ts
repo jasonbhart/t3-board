@@ -220,3 +220,165 @@ describe("RuntimeStore artifacts", () => {
     store.close();
   });
 });
+
+describe("RuntimeStore stage claims and reports", () => {
+  function report(store: RuntimeStore, cardId: string, stepId: string, token: string, md = "# out") {
+    return store.recordStepReport({
+      cardId,
+      stepId,
+      rawToken: token,
+      idempotencyKey: `k_${stepId}`,
+      payloadHash: "h",
+      responseJson: "{}",
+      nextStatus: "plan_ready",
+      summary: "done",
+      planMarkdown: md,
+    });
+  }
+  function stop(store: RuntimeStore, cardId: string, stepId: string): void {
+    store.beginStop(SCOPE, cardId);
+    store.finishStop(cardId, stepId, "stopped", "Stopped");
+  }
+
+  it("places on a stage claim and clears on a non-stage claim", () => {
+    const store = new RuntimeStore(":memory:");
+    const lane = store.createCustomLane(SCOPE, { label: "P", stageKind: "plan" });
+    const claim = store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan", stageLaneId: lane.id });
+    assert.equal(store.getCardPlacement(SCOPE, "I_1"), lane.id);
+    const ex = store.getExecution("I_1");
+    assert.equal(ex.stageLaneId, lane.id);
+    assert.equal(ex.stageKind, "plan");
+    store.attachLaunchedThread("I_1", claim.stepId, "thr_1", null);
+    report(store, "I_1", claim.stepId, claim.stepToken);
+    store.resetAfterMove("I_1");
+    store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "build" });
+    assert.equal(store.getCardPlacement(SCOPE, "I_1"), null);
+    assert.equal(store.getExecution("I_1").stageLaneId, null);
+    store.close();
+  });
+
+  it("rejects stage claims for non-plan mode or unknown stage lanes", () => {
+    const store = new RuntimeStore(":memory:");
+    const stage = store.createCustomLane(SCOPE, { label: "P", stageKind: "plan" });
+    const plain = store.createCustomLane(SCOPE, { label: "Plain" });
+    assert.throws(() => store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "build", stageLaneId: stage.id }));
+    assert.throws(() => store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan", stageLaneId: plain.id }));
+    assert.throws(() => store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan", stageLaneId: "custom:nope" }));
+    assert.equal(store.getExecution("I_1").status, "idle");
+    store.close();
+  });
+
+  it("stage plan_ready inserts an artifact and leaves plan fields alone", () => {
+    const store = new RuntimeStore(":memory:");
+    const lane = store.createCustomLane(SCOPE, { label: "P", stageKind: "plan" });
+    const claim = store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan", stageLaneId: lane.id, stageFeedback: "more" });
+    store.attachLaunchedThread("I_1", claim.stepId, "thr_1", "http://t/thr_1");
+    report(store, "I_1", claim.stepId, claim.stepToken);
+    const arts = store.listArtifacts("I_1");
+    assert.equal(arts.length, 1);
+    assert.equal(arts[0]!.revision, 1);
+    assert.equal(arts[0]!.threadId, "thr_1");
+    assert.equal(arts[0]!.threadUrl, "http://t/thr_1");
+    assert.equal(arts[0]!.feedback, "more");
+    assert.equal(arts[0]!.stageKind, "plan");
+    const ex = store.getExecution("I_1");
+    assert.equal(ex.planRevision, 0);
+    assert.equal(ex.planMarkdown, null);
+    assert.equal(ex.status, "plan_ready");
+    store.close();
+  });
+
+  it("non-stage plan reports still set planMarkdown", () => {
+    const store = new RuntimeStore(":memory:");
+    const claim = store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan" });
+    report(store, "I_1", claim.stepId, claim.stepToken, "# plan");
+    const ex = store.getExecution("I_1");
+    assert.equal(ex.planMarkdown, "# plan");
+    assert.equal(ex.planRevision, 1);
+    assert.equal(store.listArtifacts("I_1").length, 0);
+    store.close();
+  });
+
+  it("resetAfterMove only resets finished executions", () => {
+    const store = new RuntimeStore(":memory:");
+    const claim = store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan" });
+    store.attachLaunchedThread("I_1", claim.stepId, "thr_1", null);
+    store.resetAfterMove("I_1");
+    assert.equal(store.getExecution("I_1").status, "running");
+    report(store, "I_1", claim.stepId, claim.stepToken);
+    store.resetAfterMove("I_1");
+    assert.equal(store.getExecution("I_1").status, "idle");
+
+    const c2 = store.claimStep({ scope: SCOPE, cardId: "I_2", mode: "build" });
+    store.attachLaunchedThread("I_2", c2.stepId, "thr_2", null);
+    store.beginStop(SCOPE, "I_2");
+    store.finishStop("I_2", c2.stepId, "orphaned", "orphan");
+    store.resetAfterMove("I_2");
+    assert.equal(store.getExecution("I_2").status, "orphaned");
+    store.close();
+  });
+
+  it("resume of a stopped stage step keeps the placement", () => {
+    const store = new RuntimeStore(":memory:");
+    const lane = store.createCustomLane(SCOPE, { label: "P", stageKind: "plan" });
+    const claim = store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan", stageLaneId: lane.id });
+    store.attachLaunchedThread("I_1", claim.stepId, "thr_1", null);
+    stop(store, "I_1", claim.stepId);
+    store.claimResumeStep({ scope: SCOPE, cardId: "I_1" });
+    assert.equal(store.getCardPlacement(SCOPE, "I_1"), lane.id);
+    assert.equal(store.getExecution("I_1").stageLaneId, lane.id);
+    store.close();
+  });
+
+  it("dismissToQueue clears stage columns but keeps artifacts", () => {
+    const store = new RuntimeStore(":memory:");
+    const lane = store.createCustomLane(SCOPE, { label: "P", stageKind: "plan" });
+    const claim = store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan", stageLaneId: lane.id });
+    store.attachLaunchedThread("I_1", claim.stepId, "thr_1", null);
+    report(store, "I_1", claim.stepId, claim.stepToken);
+    store.dismissToQueue("I_1");
+    const ex = store.getExecution("I_1");
+    assert.equal(ex.stageLaneId, null);
+    assert.equal(ex.stageKind, null);
+    assert.equal(store.getCardPlacement(SCOPE, "I_1"), null);
+    assert.equal(store.listArtifacts("I_1").length, 1);
+    store.close();
+  });
+
+  it("claim with approveArtifactId approves atomically and rolls back on failure", () => {
+    const store = new RuntimeStore(":memory:");
+    const lane = store.createCustomLane(SCOPE, { label: "P", stageKind: "plan" });
+    const base = {
+      scope: SCOPE, cardId: "I_1", laneId: lane.id, stageKind: "plan" as const, markdown: "m",
+      source: "agent" as const, feedback: null, threadId: null, threadUrl: null, upstreamArtifactId: null,
+    };
+    const a = store.insertArtifact(base);
+    const b = store.insertArtifact(base);
+    assert.throws(
+      () => store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "build", approveArtifactId: a.id, approveExpectedRevision: 1 }),
+      /latest/,
+    );
+    assert.equal(store.getArtifact(a.id)?.approvedAt, null);
+    assert.equal(store.getExecution("I_1").status, "idle");
+    store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "build", approveArtifactId: b.id, approveExpectedRevision: 2 });
+    assert.notEqual(store.getArtifact(b.id)?.approvedAt, null);
+    assert.equal(store.getExecution("I_1").status, "starting");
+    store.close();
+  });
+
+  it("stage report survives lane deletion", () => {
+    const store = new RuntimeStore(":memory:");
+    const lane = store.createCustomLane(SCOPE, { label: "P", stageKind: "plan" });
+    const claim = store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan", stageLaneId: lane.id });
+    store.attachLaunchedThread("I_1", claim.stepId, "thr_1", null);
+    assert.throws(() => store.deleteCustomLane(SCOPE, lane.id), /Stop the agent in this column first/);
+    stop(store, "I_1", claim.stepId);
+    assert.equal(store.deleteCustomLane(SCOPE, lane.id).deleted, true);
+    const resumed = store.claimResumeStep({ scope: SCOPE, cardId: "I_1" });
+    report(store, "I_1", resumed.stepId, resumed.stepToken);
+    const arts = store.listArtifacts("I_1");
+    assert.equal(arts.length, 1);
+    assert.equal(arts[0]!.stageKind, "plan");
+    store.close();
+  });
+});
