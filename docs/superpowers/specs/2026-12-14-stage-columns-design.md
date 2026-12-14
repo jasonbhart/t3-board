@@ -1,6 +1,6 @@
 # Stage Columns: optional Design → Plan → Build on the board
 
-Status: Draft v5 · 2026-12-14. Round 5 guard-clause fixes merged. Round 5 verdicts: Fable and Carbon tuning-only; Astra and Grok each raised one-line gaps, now fixed.
+Status: **Approved by owner** · v5 · 2026-12-14. Round 5 guard-clause fixes merged. Round 5 verdicts: Fable and Carbon tuning-only; Astra and Grok each raised one-line gaps, now fixed.
 
 Origin: council of Fable, Astra, Grok and Carbon.
 
@@ -158,7 +158,7 @@ The badge follows the stage state, so a stale or approved `plan_ready` card neve
 
 `laneDropHint` and `canDropOnLane` already exist; they are refactored into one pure function, `dropConsequence(card, lane)` (Fable). It is keyed off `displayLane`, not `lane` (Carbon). The drag labels and the keyboard menu both use it.
 
-**Entry rule: optional and forgiving.** The owner asked for "the most flexible but best UX"; this rule is the author's answer, awaiting confirmation.
+**Entry rule: optional and forgiving.** **owner** (approved 2026-12-14, in answer to the owner's request for "the most flexible but best UX").
 
 - **Optional.** Any card can enter any stage, skip stages, or go straight to In Progress.
 - **The safe path is one gesture.** Moving an approved artifact forward is a single drop.
@@ -471,7 +471,7 @@ This is above the 1–2 week target. The owner chose to ship all phases as one r
 
 **Owner decisions after round 3:**
 
-- **O1, strictness:** the owner asked for "the most flexible but best UX". The author's answer is "optional and forgiving" (§3.3). It is awaiting owner confirmation.
+- **O1, strictness:** "optional and forgiving" (§3.3). **owner**
 - **O2, release:** all phases ship in one release, about 13 days. **owner**
 - **O3, discoverability:** the presets live in the column menu, plus a dismissible one-line hint on the board and a README section. The default board is otherwise unchanged. **owner**
 - **O4, main-checkout safety:** prompt only, with no git-status guard. **owner**
