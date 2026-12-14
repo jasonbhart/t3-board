@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { stageLaneRefs, stageSnapshots, type StageLaneRef } from "../domain/artifacts.ts";
+import { planSend, stageLaneRefs, stageSnapshots, type StageLaneRef } from "../domain/artifacts.ts";
 import {
   buildOrderedBoardLanes,
   canParkCardInCustomLane,
@@ -50,6 +50,10 @@ export interface DispatchOptions {
   readonly requirePlanRevision?: number;
   /** Optional custom column triggering or sourcing this dispatch (for column instruction injection). */
   readonly sourceLaneId?: CustomLaneId;
+  /** Stage launch (C8, `mode: "plan"` only): run the Design/Plan stage of this stage column. */
+  readonly stageLaneId?: CustomLaneId;
+  /** Feedback recorded with a stage launch; it becomes the new revision's `feedback`. */
+  readonly stageFeedback?: string;
 }
 
 export interface AgentReportResult {
@@ -497,6 +501,29 @@ export class MissionControl {
     let issue = await this.tracker.getIssue(cardIdOrKey);
     if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
 
+    // Stage context (C3/C4/C8). Boards without stage columns and cards without artifacts keep today's path (K2).
+    const cardArtifacts = this.runtime.listArtifacts(issue.id);
+    const stageRefs = stageLaneRefs(buildOrderedBoardLanes(this.runtime.listCustomLanes(this.tracker.scope)));
+    let stageLane: StageLaneRef | null = null;
+    let upstreamArtifacts: readonly CardArtifact[] = [];
+    let stageUpstreamArtifactId: string | null = null;
+    if (options?.stageLaneId !== undefined) {
+      if (mode !== "plan") throw new Error("A stage column can only be launched in plan mode.");
+      const idx = stageRefs.findIndex((r) => r.id === options.stageLaneId);
+      if (idx < 0) throw new Error(`Stage column not found: ${options.stageLaneId}`);
+      stageLane = stageRefs[idx]!;
+      const sent = planSend(stageRefs.slice(0, idx), cardArtifacts);
+      upstreamArtifacts = sent.send;
+      stageUpstreamArtifactId = sent.headId;
+    } else if (mode === "plan") {
+      const stageIds = new Set<string>(stageRefs.map((r) => r.id));
+      if (cardArtifacts.length > 0 || stageIds.has(this.toCardView(issue).displayLane)) {
+        throw new Error("Use the Plan stage");
+      }
+    } else if (mode === "build" && cardArtifacts.length > 0) {
+      upstreamArtifacts = planSend(stageRefs, cardArtifacts).send;
+    }
+
     // Fail-closed dependency verification for both `build` and `fix`
     if ((mode === "build" || mode === "fix") && !options?.forceIgnoreDependencies) {
       const verified = await this.tracker.verifyDependencies(issue.id);
@@ -558,7 +585,9 @@ export class MissionControl {
 
     // Capture any custom column instruction BEFORE claimStep atomically clears placement!
     const effectiveSourceLaneId =
-      options?.sourceLaneId ?? this.runtime.getCardPlacement(this.tracker.scope, issue.id);
+      options?.sourceLaneId ??
+      stageLane?.id ??
+      this.runtime.getCardPlacement(this.tracker.scope, issue.id);
     const sourceCustomLane = effectiveSourceLaneId
       ? this.runtime.getCustomLane(this.tracker.scope, effectiveSourceLaneId)
       : null;
@@ -572,6 +601,13 @@ export class MissionControl {
       targetPrId: targetPr?.id ?? null,
       targetPrNumber: targetPr?.number ?? null,
       requirePlanRevision: options?.requirePlanRevision,
+      ...(stageLane
+        ? {
+            stageLaneId: stageLane.id,
+            stageUpstreamArtifactId,
+            stageFeedback: options?.stageFeedback ?? null,
+          }
+        : {}),
     });
 
     this.launchesInFlight.add(issue.id);
@@ -597,7 +633,9 @@ export class MissionControl {
       }
 
       const execAfterClaim = this.runtime.getExecution(issue.id);
+      // A card with artifacts never sends the legacy `plan_markdown`; its approved artifacts go instead.
       const approvedPlan =
+        cardArtifacts.length === 0 &&
         execAfterClaim.approvedPlanRevision !== null &&
         execAfterClaim.approvedPlanRevision === execAfterClaim.planRevision
           ? execAfterClaim.planMarkdown
@@ -612,6 +650,8 @@ export class MissionControl {
         branchName,
         sourceCustomLane,
         extraInstruction: options?.extraInstruction,
+        stageKind: stageLane?.stageKind ?? null,
+        upstreamArtifacts,
       });
 
       // 3. Launch T3 thread
@@ -1088,6 +1128,12 @@ export class MissionControl {
     readonly branchName?: string | null;
     readonly sourceCustomLane?: CustomLaneRecord | null;
     readonly extraInstruction?: string;
+    /** Set for a Design/Plan stage launch: the stage preset replaces the "Reporting Back" bullets. */
+    readonly stageKind: StageKind | null;
+    /** Approved, non-stale artifacts to send (C3), oldest first. */
+    readonly upstreamArtifacts: readonly CardArtifact[];
+    /** Revise (Task 8): the revision being revised and the user's feedback. */
+    readonly stageRevision?: { readonly current: CardArtifact; readonly feedback: string };
   }): string {
     const {
       issue,
@@ -1098,6 +1144,9 @@ export class MissionControl {
       branchName,
       sourceCustomLane,
       extraInstruction,
+      stageKind,
+      upstreamArtifacts,
+      stageRevision,
     } = input;
     const lines = [
       `You are working on **${issue.key}: ${untrustedInline(issue.title)}** (${issue.scope}${issue.url ? ` · ${issue.url}` : ""})`,
@@ -1110,6 +1159,27 @@ export class MissionControl {
 
     if (approvedPlan && mode !== "plan") {
       lines.push("", "### Approved Plan", approvedPlan);
+    }
+
+    for (const artifact of upstreamArtifacts) {
+      const noun = artifact.stageKind === "design" ? "Spec" : "Plan";
+      lines.push(
+        "",
+        `### Approved ${noun} (v${artifact.revision})`,
+        fenceUntrusted(`approved-${noun.toLowerCase()}`, artifact.markdown),
+      );
+    }
+
+    if (stageRevision) {
+      const noun = stageRevision.current.stageKind === "design" ? "Spec" : "Plan";
+      lines.push(
+        "",
+        `### ${noun} to Revise (v${stageRevision.current.revision})`,
+        fenceUntrusted(`current-${noun.toLowerCase()}`, stageRevision.current.markdown),
+        "",
+        "### Revision Feedback",
+        fenceUntrusted("revision-feedback", stageRevision.feedback),
+      );
     }
 
     if (fixContext && mode === "fix") {
@@ -1144,6 +1214,11 @@ export class MissionControl {
 
     if (extraInstruction?.trim()) {
       lines.push("", "### User Instruction", extraInstruction.trim());
+    }
+
+    if (stageKind) {
+      lines.push("", "### Reporting Back to T3 Board", ...stagePresetLines(stageKind, stepToken));
+      return lines.join("\n");
     }
 
     lines.push(
@@ -1230,6 +1305,36 @@ export class MissionControl {
     };
     for (const listener of this.listeners) listener(event);
   }
+}
+
+/**
+ * Stage preset (spec §3.5, §3.7, §12). Replaces both default "Reporting Back" bullets, including the
+ * "finish normally once your PR is pushed" fallback: a stage step has no worktree and no PR.
+ */
+function stagePresetLines(kind: StageKind, stepToken: string): readonly string[] {
+  const noFiles =
+    "- Do not write, modify or commit any files: you run in the project root with no worktree. Return the document only through `board_report_status`.";
+  const fallback =
+    "- If `board_report_status` is temporarily unreachable (e.g. T3 Board restarted), stop and keep the document in your last message; T3 Board will ask you to report it when you are resumed. Do not save it to a file.";
+  if (kind === "design") {
+    return [
+      "This is a **Design** stage: agree a written spec for this issue with the user before any plan or code exists.",
+      noFiles,
+      "- Follow the Superpowers `brainstorming` process if you have it.",
+      `- Ask one question at a time: call \`board_report_status\` with \`status: "needs_you"\`, \`summary\` set to your question, and \`stepToken: "${stepToken}"\`, then wait for the answer.`,
+      "- Once you understand the goal, propose 2–3 approaches with their trade-offs and your recommendation.",
+      `- When the user agrees, call \`board_report_status\` with \`status: "plan_ready"\`, \`planMarkdown\` set to the full spec in markdown, \`summary\`, and \`stepToken: "${stepToken}"\`.`,
+      fallback,
+    ];
+  }
+  return [
+    "This is a **Plan** stage: turn the issue and any approved spec above into an implementation plan.",
+    noFiles,
+    "- Follow the Superpowers `writing-plans` process if you have it: bite-sized tasks, each naming the files to change and the tests to write.",
+    `- If something blocks you, ask one question at a time: call \`board_report_status\` with \`status: "needs_you"\`, \`summary\` set to your question, and \`stepToken: "${stepToken}"\`.`,
+    `- When the plan is ready, call \`board_report_status\` with \`status: "plan_ready"\`, \`planMarkdown\` set to the full plan in markdown, \`summary\`, and \`stepToken: "${stepToken}"\`.`,
+    fallback,
+  ];
 }
 
 function sanitizeErrorMessage(err: unknown, secretToken: string): string {

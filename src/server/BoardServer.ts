@@ -15,6 +15,7 @@ import {
 import type {
   CustomLaneAnchor,
   CustomLaneDropAction,
+  CustomLaneId,
   ExecutionMode,
   TransitionInstructions,
 } from "../domain/types.ts";
@@ -704,6 +705,9 @@ export class BoardServer {
             targetPrId: typeof body["targetPrId"] === "string" ? body["targetPrId"] : undefined,
             targetPrNumber:
               typeof body["targetPrNumber"] === "number" ? body["targetPrNumber"] : undefined,
+            stageLaneId:
+              typeof body["stageLaneId"] === "string" ? (body["stageLaneId"] as CustomLaneId) : undefined,
+            stageFeedback: typeof body["stageFeedback"] === "string" ? body["stageFeedback"] : undefined,
           });
           return sendJson(res, 200, { card: result.card, stepId: result.stepId });
         } catch (err) {

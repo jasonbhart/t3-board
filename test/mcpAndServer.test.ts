@@ -236,3 +236,45 @@ describe("MCP initialize", () => {
     assert.equal((res.body as { result: { serverInfo: { version: string } } }).result.serverInfo.version, pkg.version);
   });
 });
+
+describe("POST /api/cards/:id/dispatch stage launch", () => {
+  it("passes stageLaneId through and launches the stage", async () => {
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    const bridge = new MockT3Bridge();
+    const control = new MissionControl({
+      tracker,
+      runtime,
+      bridge,
+      worktrees: new MockWorktreeProvisioner(),
+      projectDir: process.cwd(),
+    });
+    const server = new BoardServer({ tracker, control, mcp: new BoardMcpServer(control) });
+    const { url, authUrl } = await server.listen(0, "127.0.0.1");
+    try {
+      const auth = await fetch(`${url}/auth`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: authUrl }),
+      });
+      const cookie = (auth.headers.get("set-cookie") ?? "").split(";")[0]!;
+      const design = control.createStagePreset("design_plan").created.find((l) => l.stageKind === "design")!;
+      const issue = await tracker.createIssue({ title: "S", body: "" });
+
+      const res = await fetch(`${url}/api/cards/${encodeURIComponent(issue.id)}/dispatch`, {
+        method: "POST",
+        headers: { Cookie: cookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "plan", stageLaneId: design.id, stageFeedback: "Keep it small" }),
+      });
+      assert.equal(res.status, 200);
+      const exec = runtime.getExecution(issue.id);
+      assert.equal(exec.stageLaneId, design.id);
+      assert.equal(exec.stageKind, "design");
+      assert.equal(exec.stageFeedback, "Keep it small");
+      assert.match(bridge.launchedThreads.at(-1)!.prompt, /Ask one question at a time/);
+    } finally {
+      await server.close();
+      runtime.close();
+    }
+  });
+});
