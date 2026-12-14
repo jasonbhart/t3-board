@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { stageLaneRefs, stageSnapshots, type StageLaneRef } from "../domain/artifacts.ts";
 import {
   buildOrderedBoardLanes,
   canParkCardInCustomLane,
@@ -13,6 +14,7 @@ import type { BoardLane } from "../domain/stages.ts";
 import type {
   BoardCardView,
   BoardLaneView,
+  CardArtifact,
   CustomLaneAnchor,
   CustomLaneDropAction,
   CustomLaneId,
@@ -252,8 +254,13 @@ export class MissionControl {
     const issues = await this.tracker.listIssues();
     const priorities = this.runtime.getPriorities(this.tracker.scope);
     const placements = this.runtime.getCardPlacements(this.tracker.scope);
-    const customLaneIds = new Set(this.runtime.listCustomLanes(this.tracker.scope).map((l) => l.id));
-    return issues.map((issue) => this.toCardView(issue, priorities, placements, customLaneIds));
+    const lanes = this.runtime.listCustomLanes(this.tracker.scope);
+    const customLaneIds = new Set(lanes.map((l) => l.id));
+    const stageRefs = stageLaneRefs(lanes);
+    const artifacts = this.runtime.listArtifactsForScope(this.tracker.scope);
+    return issues.map((issue) =>
+      this.toCardView(issue, priorities, placements, customLaneIds, stageRefs, artifacts),
+    );
   }
 
   async getCard(cardIdOrKey: string): Promise<BoardCardView | null> {
@@ -261,8 +268,11 @@ export class MissionControl {
     if (!issue) return null;
     const priorities = this.runtime.getPriorities(this.tracker.scope);
     const placements = this.runtime.getCardPlacements(this.tracker.scope);
-    const customLaneIds = new Set(this.runtime.listCustomLanes(this.tracker.scope).map((l) => l.id));
-    return this.toCardView(issue, priorities, placements, customLaneIds);
+    const lanes = this.runtime.listCustomLanes(this.tracker.scope);
+    const customLaneIds = new Set(lanes.map((l) => l.id));
+    const stageRefs = stageLaneRefs(lanes);
+    const artifacts = this.runtime.listArtifactsForScope(this.tracker.scope);
+    return this.toCardView(issue, priorities, placements, customLaneIds, stageRefs, artifacts);
   }
 
   // ── Custom Columns & Transition Instructions ──────────────────────────────
@@ -334,6 +344,7 @@ export class MissionControl {
 
     if (laneId === null) {
       this.runtime.setCardPlacement(this.tracker.scope, issue.id, null);
+      this.runtime.resetAfterMove(issue.id);
       this.emit(`Returned ${issue.key} to default column`, issue.id);
       return { card: this.toCardView(issue) };
     }
@@ -1150,6 +1161,8 @@ export class MissionControl {
     priorities?: ReadonlyMap<string, { readonly rank: number; readonly lane: BoardLane }>,
     placements?: ReadonlyMap<string, { readonly laneId: CustomLaneId; readonly rank: number }>,
     customLaneIds?: ReadonlySet<string>,
+    stageRefs?: readonly StageLaneRef[],
+    artifactsByCard?: ReadonlyMap<string, readonly CardArtifact[]>,
   ): BoardCardView {
     const execution = this.runtime.getExecution(issue.id);
     const systemLane = deriveCardLane(issue, execution);
@@ -1159,15 +1172,25 @@ export class MissionControl {
           const lid = this.runtime.getCardPlacement(this.tracker.scope, issue.id);
           return lid ? { laneId: lid, rank: 0 } : undefined;
         })();
-    const validIds =
-      customLaneIds ?? new Set(this.runtime.listCustomLanes(this.tracker.scope).map((l) => l.id));
+    const laneRecords = customLaneIds && stageRefs ? null : this.runtime.listCustomLanes(this.tracker.scope);
+    const validIds = customLaneIds ?? new Set((laneRecords ?? []).map((l) => l.id));
+    const stages = stageRefs ?? stageLaneRefs(laneRecords ?? []);
+    const stageIds = new Set<string>(stages.map((r) => r.id));
+    const cardArtifacts = artifactsByCard
+      ? (artifactsByCard.get(issue.id) ?? [])
+      : this.runtime.listArtifacts(issue.id);
     const displayLane = resolveDisplayLane(
       systemLane,
       issue,
       execution,
       placementEntry?.laneId ?? null,
       validIds,
+      stageIds,
     );
+    const displayedStageRef = stages.find((r) => r.id === displayLane);
+    const snapshots = stageSnapshots(stages, cardArtifacts);
+    const snapshot = displayedStageRef ? snapshots.get(displayedStageRef.id) : undefined;
+    const attentionStage = execution.stageLaneId ? snapshots.get(execution.stageLaneId) : snapshot;
     const rank =
       displayLane !== systemLane && placementEntry
         ? placementEntry.rank
@@ -1179,9 +1202,19 @@ export class MissionControl {
       ...issue,
       lane: systemLane,
       displayLane,
-      attention: deriveAttentionBucket(issue, execution),
+      attention: deriveAttentionBucket(issue, execution, attentionStage?.state),
       priorityRank: rank,
       execution,
+      stage: snapshot
+        ? {
+            laneId: snapshot.laneId,
+            kind: snapshot.kind,
+            state: snapshot.state,
+            latestRevision: snapshot.latest?.revision ?? null,
+            latestArtifactId: snapshot.latest?.id ?? null,
+          }
+        : null,
+      artifactCount: cardArtifacts.length,
     };
   }
 

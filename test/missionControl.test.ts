@@ -631,3 +631,167 @@ describe("local card ordering", () => {
     }
   });
 });
+
+describe("stage columns display", () => {
+  function setup() {
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    const control = new MissionControl({
+      tracker,
+      runtime,
+      bridge: new MockT3Bridge(),
+      worktrees: new MockWorktreeProvisioner(),
+      projectDir: process.cwd(),
+    });
+    const planLane = control.createStagePreset("plan").created[0]!;
+    return { tracker, runtime, control, planLane };
+  }
+
+  async function planReady(ctx: ReturnType<typeof setup>, cardId: string) {
+    const claim = ctx.runtime.claimStep({
+      scope: ctx.tracker.scope,
+      cardId,
+      mode: "plan",
+      stageLaneId: ctx.planLane.id,
+    });
+    ctx.runtime.attachLaunchedThread(cardId, claim.stepId, "thr_1", null);
+    await ctx.control.reportStatusFromAgent({
+      stepToken: claim.stepToken,
+      status: "plan_ready",
+      summary: "done",
+      idempotencyKey: "k1",
+      planMarkdown: "# Plan",
+    });
+  }
+
+  it("shows a plan_ready stage card in its stage as needs_you until the artifact is approved", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "S", body: "" });
+      await planReady(ctx, issue.id);
+      const card = (await ctx.control.getCard(issue.id))!;
+      assert.equal(card.displayLane, ctx.planLane.id);
+      assert.equal(card.lane, "in_progress");
+      assert.equal(card.stage?.state, "unviewed");
+      assert.equal(card.stage?.kind, "plan");
+      assert.equal(card.stage?.latestRevision, 1);
+      assert.equal(card.artifactCount, 1);
+      assert.equal(card.attention, "needs_you");
+
+      ctx.runtime.setArtifactApproved(card.stage!.latestArtifactId!, 1);
+      const approved = (await ctx.control.listCards()).find((c) => c.id === issue.id)!;
+      assert.equal(approved.stage?.state, "approved");
+      assert.notEqual(approved.attention, "needs_you");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("displays an idle card with a stage placement in the stage, but not one with a worktree", async () => {
+    const ctx = setup();
+    try {
+      const a = await ctx.tracker.createIssue({ title: "A", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, a.id, ctx.planLane.id);
+      const idle = (await ctx.control.getCard(a.id))!;
+      assert.equal(idle.displayLane, ctx.planLane.id);
+      assert.equal(idle.stage?.state, "none");
+      assert.equal(idle.artifactCount, 0);
+
+      const b = await ctx.tracker.createIssue({ title: "B", body: "" });
+      await ctx.control.dispatch(b.id, "build");
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, b.id, ctx.planLane.id);
+      const built = (await ctx.control.getCard(b.id))!;
+      assert.ok(built.execution.worktreePath);
+      assert.equal(built.displayLane, built.lane);
+      assert.equal(built.stage, null);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("parks a plan_ready stage card in a park column without resetting it", async () => {
+    const ctx = setup();
+    try {
+      const park = ctx.control.createCustomLane({ label: "Parked" });
+      const issue = await ctx.tracker.createIssue({ title: "P", body: "" });
+      await planReady(ctx, issue.id);
+      await ctx.control.placeCardInCustomLane(issue.id, park.id);
+      const card = (await ctx.control.getCard(issue.id))!;
+      assert.equal(card.displayLane, park.id);
+      assert.equal(card.execution.status, "plan_ready");
+      assert.equal(card.execution.stageLaneId, ctx.planLane.id);
+      assert.equal(card.artifactCount, 1);
+      assert.equal(card.stage, null);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("returns an idle-reset card to the queue via placeCardInCustomLane(null)", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "R", body: "" });
+      await planReady(ctx, issue.id);
+      await ctx.control.placeCardInCustomLane(issue.id, null);
+      const card = (await ctx.control.getCard(issue.id))!;
+      assert.equal(card.execution.status, "idle");
+      assert.equal(card.execution.stageLaneId, null);
+      assert.equal(card.displayLane, "queue");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("shows a card with a merged closing PR in Done even when placed in a stage", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "D", body: "" });
+      ctx.tracker.attachPullRequest(issue.id, {
+        id: "PR_1",
+        number: 1,
+        repository: "o/r",
+        url: "http://pr/1",
+        title: "pr",
+        state: "merged",
+        isDraft: false,
+        isClosingPr: true,
+        headRef: "b",
+        headSha: null,
+        checksState: "passing",
+        reviewState: "approved",
+        mergeable: "mergeable",
+        mergedAt: "2026-12-12T10:00:00Z",
+      });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, ctx.planLane.id);
+      const card = (await ctx.control.getCard(issue.id))!;
+      assert.equal(card.lane, "done");
+      assert.equal(card.displayLane, "done");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("leaves canParkCardInCustomLane unchanged without stage context (K2 guard)", async () => {
+    const { canParkCardInCustomLane } = await import("../src/domain/stages.ts");
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    try {
+      const issue = await tracker.createIssue({ title: "K", body: "" });
+      const base = runtime.getExecution(issue.id);
+      const statuses = ["idle", "starting", "running", "stopping", "plan_ready", "needs_you", "failed", "stopped", "orphaned"] as const;
+      for (const lane of ["queue", "in_progress", "in_review", "done"] as const) {
+        for (const status of statuses) {
+          const expected =
+            (lane === "queue" && status === "idle") || status === "stopped";
+          assert.equal(
+            canParkCardInCustomLane(lane, issue, { ...base, status }),
+            expected,
+            `${lane}/${status}`,
+          );
+        }
+      }
+    } finally {
+      runtime.close();
+    }
+  });
+});

@@ -1,3 +1,4 @@
+import type { StageState } from "./artifacts.ts";
 import type {
   AnyLaneId,
   BoardLaneView,
@@ -78,7 +79,18 @@ export function canParkCardInCustomLane(
   exec: CardExecution,
 ): boolean {
   if (systemLane === "queue" && exec.status === "idle") return true;
-  if (exec.status === "stopped" && !issue.pullRequests.some((pr) => pr.state === "open")) {
+  const hasOpenPr = issue.pullRequests.some((pr) => pr.state === "open");
+  if (exec.status === "stopped" && !hasOpenPr) {
+    return true;
+  }
+  // C9: a finished stage step (no worktree, no PR) may be parked without losing its stage context.
+  if (
+    (exec.status === "plan_ready" || exec.status === "failed") &&
+    exec.stageLaneId !== null &&
+    exec.worktreePath === null &&
+    !hasOpenPr &&
+    systemLane !== "done"
+  ) {
     return true;
   }
   return false;
@@ -91,7 +103,16 @@ export function resolveDisplayLane(
   exec: CardExecution,
   parkedLaneId: CustomLaneId | null,
   validCustomLaneIds: ReadonlySet<string>,
+  stageLaneIds: ReadonlySet<string> = new Set(),
 ): AnyLaneId {
+  // Stage placements are sticky (C11): they hold until a worktree, an open PR or Done takes over.
+  if (parkedLaneId && stageLaneIds.has(parkedLaneId)) {
+    const pinnedElsewhere =
+      exec.worktreePath !== null ||
+      issue.pullRequests.some((pr) => pr.state === "open") ||
+      systemLane === "done";
+    return pinnedElsewhere ? systemLane : parkedLaneId;
+  }
   if (
     parkedLaneId &&
     validCustomLaneIds.has(parkedLaneId) &&
@@ -225,7 +246,11 @@ export function mapExternalStatusToLane(statusName: string): BoardLane | null {
 
 export type AttentionBucket = "needs_you" | "running" | "in_review" | "queue" | "done";
 
-export function deriveAttentionBucket(issue: TrackerIssue, exec: CardExecution): AttentionBucket {
+export function deriveAttentionBucket(
+  issue: TrackerIssue,
+  exec: CardExecution,
+  stageState?: StageState,
+): AttentionBucket {
   const lane = deriveCardLane(issue, exec);
   if (lane === "done") return "done";
 
@@ -240,7 +265,7 @@ export function deriveAttentionBucket(issue: TrackerIssue, exec: CardExecution):
 
   if (
     exec.status === "needs_you" ||
-    exec.status === "plan_ready" ||
+    (exec.status === "plan_ready" && stageState !== "approved" && stageState !== "stale") ||
     exec.status === "failed" ||
     exec.status === "orphaned" ||
     (prNeedsAttention && exec.status !== "running" && exec.status !== "starting")

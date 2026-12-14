@@ -1,3 +1,4 @@
+import type { StageState } from "./artifacts.ts";
 import type { AttentionBucket, BoardLane } from "./stages.ts";
 
 export type CustomLaneId = `custom:${string}`;
@@ -185,6 +186,16 @@ export interface BoardCardView extends TrackerIssue {
   readonly attention: AttentionBucket;
   readonly priorityRank: number | null;
   readonly execution: CardExecution;
+  /** Stage view for the stage lane the card is displayed in; null otherwise. */
+  readonly stage: {
+    readonly laneId: CustomLaneId;
+    readonly kind: StageKind;
+    readonly state: StageState;
+    readonly latestRevision: number | null;
+    readonly latestArtifactId: string | null;
+  } | null;
+  /** Number of artifact rows for this card. */
+  readonly artifactCount: number;
 }
 
 export interface SyncHealth {
