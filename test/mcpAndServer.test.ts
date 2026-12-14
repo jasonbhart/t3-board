@@ -278,3 +278,82 @@ describe("POST /api/cards/:id/dispatch stage launch", () => {
     }
   });
 });
+
+describe("stage move and artifact routes", () => {
+  it("returns 409 with the consequence for a confirm drop, and serves artifact routes", async () => {
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    const bridge = new MockT3Bridge();
+    const control = new MissionControl({
+      tracker,
+      runtime,
+      bridge,
+      worktrees: new MockWorktreeProvisioner(),
+      projectDir: process.cwd(),
+    });
+    const server = new BoardServer({ tracker, control, mcp: new BoardMcpServer(control) });
+    const { url, authUrl } = await server.listen(0, "127.0.0.1");
+    try {
+      const auth = await fetch(`${url}/auth`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: authUrl }),
+      });
+      const cookie = (auth.headers.get("set-cookie") ?? "").split(";")[0]!;
+      const post = (path: string, body: unknown) =>
+        fetch(`${url}${path}`, {
+          method: "POST",
+          headers: { Cookie: cookie, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      const created = control.createStagePreset("design_plan").created;
+      const design = created.find((l) => l.stageKind === "design")!;
+      const plan = created.find((l) => l.stageKind === "plan")!;
+      const issue = await tracker.createIssue({ title: "S", body: "" });
+      runtime.setCardPlacement(tracker.scope, issue.id, design.id);
+      const spec = runtime.insertArtifact({
+        scope: tracker.scope,
+        cardId: issue.id,
+        laneId: design.id,
+        stageKind: "design",
+        markdown: "SPEC",
+        source: "agent",
+        feedback: null,
+        threadId: null,
+        threadUrl: null,
+        upstreamArtifactId: null,
+      });
+      const cardPath = `/api/cards/${encodeURIComponent(issue.id)}`;
+
+      const listRes = await fetch(`${url}${cardPath}/artifacts`, { headers: { Cookie: cookie } });
+      assert.equal(listRes.status, 200);
+      const listed = (await listRes.json()) as { artifacts: { id: string; stale: boolean; laneLabel: string }[] };
+      assert.equal(listed.artifacts[0]?.id, spec.id);
+      assert.equal(listed.artifacts[0]?.laneLabel, design.label);
+
+      const viewedRes = await post(`/api/artifacts/${spec.id}/viewed`, {});
+      assert.equal(viewedRes.status, 200);
+      assert.deepEqual(await viewedRes.json(), { ok: true });
+
+      const moveRes = await post(`${cardPath}/move`, { laneId: plan.id });
+      assert.equal(moveRes.status, 409);
+      const conflict = (await moveRes.json()) as { error: string; consequence: { kind: string; confirm: boolean } };
+      assert.equal(conflict.consequence.kind, "launch_stage");
+      assert.equal(conflict.consequence.confirm, true);
+      assert.equal(typeof conflict.error, "string");
+      assert.equal(bridge.launchedThreads.length, 0);
+
+      const confirmedRes = await post(`${cardPath}/move`, { laneId: plan.id, confirmed: true });
+      assert.equal(confirmedRes.status, 200);
+      const moved = (await confirmedRes.json()) as { consequence: { kind: string } };
+      assert.equal(moved.consequence.kind, "launch_stage");
+      assert.equal(bridge.launchedThreads.length, 1);
+
+      const badApprove = await post(`/api/artifacts/${spec.id}/approve`, { expectedRevision: 7 });
+      assert.equal(badApprove.status, 409);
+    } finally {
+      await server.close();
+      runtime.close();
+    }
+  });
+});

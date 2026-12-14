@@ -1088,3 +1088,339 @@ describe("stage prompts and artifact chaining", () => {
     }
   });
 });
+
+describe("stage move resolver (moveCard)", () => {
+  function setup(preset: "plan" | "design_plan" | null = "design_plan") {
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    const bridge = new MockT3Bridge();
+    const worktrees = new MockWorktreeProvisioner();
+    const control = new MissionControl({ tracker, runtime, bridge, worktrees, projectDir: process.cwd() });
+    const created = preset ? control.createStagePreset(preset).created : [];
+    const design = created.find((l) => l.stageKind === "design")!;
+    const plan = created.find((l) => l.stageKind === "plan")!;
+    return { tracker, runtime, bridge, worktrees, control, design, plan };
+  }
+
+  type Ctx = ReturnType<typeof setup>;
+
+  function addArtifact(
+    ctx: Ctx,
+    cardId: string,
+    lane: { readonly id: `custom:${string}`; readonly stageKind: "design" | "plan" | null },
+    markdown: string,
+    opts: { readonly approve?: boolean; readonly view?: boolean; readonly upstream?: string | null } = {},
+  ) {
+    const art = ctx.runtime.insertArtifact({
+      scope: ctx.tracker.scope,
+      cardId,
+      laneId: lane.id,
+      stageKind: lane.stageKind!,
+      markdown,
+      source: "agent",
+      feedback: null,
+      threadId: null,
+      threadUrl: null,
+      upstreamArtifactId: opts.upstream ?? null,
+    });
+    if (opts.view || opts.approve) ctx.runtime.markArtifactViewed(art.id);
+    if (opts.approve) ctx.runtime.setArtifactApproved(art.id, art.revision);
+    return ctx.runtime.getArtifact(art.id)!;
+  }
+
+  async function stagePlanReady(ctx: Ctx, cardId: string, laneId: `custom:${string}`, markdown: string) {
+    const claim = ctx.runtime.claimStep({ scope: ctx.tracker.scope, cardId, mode: "plan", stageLaneId: laneId });
+    ctx.runtime.attachLaunchedThread(cardId, claim.stepId, `thr_${laneId}`, null);
+    await ctx.control.reportStatusFromAgent({
+      stepToken: claim.stepToken,
+      status: "plan_ready",
+      summary: "done",
+      idempotencyKey: `k-${laneId}`,
+      planMarkdown: markdown,
+    });
+  }
+
+  it("moveCard recomputes and demands confirm", async () => {
+    const ctx = setup();
+    try {
+      const { ConfirmRequiredError } = await import("../src/runtime/MissionControl.ts");
+      const issue = await ctx.tracker.createIssue({ title: "M", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, ctx.design.id);
+      const spec = addArtifact(ctx, issue.id, ctx.design, "SPEC-ONE-BODY", { view: true });
+
+      await assert.rejects(
+        () => ctx.control.moveCard(issue.id, ctx.plan.id, {}),
+        (err: unknown) => {
+          assert.ok(err instanceof ConfirmRequiredError);
+          assert.equal(err.consequence.kind, "launch_stage");
+          return true;
+        },
+      );
+      assert.equal(ctx.bridge.launchedThreads.length, 0);
+      assert.equal(ctx.runtime.getArtifact(spec.id)!.approvedAt, null);
+
+      const res = await ctx.control.moveCard(issue.id, ctx.plan.id, { confirmed: true });
+      assert.equal(res.consequence.kind, "launch_stage");
+      assert.ok(ctx.runtime.getArtifact(spec.id)!.approvedAt);
+      assert.equal(ctx.bridge.launchedThreads.length, 1);
+      const prompt = ctx.bridge.launchedThreads.at(-1)!.prompt;
+      assert.ok(prompt.includes("### Approved Spec (v1)"));
+      assert.ok(prompt.includes("SPEC-ONE-BODY"));
+      const exec = ctx.runtime.getExecution(issue.id);
+      assert.equal(exec.stageLaneId, ctx.plan.id);
+      assert.equal(exec.stageUpstreamArtifactId, spec.id);
+      assert.equal(ctx.worktrees.provisioned.length, 0);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("returns review instead of launching when the UI held a stale launch belief (unviewed spec)", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "U", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, ctx.design.id);
+      const spec = addArtifact(ctx, issue.id, ctx.design, "SPEC");
+      const res = await ctx.control.moveCard(issue.id, ctx.plan.id, { confirmed: true });
+      assert.equal(res.consequence.kind, "review");
+      assert.equal(ctx.bridge.launchedThreads.length, 0);
+      assert.equal(ctx.runtime.getArtifact(spec.id)!.approvedAt, null);
+      assert.equal(ctx.runtime.getExecution(issue.id).status, "idle");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("resets plan_ready to idle and clears stageLaneId on a backward move from Plan to Design", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "B", body: "" });
+      addArtifact(ctx, issue.id, ctx.design, "SPEC", { approve: true });
+      await stagePlanReady(ctx, issue.id, ctx.plan.id, "PLAN");
+      const before = (await ctx.control.getCard(issue.id))!;
+      assert.equal(before.displayLane, ctx.plan.id);
+      assert.equal(before.execution.status, "plan_ready");
+
+      const res = await ctx.control.moveCard(issue.id, ctx.design.id, {});
+      assert.equal(res.consequence.kind, "move");
+      const exec = ctx.runtime.getExecution(issue.id);
+      assert.equal(exec.status, "idle");
+      assert.equal(exec.stageLaneId, null);
+      assert.equal(res.card.displayLane, ctx.design.id);
+      assert.equal(ctx.bridge.launchedThreads.length, 0);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("refuses to approve a stale artifact", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "S", body: "" });
+      const spec1 = addArtifact(ctx, issue.id, ctx.design, "SPEC 1", { approve: true });
+      const plan1 = addArtifact(ctx, issue.id, ctx.plan, "PLAN 1", { view: true, upstream: spec1.id });
+      addArtifact(ctx, issue.id, ctx.design, "SPEC 2", { approve: true });
+      await assert.rejects(
+        () => ctx.control.approveArtifact(issue.id, plan1.id, 1, {}),
+        /Revise this plan first: built on spec v1; spec is now v2/,
+      );
+      assert.equal(ctx.runtime.getArtifact(plan1.id)!.approvedAt, null);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("approves an artifact, turns plan_ready into idle, and lists artifacts with stale and laneLabel", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "A", body: "" });
+      addArtifact(ctx, issue.id, ctx.design, "SPEC", { approve: true });
+      await stagePlanReady(ctx, issue.id, ctx.plan.id, "PLAN");
+      const plan1 = ctx.runtime.listArtifacts(issue.id).find((a) => a.laneId === ctx.plan.id)!;
+      const events: string[] = [];
+      ctx.control.subscribe((e) => events.push(e.detail));
+      ctx.control.markArtifactViewed(plan1.id);
+      assert.equal(events.length, 1);
+      ctx.control.markArtifactViewed(plan1.id);
+      assert.equal(events.length, 1);
+
+      const card = await ctx.control.approveArtifact(issue.id, plan1.id, 1, {});
+      assert.equal(card.execution.status, "idle");
+      assert.ok(ctx.runtime.getArtifact(plan1.id)!.approvedAt);
+      const listed = await ctx.control.listCardArtifacts(issue.id);
+      assert.equal(listed.length, 2);
+      assert.ok(listed.every((a) => a.stale === false));
+      assert.deepEqual(
+        listed.map((a) => a.laneLabel).sort(),
+        [ctx.design.label, ctx.plan.label].sort(),
+      );
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("refuses approvePlanAndBuild on a card with artifacts", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "P", body: "" });
+      addArtifact(ctx, issue.id, ctx.design, "SPEC", { approve: true });
+      await assert.rejects(
+        () => ctx.control.approvePlanAndBuild(issue.id),
+        /This card uses stage columns; review the plan in its drawer\./,
+      );
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("guards a public build dispatch of a card in Plan with an unviewed plan", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "G", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, ctx.plan.id);
+      addArtifact(ctx, issue.id, ctx.plan, "PLAN");
+      await assert.rejects(() => ctx.control.dispatch(issue.id, "build"), /Review plan v1 first/);
+      assert.equal(ctx.worktrees.provisioned.length, 0);
+      assert.equal(ctx.runtime.getExecution(issue.id).status, "idle");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("demands a confirm when a build column drop approves the plan", async () => {
+    const ctx = setup();
+    try {
+      const { ConfirmRequiredError } = await import("../src/runtime/MissionControl.ts");
+      const ship = ctx.control.createCustomLane({ label: "Ship", anchor: "before_done", onDrop: "build" });
+      const issue = await ctx.tracker.createIssue({ title: "C", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, ctx.plan.id);
+      const plan1 = addArtifact(ctx, issue.id, ctx.plan, "PLAN", { view: true });
+      await assert.rejects(() => ctx.control.placeCardInCustomLane(issue.id, ship.id), ConfirmRequiredError);
+      assert.equal(ctx.worktrees.provisioned.length, 0);
+      assert.equal(ctx.runtime.getArtifact(plan1.id)!.approvedAt, null);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("demands a confirm for a public build dispatch that would leave out a plan draft", async () => {
+    const ctx = setup();
+    try {
+      const { ConfirmRequiredError } = await import("../src/runtime/MissionControl.ts");
+      const issue = await ctx.tracker.createIssue({ title: "D", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, ctx.design.id);
+      const spec = addArtifact(ctx, issue.id, ctx.design, "SPEC", { approve: true });
+      addArtifact(ctx, issue.id, ctx.plan, "PLAN DRAFT", { upstream: spec.id });
+      await assert.rejects(() => ctx.control.dispatch(issue.id, "build"), ConfirmRequiredError);
+      assert.equal(ctx.worktrees.provisioned.length, 0);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("does not leave an approval behind when the build is blocked after the awaits", async () => {
+    const ctx = setup();
+    try {
+      const blocker = await ctx.tracker.createIssue({ title: "Blocker", body: "" });
+      ctx.tracker.closeIssue(blocker.id);
+      const issue = await ctx.tracker.createIssue({ title: "Blocked", body: "" });
+      ctx.tracker.addDependency(issue.id, blocker.id);
+      // The cached dependency still reads "met"; verification at dispatch finds it open again.
+      await ctx.tracker.setIssueState(blocker.id, "open");
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, ctx.plan.id);
+      const plan1 = addArtifact(ctx, issue.id, ctx.plan, "PLAN", { view: true });
+
+      await assert.rejects(
+        () => ctx.control.moveCard(issue.id, "in_progress", { confirmed: true }),
+        /blocked by/i,
+      );
+      assert.equal(ctx.runtime.getArtifact(plan1.id)!.approvedAt, null);
+      assert.equal(ctx.worktrees.provisioned.length, 0);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("approves the spec and moves without launching (row z)", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "Z", body: "" });
+      const spec1 = addArtifact(ctx, issue.id, ctx.design, "SPEC 1", { approve: true });
+      addArtifact(ctx, issue.id, ctx.plan, "PLAN 1", { approve: true, upstream: spec1.id });
+      const spec2 = addArtifact(ctx, issue.id, ctx.design, "SPEC 2", { view: true });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, ctx.design.id);
+
+      const res = await ctx.control.moveCard(issue.id, ctx.plan.id, { confirmed: true });
+      assert.equal(res.consequence.kind, "move");
+      assert.ok(ctx.runtime.getArtifact(spec2.id)!.approvedAt);
+      assert.equal(res.card.displayLane, ctx.plan.id);
+      assert.equal(ctx.bridge.launchedThreads.length, 0);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("launches a stage run when a card is dropped on a stage lane via placeCardInCustomLane", async () => {
+    const ctx = setup();
+    try {
+      const fresh = await ctx.tracker.createIssue({ title: "F", body: "" });
+      const res = await ctx.control.placeCardInCustomLane(fresh.id, ctx.design.id);
+      assert.equal(res.dispatchedMode, "plan");
+      assert.equal(ctx.runtime.getExecution(fresh.id).stageLaneId, ctx.design.id);
+
+      // Task 6 interim regression: a card with artifacts dropped on a stage lane no longer hits "Use the Plan stage".
+      const withSpec = await ctx.tracker.createIssue({ title: "W", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, withSpec.id, ctx.design.id);
+      addArtifact(ctx, withSpec.id, ctx.design, "SPEC", { approve: true });
+      await ctx.control.placeCardInCustomLane(withSpec.id, ctx.plan.id);
+      assert.equal(ctx.runtime.getExecution(withSpec.id).stageLaneId, ctx.plan.id);
+      assert.equal(ctx.bridge.launchedThreads.length, 2);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("computes drops for every lane but the card's own, without artifact markdown", async () => {
+    const ctx = setup();
+    try {
+      const inDesign = await ctx.tracker.createIssue({ title: "1", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, inDesign.id, ctx.design.id);
+      addArtifact(ctx, inDesign.id, ctx.design, "SECRET-SPEC-MARKDOWN", { view: true });
+      const inPlan = await ctx.tracker.createIssue({ title: "2", body: "" });
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, inPlan.id, ctx.plan.id);
+      addArtifact(ctx, inPlan.id, ctx.plan, "PLAN", {});
+      const queued = await ctx.tracker.createIssue({ title: "3", body: "" });
+      addArtifact(ctx, queued.id, ctx.design, "SPEC", { approve: true });
+
+      const cards = await ctx.control.listCards();
+      assert.equal(cards.length, 3);
+      for (const card of cards) {
+        assert.ok(card.drops["in_progress"], `${card.key} has an in_progress drop`);
+        assert.equal(card.drops[card.displayLane], undefined);
+      }
+      const design = cards.find((c) => c.id === inDesign.id)!;
+      assert.equal(design.drops[ctx.plan.id]?.kind, "launch_stage");
+      assert.ok(!JSON.stringify(design.drops).includes("SECRET-SPEC-MARKDOWN"));
+      assert.equal(cards.find((c) => c.id === inPlan.id)!.drops["in_progress"]?.kind, "review");
+      const queuedDrop = cards.find((c) => c.id === queued.id)!.drops["in_progress"]!;
+      assert.equal(queuedDrop.kind, "build");
+      assert.ok(queuedDrop.kind === "build" && queuedDrop.send.sendIds.length === 1);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("has no drops entries on a board without stage columns (K2)", async () => {
+    const ctx = setup(null);
+    try {
+      ctx.control.createCustomLane({ label: "Park" });
+      ctx.control.createCustomLane({ label: "Proposal", onDrop: "plan" });
+      ctx.control.createCustomLane({ label: "Ship", anchor: "before_done", onDrop: "build" });
+      await ctx.tracker.createIssue({ title: "K", body: "" });
+      const cards = await ctx.control.listCards();
+      for (const card of cards) assert.deepEqual(card.drops, {});
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+});

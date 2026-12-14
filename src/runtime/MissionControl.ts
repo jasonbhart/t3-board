@@ -1,6 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { planSend, stageLaneRefs, stageSnapshots, type StageLaneRef } from "../domain/artifacts.ts";
+import {
+  artifactLabel,
+  isArtifactStale,
+  planSend,
+  stageLaneRefs,
+  stageSnapshots,
+  type StageLaneRef,
+} from "../domain/artifacts.ts";
+import { dropConsequence, type DropCard, type DropConsequence } from "../domain/dropConsequence.ts";
 import {
   buildOrderedBoardLanes,
   canParkCardInCustomLane,
@@ -12,13 +20,16 @@ import {
 } from "../domain/stages.ts";
 import type { BoardLane } from "../domain/stages.ts";
 import type {
+  AnyLaneId,
   BoardCardView,
   BoardLaneView,
   CardArtifact,
+  CardExecution,
   CustomLaneAnchor,
   CustomLaneDropAction,
   CustomLaneId,
   CustomLaneRecord,
+  DropView,
   ExecutionMode,
   IssuePullRequest,
   PrFixContext,
@@ -54,6 +65,67 @@ export interface DispatchOptions {
   readonly stageLaneId?: CustomLaneId;
   /** Feedback recorded with a stage launch; it becomes the new revision's `feedback`. */
   readonly stageFeedback?: string;
+}
+
+/** Internal: `moveCard` hands `dispatch` the consequence it resolved, so `dispatch` can re-check it (C10). */
+interface InternalDispatchOptions extends DispatchOptions {
+  readonly resolved?: { readonly consequence: DropConsequence };
+}
+
+/**
+ * The drop needs the user's confirmation, or it changed since it was resolved. `consequence` is the
+ * server's current answer; the UI re-prompts with its label.
+ */
+export class ConfirmRequiredError extends Error {
+  readonly consequence: DropConsequence;
+  constructor(consequence: DropConsequence) {
+    super("label" in consequence && consequence.label ? consequence.label : "Confirm this move first.");
+    this.name = "ConfirmRequiredError";
+    this.consequence = consequence;
+  }
+}
+
+/** `DropConsequence` without artifact markdown, for the board view and HTTP responses. */
+export function toDropView(c: DropConsequence): DropView {
+  if (c.kind !== "launch_stage" && c.kind !== "build") return c;
+  return {
+    ...c,
+    send: {
+      sendIds: c.send.send.map((a) => a.id),
+      notSent: c.send.notSent.map((n) => ({ id: n.artifact.id, why: n.why })),
+    },
+  };
+}
+
+/** What C10 compares: kind, rule, target, approval, confirm and the send ids/notSent; never the label alone. */
+function resolutionKey(c: DropConsequence): string {
+  const v = toDropView(c);
+  return JSON.stringify({
+    kind: v.kind,
+    rule: v.rule,
+    target: v.kind === "launch_stage" ? v.laneId : v.kind === "build" ? v.target : null,
+    approves: "approves" in v ? v.approves : null,
+    confirm: "confirm" in v ? v.confirm : false,
+    send: "send" in v ? v.send : null,
+  });
+}
+
+/** Board data `toCardView` reads; `listCards` loads it once for every card. */
+interface BoardContext {
+  readonly lanes: readonly BoardLaneView[];
+  readonly customLaneIds: ReadonlySet<string>;
+  readonly stageRefs: readonly StageLaneRef[];
+  readonly priorities?: ReadonlyMap<string, { readonly rank: number; readonly lane: BoardLane }>;
+  readonly placements?: ReadonlyMap<string, { readonly laneId: CustomLaneId; readonly rank: number }>;
+  readonly artifactsByCard?: ReadonlyMap<string, readonly CardArtifact[]>;
+}
+
+interface ResolvedCard {
+  readonly execution: CardExecution;
+  readonly systemLane: BoardLane;
+  readonly displayLane: AnyLaneId;
+  readonly placementRank: number | null;
+  readonly artifacts: readonly CardArtifact[];
 }
 
 export interface AgentReportResult {
@@ -256,27 +328,14 @@ export class MissionControl {
 
   async listCards(): Promise<readonly BoardCardView[]> {
     const issues = await this.tracker.listIssues();
-    const priorities = this.runtime.getPriorities(this.tracker.scope);
-    const placements = this.runtime.getCardPlacements(this.tracker.scope);
-    const lanes = this.runtime.listCustomLanes(this.tracker.scope);
-    const customLaneIds = new Set(lanes.map((l) => l.id));
-    const stageRefs = stageLaneRefs(lanes);
-    const artifacts = this.runtime.listArtifactsForScope(this.tracker.scope);
-    return issues.map((issue) =>
-      this.toCardView(issue, priorities, placements, customLaneIds, stageRefs, artifacts),
-    );
+    const ctx = this.boardContext(true);
+    return issues.map((issue) => this.toCardView(issue, ctx));
   }
 
   async getCard(cardIdOrKey: string): Promise<BoardCardView | null> {
     const issue = await this.tracker.getIssue(cardIdOrKey);
     if (!issue) return null;
-    const priorities = this.runtime.getPriorities(this.tracker.scope);
-    const placements = this.runtime.getCardPlacements(this.tracker.scope);
-    const lanes = this.runtime.listCustomLanes(this.tracker.scope);
-    const customLaneIds = new Set(lanes.map((l) => l.id));
-    const stageRefs = stageLaneRefs(lanes);
-    const artifacts = this.runtime.listArtifactsForScope(this.tracker.scope);
-    return this.toCardView(issue, priorities, placements, customLaneIds, stageRefs, artifacts);
+    return this.toCardView(issue, this.boardContext(true));
   }
 
   // ── Custom Columns & Transition Instructions ──────────────────────────────
@@ -359,6 +418,20 @@ export class MissionControl {
     const lane = this.runtime.getCustomLane(this.tracker.scope, laneId);
     if (!lane) throw new Error(`Custom column not found: ${laneId}`);
 
+    // A stage lane, or a build column for a card with artifacts, goes through the drop consequence (C6).
+    // A drop that needs a confirm fails here; the UI sends those through `moveCard` (`/move`).
+    const consequence = this.consequenceFor(issue, lane.id);
+    if (consequence.kind !== "legacy" && consequence.kind !== "reorder") {
+      const moved = await this.moveCard(issue.id, lane.id, { confirmed: false });
+      const dispatchedMode: ExecutionMode | undefined =
+        moved.consequence.kind === "launch_stage"
+          ? "plan"
+          : moved.consequence.kind === "build"
+            ? "build"
+            : undefined;
+      return dispatchedMode ? { card: moved.card, dispatchedMode } : { card: moved.card };
+    }
+
     const exec = this.runtime.getExecution(issue.id);
     const systemLane = deriveCardLane(issue, exec);
 
@@ -379,6 +452,142 @@ export class MissionControl {
     this.runtime.setCardPlacement(this.tracker.scope, issue.id, lane.id);
     this.emit(`Moved ${issue.key} to "${lane.label}"`, issue.id);
     return { card: this.toCardView(issue) };
+  }
+
+  /**
+   * Resolve a drop from fresh state (C6) and carry it out. Confirm drops need `confirmed`; a `review`
+   * changes nothing and tells the UI to open the drawer. Unlabeled legacy drops use the standard routes.
+   */
+  async moveCard(
+    cardIdOrKey: string,
+    target: AnyLaneId,
+    opts: { readonly confirmed?: boolean } = {},
+  ): Promise<{ readonly card: BoardCardView; readonly consequence: DropConsequence }> {
+    const issue = await this.tracker.getIssue(cardIdOrKey);
+    if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
+    const consequence = this.consequenceFor(issue, target);
+
+    if (consequence.kind === "reorder") return { card: this.toCardView(issue), consequence };
+    if (consequence.kind === "legacy") throw new Error("Use the standard move for this drop");
+    if (consequence.kind === "refused") throw new Error(consequence.label);
+    if ("confirm" in consequence && consequence.confirm && !opts.confirmed) {
+      throw new ConfirmRequiredError(consequence);
+    }
+
+    switch (consequence.kind) {
+      case "review":
+        return { card: this.toCardView(issue), consequence };
+      case "move": {
+        const laneId = target as CustomLaneId;
+        const exec = this.runtime.getExecution(issue.id);
+        // One synchronous section: approve, import, place, re-base.
+        if (consequence.approves !== null) {
+          const art = this.runtime.getArtifact(consequence.approves);
+          if (!art) throw new Error(`Artifact ${consequence.approves} not found.`);
+          this.runtime.setArtifactApproved(art.id, art.revision);
+        }
+        if (consequence.importLegacyPlan && exec.planMarkdown) {
+          this.runtime.insertArtifact({
+            scope: this.tracker.scope,
+            cardId: issue.id,
+            laneId,
+            stageKind: "plan",
+            markdown: exec.planMarkdown,
+            source: "legacy",
+            feedback: null,
+            threadId: exec.activeThreadId,
+            threadUrl: exec.activeThreadUrl,
+            upstreamArtifactId: null,
+          });
+        }
+        this.runtime.setCardPlacement(this.tracker.scope, issue.id, laneId);
+        this.runtime.resetAfterMove(issue.id);
+        const lane = this.runtime.getCustomLane(this.tracker.scope, laneId);
+        this.emit(`Moved ${issue.key} to "${lane?.label ?? laneId}"`, issue.id);
+        return { card: this.toCardView(issue), consequence };
+      }
+      case "launch_stage": {
+        const res = await this.launch(issue.id, "plan", {
+          stageLaneId: consequence.laneId,
+          resolved: { consequence },
+        });
+        return { card: res.card, consequence };
+      }
+      case "build": {
+        const buildColumn =
+          target.startsWith("custom:") &&
+          this.runtime.getCustomLane(this.tracker.scope, target)?.onDrop === "build";
+        const res = await this.launch(issue.id, "build", {
+          ...(buildColumn ? { sourceLaneId: target as CustomLaneId } : {}),
+          resolved: { consequence },
+        });
+        return { card: res.card, consequence };
+      }
+    }
+  }
+
+  /**
+   * Approve an artifact revision (stale ones are refused). A `plan_ready` card becomes `idle`.
+   * With `launchNext`, the card then moves there; the approval is already done, so rule 6 passes.
+   */
+  async approveArtifact(
+    cardIdOrKey: string,
+    artifactId: string,
+    expectedRevision: number,
+    opts: { readonly launchNext?: AnyLaneId | null } = {},
+  ): Promise<BoardCardView> {
+    const issue = await this.tracker.getIssue(cardIdOrKey);
+    if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
+    const artifact = this.runtime.getArtifact(artifactId);
+    if (!artifact || artifact.cardId !== issue.id) {
+      throw new Error(`Artifact ${artifactId} not found on ${issue.key}.`);
+    }
+    const all = this.runtime.listArtifacts(issue.id);
+    if (isArtifactStale(artifact, all)) throw new Error(staleMessage(artifact, all));
+    this.runtime.setArtifactApproved(artifact.id, expectedRevision);
+    if (this.runtime.getExecution(issue.id).status === "plan_ready") {
+      this.runtime.resetAfterMove(issue.id);
+    }
+    this.emit(`Approved ${artifactLabel(artifact.stageKind, artifact.revision)} for ${issue.key}`, issue.id);
+    if (opts.launchNext) {
+      return (await this.moveCard(issue.id, opts.launchNext, { confirmed: true })).card;
+    }
+    return this.toCardView(issue);
+  }
+
+  /** The card an artifact of this board belongs to (the approve route names only the artifact). */
+  artifactCardId(artifactId: string): string {
+    return this.scopedArtifact(artifactId).cardId;
+  }
+
+  private scopedArtifact(artifactId: string): CardArtifact {
+    const artifact = this.runtime.getArtifact(artifactId);
+    if (!artifact || artifact.scope !== this.tracker.scope) throw new Error(`Artifact ${artifactId} not found.`);
+    return artifact;
+  }
+
+  /** Record the first view of an artifact; that view changes `drops`, so it emits a board change. */
+  markArtifactViewed(artifactId: string): boolean {
+    const artifact = this.scopedArtifact(artifactId);
+    if (artifact.viewedAt !== null) return false;
+    this.runtime.markArtifactViewed(artifactId);
+    this.emit(`Viewed ${artifactLabel(artifact.stageKind, artifact.revision)}`, artifact.cardId);
+    return true;
+  }
+
+  async listCardArtifacts(
+    cardIdOrKey: string,
+  ): Promise<readonly (CardArtifact & { readonly stale: boolean; readonly laneLabel: string | null })[]> {
+    const issue = await this.tracker.getIssue(cardIdOrKey);
+    if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
+    const all = this.runtime.listArtifacts(issue.id);
+    const lanes = this.runtime.listCustomLanes(this.tracker.scope);
+    return all.map((a) => ({
+      ...a,
+      stale: isArtifactStale(a, all),
+      // Null for a deleted lane: the UI groups these under "Earlier stages".
+      laneLabel: lanes.find((l) => l.id === a.laneId)?.label ?? null,
+    }));
   }
 
   getTransitionInstructions(): TransitionInstructions {
@@ -498,6 +707,15 @@ export class MissionControl {
     mode: ExecutionMode,
     options?: DispatchOptions,
   ): Promise<{ readonly card: BoardCardView; readonly stepId: string; readonly stepToken: string }> {
+    // `resolved` is internal to `moveCard`; a public caller never skips the handoff guard with it.
+    return this.launch(cardIdOrKey, mode, options ? { ...options, resolved: undefined } : undefined);
+  }
+
+  private async launch(
+    cardIdOrKey: string,
+    mode: ExecutionMode,
+    options?: InternalDispatchOptions,
+  ): Promise<{ readonly card: BoardCardView; readonly stepId: string; readonly stepToken: string }> {
     let issue = await this.tracker.getIssue(cardIdOrKey);
     if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
 
@@ -507,6 +725,7 @@ export class MissionControl {
     let stageLane: StageLaneRef | null = null;
     let upstreamArtifacts: readonly CardArtifact[] = [];
     let stageUpstreamArtifactId: string | null = null;
+    const stageIds = new Set<string>(stageRefs.map((r) => r.id));
     if (options?.stageLaneId !== undefined) {
       if (mode !== "plan") throw new Error("A stage column can only be launched in plan mode.");
       const idx = stageRefs.findIndex((r) => r.id === options.stageLaneId);
@@ -516,8 +735,8 @@ export class MissionControl {
       upstreamArtifacts = sent.send;
       stageUpstreamArtifactId = sent.headId;
     } else if (mode === "plan") {
-      const stageIds = new Set<string>(stageRefs.map((r) => r.id));
-      if (cardArtifacts.length > 0 || stageIds.has(this.toCardView(issue).displayLane)) {
+      const displayLane = this.resolveCard(issue, this.boardContext(false)).displayLane;
+      if (cardArtifacts.length > 0 || stageIds.has(displayLane)) {
         throw new Error("Use the Plan stage");
       }
     } else if (mode === "build" && cardArtifacts.length > 0) {
@@ -592,6 +811,38 @@ export class MissionControl {
       ? this.runtime.getCustomLane(this.tracker.scope, effectiveSourceLaneId)
       : null;
 
+    // Handoff integrity (spec §3.3, C10). Synchronous from here to `claimStep`: nothing is awaited between
+    // the final recompute and the claim, and an approval is written inside the claim transaction.
+    let approve: { readonly id: string; readonly revision: number } | null = null;
+    const ignoreBlocked = options?.forceIgnoreDependencies === true;
+    if (options?.resolved) {
+      const expected = options.resolved.consequence;
+      const target: AnyLaneId | null =
+        expected.kind === "launch_stage" ? expected.laneId : expected.kind === "build" ? expected.target : null;
+      const fresh = target === null ? expected : this.consequenceFor(issue, target, ignoreBlocked);
+      if (
+        (fresh.kind !== "launch_stage" && fresh.kind !== "build") ||
+        resolutionKey(fresh) !== resolutionKey(expected)
+      ) {
+        throw new ConfirmRequiredError(fresh);
+      }
+      upstreamArtifacts = fresh.send.send;
+      if (fresh.kind === "launch_stage") stageUpstreamArtifactId = fresh.send.headId;
+      if (fresh.approves !== null) {
+        const art = this.runtime.getArtifact(fresh.approves);
+        if (!art) throw new Error(`Artifact ${fresh.approves} not found.`);
+        approve = { id: art.id, revision: art.revision };
+      }
+    } else if (mode === "build") {
+      const card = this.resolveCard(issue, this.boardContext(false));
+      if (card.artifacts.length > 0 || stageIds.has(card.displayLane)) {
+        const guard = this.consequenceFor(issue, "in_progress", ignoreBlocked);
+        if (guard.kind === "refused" || guard.kind === "review") throw new Error(guard.label);
+        if ("approves" in guard && guard.approves !== null) throw new Error(guard.label);
+        if ("confirm" in guard && guard.confirm) throw new ConfirmRequiredError(guard);
+      }
+    }
+
     // 1. Acquire EXCLUSIVE transactional step claim BEFORE touching any git worktree!
     const claimed = this.runtime.claimStep({
       scope: this.tracker.scope,
@@ -601,6 +852,7 @@ export class MissionControl {
       targetPrId: targetPr?.id ?? null,
       targetPrNumber: targetPr?.number ?? null,
       requirePlanRevision: options?.requirePlanRevision,
+      ...(approve ? { approveArtifactId: approve.id, approveExpectedRevision: approve.revision } : {}),
       ...(stageLane
         ? {
             stageLaneId: stageLane.id,
@@ -754,6 +1006,9 @@ export class MissionControl {
     const opts = typeof options === "string" ? { extraInstruction: options } : (options ?? {});
     const issue = await this.tracker.getIssue(cardIdOrKey);
     if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
+    if (this.runtime.listArtifacts(issue.id).length > 0) {
+      throw new Error("This card uses stage columns; review the plan in its drawer.");
+    }
     const exec = this.runtime.getExecution(issue.id);
     if (exec.status !== "plan_ready" || !exec.planMarkdown || exec.planRevision < 1) {
       throw new Error(`Cannot approve plan for ${issue.key}: no proposed plan is waiting for approval.`);
@@ -1234,48 +1489,95 @@ export class MissionControl {
     return lines.join("\n");
   }
 
-  private toCardView(
-    issue: TrackerIssue,
-    priorities?: ReadonlyMap<string, { readonly rank: number; readonly lane: BoardLane }>,
-    placements?: ReadonlyMap<string, { readonly laneId: CustomLaneId; readonly rank: number }>,
-    customLaneIds?: ReadonlySet<string>,
-    stageRefs?: readonly StageLaneRef[],
-    artifactsByCard?: ReadonlyMap<string, readonly CardArtifact[]>,
-  ): BoardCardView {
+  private boardContext(full: boolean): BoardContext {
+    const records = this.runtime.listCustomLanes(this.tracker.scope);
+    const lanes = buildOrderedBoardLanes(records);
+    const base: BoardContext = {
+      lanes,
+      customLaneIds: new Set(records.map((l) => l.id)),
+      stageRefs: stageLaneRefs(lanes),
+    };
+    if (!full) return base;
+    return {
+      ...base,
+      priorities: this.runtime.getPriorities(this.tracker.scope),
+      placements: this.runtime.getCardPlacements(this.tracker.scope),
+      artifactsByCard: this.runtime.listArtifactsForScope(this.tracker.scope),
+    };
+  }
+
+  private resolveCard(issue: TrackerIssue, ctx: BoardContext): ResolvedCard {
     const execution = this.runtime.getExecution(issue.id);
     const systemLane = deriveCardLane(issue, execution);
-    const placementEntry = placements
-      ? placements.get(issue.id)
+    const placementEntry = ctx.placements
+      ? ctx.placements.get(issue.id)
       : (() => {
           const lid = this.runtime.getCardPlacement(this.tracker.scope, issue.id);
           return lid ? { laneId: lid, rank: 0 } : undefined;
         })();
-    const laneRecords = customLaneIds && stageRefs ? null : this.runtime.listCustomLanes(this.tracker.scope);
-    const validIds = customLaneIds ?? new Set((laneRecords ?? []).map((l) => l.id));
-    const stages = stageRefs ?? stageLaneRefs(laneRecords ?? []);
-    const stageIds = new Set<string>(stages.map((r) => r.id));
-    const cardArtifacts = artifactsByCard
-      ? (artifactsByCard.get(issue.id) ?? [])
+    const artifacts = ctx.artifactsByCard
+      ? (ctx.artifactsByCard.get(issue.id) ?? [])
       : this.runtime.listArtifacts(issue.id);
     const displayLane = resolveDisplayLane(
       systemLane,
       issue,
       execution,
       placementEntry?.laneId ?? null,
-      validIds,
-      stageIds,
+      ctx.customLaneIds,
+      new Set<string>(ctx.stageRefs.map((r) => r.id)),
     );
+    return {
+      execution,
+      systemLane,
+      displayLane,
+      placementRank: displayLane !== systemLane && placementEntry ? placementEntry.rank : null,
+      artifacts,
+    };
+  }
+
+  /** The pure drop decision's input; `blockedBy` comes from the cached dependencies (no network call). */
+  private dropCardOf(issue: TrackerIssue, card: ResolvedCard, ignoreBlocked = false): DropCard {
+    const exec = card.execution;
+    return {
+      displayLane: card.displayLane,
+      lane: card.systemLane,
+      status: exec.status,
+      hasWorktree: exec.worktreePath !== null,
+      hasOpenPr: issue.pullRequests.some((pr) => pr.state === "open"),
+      blockedBy: ignoreBlocked ? [] : issue.dependencies.filter((d) => !d.met).map((d) => d.key),
+      hasLegacyPlan: Boolean(exec.planMarkdown) && exec.planRevision >= 1,
+      artifacts: card.artifacts,
+    };
+  }
+
+  /** Recompute, from fresh state, what dropping the card on `target` does (C6: decided on the server). */
+  private consequenceFor(issue: TrackerIssue, target: AnyLaneId, ignoreBlocked = false): DropConsequence {
+    const ctx = this.boardContext(false);
+    return dropConsequence(this.dropCardOf(issue, this.resolveCard(issue, ctx), ignoreBlocked), target, ctx.lanes);
+  }
+
+  private toCardView(issue: TrackerIssue, ctx: BoardContext = this.boardContext(false)): BoardCardView {
+    const card = this.resolveCard(issue, ctx);
+    const { execution, systemLane, displayLane, artifacts: cardArtifacts } = card;
+    const stages = ctx.stageRefs;
     const displayedStageRef = stages.find((r) => r.id === displayLane);
     const snapshots = stageSnapshots(stages, cardArtifacts);
     const snapshot = displayedStageRef ? snapshots.get(displayedStageRef.id) : undefined;
     const attentionStage = execution.stageLaneId ? snapshots.get(execution.stageLaneId) : snapshot;
     const rank =
-      displayLane !== systemLane && placementEntry
-        ? placementEntry.rank
-        : (() => {
-            const entry = priorities?.get(issue.id);
-            return entry && entry.lane === systemLane ? entry.rank : null;
-          })();
+      card.placementRank ??
+      (() => {
+        const entry = ctx.priorities?.get(issue.id);
+        return entry && entry.lane === systemLane ? entry.rank : null;
+      })();
+    const dropCard = this.dropCardOf(issue, card);
+    const drops: Record<string, DropView> = {};
+    for (const lane of ctx.lanes) {
+      if (lane.id === displayLane) continue;
+      const c = dropConsequence(dropCard, lane.id, ctx.lanes);
+      if (c.kind === "legacy" && c.label === undefined) continue;
+      drops[lane.id] = toDropView(c);
+    }
     return {
       ...issue,
       lane: systemLane,
@@ -1293,6 +1595,7 @@ export class MissionControl {
           }
         : null,
       artifactCount: cardArtifacts.length,
+      drops,
     };
   }
 
@@ -1335,6 +1638,19 @@ function stagePresetLines(kind: StageKind, stepToken: string): readonly string[]
     `- When the plan is ready, call \`board_report_status\` with \`status: "plan_ready"\`, \`planMarkdown\` set to the full plan in markdown, \`summary\`, and \`stepToken: "${stepToken}"\`.`,
     fallback,
   ];
+}
+
+/** "Revise this plan first: built on spec v2; spec is now v3". */
+function staleMessage(artifact: CardArtifact, all: readonly CardArtifact[]): string {
+  const noun = (kind: StageKind): string => (kind === "design" ? "spec" : "plan");
+  const head = `Revise this ${noun(artifact.stageKind)} first`;
+  const upstream = all.find((a) => a.id === artifact.upstreamArtifactId);
+  if (!upstream) return `${head}: the revision it was built on is gone`;
+  const sameLane = all.filter((a) => a.laneId === upstream.laneId);
+  const approved = sameLane.filter((a) => a.approvedAt !== null);
+  const current = (approved.length > 0 ? approved : sameLane).reduce((b, a) => (a.revision > b.revision ? a : b));
+  const builtOn = artifactLabel(upstream.stageKind, upstream.revision);
+  return `${head}: built on ${builtOn}; ${noun(upstream.stageKind)} is now v${current.revision}`;
 }
 
 function sanitizeErrorMessage(err: unknown, secretToken: string): string {

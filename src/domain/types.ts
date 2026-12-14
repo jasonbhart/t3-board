@@ -1,4 +1,5 @@
 import type { StageState } from "./artifacts.ts";
+import type { DropConsequence } from "./dropConsequence.ts";
 import type { AttentionBucket, BoardLane } from "./stages.ts";
 
 export type CustomLaneId = `custom:${string}`;
@@ -196,7 +197,23 @@ export interface BoardCardView extends TrackerIssue {
   } | null;
   /** Number of artifact rows for this card. */
   readonly artifactCount: number;
+  /**
+   * What a drop on each board lane (except the card's own) would do, keyed by lane id.
+   * Unlabeled `legacy` drops are omitted: the UI falls through to today's code for a missing entry.
+   */
+  readonly drops: Readonly<Record<string, DropView>>;
 }
+
+/** Artifact ids of a send plan, without the markdown (it would be repeated for every target). */
+export interface DropSendView {
+  readonly sendIds: readonly string[];
+  readonly notSent: readonly { readonly id: string; readonly why: string }[];
+}
+
+type WithSendView<T> = T extends { readonly send: unknown } ? Omit<T, "send"> & { readonly send: DropSendView } : T;
+
+/** `DropConsequence` as the board view and HTTP responses carry it. */
+export type DropView = WithSendView<DropConsequence>;
 
 export interface SyncHealth {
   readonly lastSyncedAt: string | null;

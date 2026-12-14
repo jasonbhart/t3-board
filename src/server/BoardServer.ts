@@ -13,6 +13,7 @@ import {
   LANE_DEFINITIONS,
 } from "../domain/stages.ts";
 import type {
+  AnyLaneId,
   CustomLaneAnchor,
   CustomLaneDropAction,
   CustomLaneId,
@@ -21,7 +22,7 @@ import type {
 } from "../domain/types.ts";
 import type { BoardMcpServer } from "../mcp/McpServer.ts";
 import { BoardHub } from "../runtime/BoardHub.ts";
-import type { MissionControl } from "../runtime/MissionControl.ts";
+import { ConfirmRequiredError, toDropView, type MissionControl } from "../runtime/MissionControl.ts";
 import { RuntimeStore } from "../runtime/RuntimeStore.ts";
 import type { TrackerAdapter } from "../tracker/TrackerAdapter.ts";
 
@@ -125,6 +126,18 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
     "X-Content-Type-Options": "nosniff",
   });
   res.end(JSON.stringify(payload));
+}
+
+/** 409 for a refused action; a confirm-required drop also carries the server's consequence. */
+function sendConflict(res: ServerResponse, err: unknown): void {
+  if (err instanceof ConfirmRequiredError) {
+    return sendJson(res, 409, { error: err.message, consequence: toDropView(err.consequence) });
+  }
+  return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+}
+
+function isAnyLaneId(value: unknown): value is AnyLaneId {
+  return typeof value === "string" && (isBoardLane(value) || isCustomLaneId(value));
 }
 
 function tokensEqual(a: string, b: string): boolean {
@@ -691,6 +704,28 @@ export class BoardServer {
         return card ? sendJson(res, 200, card) : sendJson(res, 404, { error: "Card not found" });
       }
 
+      if (method === "GET" && action === "artifacts") {
+        try {
+          return sendJson(res, 200, { artifacts: await control.listCardArtifacts(cardId) });
+        } catch (err) {
+          return sendJson(res, 404, { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+
+      if (method === "POST" && action === "move") {
+        const body = await readJsonBody(req);
+        const laneId = body["laneId"];
+        if (!isAnyLaneId(laneId)) {
+          return sendJson(res, 400, { error: "laneId must be a board lane or custom column ID" });
+        }
+        try {
+          const result = await control.moveCard(cardId, laneId, { confirmed: body["confirmed"] === true });
+          return sendJson(res, 200, { card: result.card, consequence: toDropView(result.consequence) });
+        } catch (err) {
+          return sendConflict(res, err);
+        }
+      }
+
       if (method === "POST" && action === "dispatch") {
         const body = await readJsonBody(req);
         const modeRaw = String(body["mode"] ?? "build");
@@ -711,7 +746,7 @@ export class BoardServer {
           });
           return sendJson(res, 200, { card: result.card, stepId: result.stepId });
         } catch (err) {
-          return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+          return sendConflict(res, err);
         }
       }
 
@@ -818,8 +853,37 @@ export class BoardServer {
           const result = await control.placeCardInCustomLane(cardId, rawLane);
           return sendJson(res, 200, result);
         } catch (err) {
-          return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+          return sendConflict(res, err);
         }
+      }
+    }
+
+    const artifactMatch = /^\/api\/artifacts\/([^/]+)\/(viewed|approve)$/.exec(url.pathname);
+    if (method === "POST" && artifactMatch?.[1]) {
+      const artifactId = decodeURIComponent(artifactMatch[1]);
+      if (artifactMatch[2] === "viewed") {
+        try {
+          control.markArtifactViewed(artifactId);
+          return sendJson(res, 200, { ok: true });
+        } catch (err) {
+          return sendJson(res, 404, { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      const body = await readJsonBody(req);
+      const expectedRevision = body["expectedRevision"];
+      if (typeof expectedRevision !== "number" || !Number.isInteger(expectedRevision)) {
+        return sendJson(res, 400, { error: "expectedRevision must be an integer" });
+      }
+      const launchNext = body["launchNext"] ?? null;
+      if (launchNext !== null && !isAnyLaneId(launchNext)) {
+        return sendJson(res, 400, { error: "launchNext must be a board lane, a custom column ID or null" });
+      }
+      try {
+        const cardKey = control.artifactCardId(artifactId);
+        const card = await control.approveArtifact(cardKey, artifactId, expectedRevision, { launchNext });
+        return sendJson(res, 200, { card });
+      } catch (err) {
+        return sendConflict(res, err);
       }
     }
 
