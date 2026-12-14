@@ -46,22 +46,37 @@
 
 **C2. Legacy delegation.**
 - Rules 1 and 3 return `{ kind: "legacy" }`. The UI keeps its existing `laneDropHint`/`canDropOnLane`/`handleLaneDrop` code for them.
-- Rule 8 also returns `legacy` when the card has **no artifacts at all**. That is the K2 build path, and today's dispatch already refuses blocked cards.
+- Rule 8 also returns `legacy` when the card has **no artifacts at all and is not displayed in a stage lane**. That is the K2 build path, and today's dispatch already refuses blocked cards.
+  - The stage-lane exception matters. A card launched into Plan that stopped before reporting has no artifacts, but sits in Plan with `lane === "in_progress"`. Today's `canDropOnLane` would refuse it on In Progress, so it takes rule 8 instead.
 - Rule 1 adds a `label` override ("Return to Queue · keeps spec v2") only when the card has artifacts.
 
-**C3. Which artifacts are sent.** For each stage lane that is still on the board and positioned left of the target (every stage lane, for Build):
-- The lane sends its **latest approved** revision if that revision is not stale.
-- The lane reports **"vN draft not sent"** if its latest revision is unapproved.
-- The lane reports **"vN stale, not sent"** if its latest approved revision is stale.
-- Artifacts from deleted lanes are shown in the drawer under "Earlier stages" and are never sent.
+**C3. Which artifacts are sent: head by column order, the rest by lineage.**
+- Spec §3.1 defines the predecessor by column order, but says prompts follow lineage. Both are honored here.
+- **Find the head.** Walk the stage lanes still on the board right-to-left, starting just left of the target (for Build, from the rightmost stage lane). For each lane:
+  - Empty: it is **skipped**.
+  - Latest revision unapproved: report **"vN draft not sent"**, then still check the lane's latest approved revision below.
+  - Latest approved revision stale: report **"vN stale, not sent"** and keep walking.
+  - The first lane whose latest approved revision exists and is not stale is the **head**. Stop walking.
+- **Send.** Send the head, then each ancestor reached through `upstream_artifact_id`, oldest first. Stop at the first stale or missing ancestor.
+- **Unlinked.** Any lane left of the head whose latest approved artifact is not in that lineage is reported as `why: "unlinked"` (label "spec v2 not used by plan v1"). It is not sent and never triggers a confirm, because it is neither a draft nor stale.
+- **Deleted lanes.** Their artifacts are shown in the drawer under "Earlier stages". They are never sent, and never chosen as head, though they may still appear as an ancestor in the lineage.
 
 **C4. `upstream_artifact_id`.**
-- When a stage is launched, this is the id of the **nearest** sent upstream artifact (the last one in lane order), or null.
+- When a stage is launched, this is the id of the **head** from C3, or null.
 - It is stored on `card_execution.stage_upstream_artifact_id` at claim time and copied to the new revision.
 
 **C5. Stale.**
 - An artifact A with `upstream_artifact_id = U` is stale when U is not the highest-revision approved row in U's own `lane_id` for that card.
 - A null upstream is never stale.
+
+**C6. Where `dropConsequence` lives.**
+- Spec §3.3 says `laneDropHint` and `canDropOnLane` are refactored into one pure function.
+- The UI has no bundler and cannot import TypeScript, so the pure function runs on the server and ships per card in the board view.
+- The UI keeps its existing functions only for `legacy` outcomes, which is what guarantees K2.
+
+**C7. Phases.**
+- The tasks group work slightly differently from spec §9: the full ordered rule table and the Design preset land in Phase 1's server tasks.
+- Behavior is unchanged, and everything ships in one release (owner O2).
 
 ## Review Focus
 
@@ -70,7 +85,7 @@
    - Pinned by Task 8: `revise of spec after plan ran messages design thread`.
 2. **A spec is re-approved while Plan is running.**
    - Expected: the arriving plan is stale and is not counted as Needs-you. Dropping it on Build opens the review instead of building.
-   - Pinned by Task 9: K1 step 3.
+   - Pinned by Task 9: K1 step 6, which implements spec K1 item 3.
 3. **A board with a plan-on-drop column (no stage kind) and an idle Queue card.**
    - Expected: the drop launches Plan exactly as today. The card jumps to In Progress and no artifact row is written.
    - Pinned by Task 9: K2.
@@ -78,7 +93,7 @@
    - Expected: the server recomputes, and refuses or asks for a confirm instead of acting on the stale label.
    - Pinned by Task 7: `moveCard recomputes and demands confirm`.
 5. **An artifact path template that resolves outside the worktree** (`../`, absolute paths, or an empty slug from a title with no ASCII characters).
-   - Expected: the path is rejected or falls back to `issue-<n>`, and nothing is written outside the worktree.
+   - Expected: escapes are rejected, an empty slug becomes `untitled`, and nothing is written outside the worktree.
    - Pinned by Task 15: `resolveArtifactPath rejects escapes`.
 
 ---
@@ -174,15 +189,16 @@
     }
     export interface SendPlan {
       readonly send: readonly CardArtifact[];        // in lane order
-      readonly notSent: readonly { readonly artifact: CardArtifact; readonly why: "draft" | "stale" }[];
-      readonly nearestUpstreamId: string | null;     // C4
+      readonly notSent: readonly { readonly artifact: CardArtifact; readonly why: "draft" | "stale" | "unlinked" }[];
+      readonly skipped: readonly CustomLaneId[];     // empty stage lanes walked past (C3)
+      readonly headId: string | null;                // C4
     }
     ```
   - The functions:
     - `isArtifactStale(a: CardArtifact, all: readonly CardArtifact[]): boolean` implements C5.
     - `deriveStageState(laneId, all): StageState`. Stale takes precedence. Otherwise the state comes from `latest`: approved, then viewed, then unviewed. `none` when the lane has no rows.
     - `stageSnapshots(stageLanes: readonly CustomLaneRecord[], all): ReadonlyMap<CustomLaneId, StageSnapshot>`
-    - `planSend(stageLanesLeftOfTarget: readonly CustomLaneRecord[], all): SendPlan` implements C3.
+    - `planSend(stageLanesLeftOfTarget: readonly CustomLaneRecord[], all): SendPlan` implements C3. Lanes are given in board order. `all` includes rows from deleted lanes, so ancestors can still be reached.
     - `artifactLabel(kind: StageKind, revision: number): string` returns `"spec v2"` or `"plan v3"`.
 - Produces in `RuntimeStore`:
   - `insertArtifact(input: Omit<CardArtifact, "id" | "revision" | "createdAt" | "viewedAt" | "approvedAt">): CardArtifact`. Revision is `MAX(revision)+1` per `(card_id, lane_id)`, computed in the same transaction.
@@ -203,9 +219,11 @@
     - Same, but spec v2 only viewed (not approved) → plan is **not** stale, because spec v1 is still the latest approved.
   - Null upstream is never stale.
   - `planSend([design, plan], rows)`:
-    - spec v2 approved, plan v4 draft, plan v3 approved → send `[spec v2, plan v3]`, notSent `[plan v4 draft]`.
-    - plan v3 approved but stale → send `[spec v2]`, notSent `[{plan v3, "stale"}]`.
-    - `nearestUpstreamId` equals the last sent id.
+    - spec v2 approved, plan v4 draft, plan v3 approved (`up = spec v2`) → notSent `[{plan v4, "draft"}]`, then head = plan v3, so send `[spec v2, plan v3]`.
+    - plan v3 approved but stale → notSent `[{plan v3, "stale"}]`, head = spec v2, send `[spec v2]`.
+    - Plan lane empty, spec v2 approved → `skipped = [plan]`, send `[spec v2]`.
+    - plan v1 approved with null upstream, spec v2 approved → send `[plan v1]`, notSent `[{spec v2, "unlinked"}]`.
+    - `headId` equals the last sent id.
   - Reordering lanes in the input array doesn't change `isArtifactStale` results.
 - [ ] **Step 2:** In `test/runtimeStore.test.ts`, test that revisions increment per lane, that `setArtifactApproved` on a non-latest revision throws `/latest/`, and that `markArtifactViewed` twice keeps the first timestamp.
 - [ ] **Step 3:** Run both test files. Expected: FAIL.
@@ -233,7 +251,7 @@
     - `plan_ready`/`stopped`/`failed` → `idle`. Any other status is untouched. The three stage columns are nulled. `orphaned` is never changed.
     - It does not touch placements.
   - `claimResumeStep`: when `stage_lane_id` is set, it keeps the placement and keeps `stage_lane_id`. Otherwise unchanged.
-  - `setCardPlacementRaw(scope, cardId, laneId)` is the existing `setCardPlacement`, reused for moves.
+  - `dismissToQueue` also nulls the three stage columns. Return to Queue is a move that launches nothing (spec §3.2).
 
 - [ ] **Step 1: Write failing tests:**
   - `claimStep({mode:"plan", stageLaneId: L})` → `getCardPlacement === L` and `getExecution().stageLaneId === L`.
@@ -245,6 +263,7 @@
     - `orphaned` stays `orphaned`
     - `running` stays `running`
   - Resume of a stopped stage step keeps the placement.
+  - `dismissToQueue` on a stage card leaves `stageLaneId === null` and keeps its `card_artifacts` rows.
 - [ ] **Step 2:** Run `node --test test/runtimeStore.test.ts`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run `npm run typecheck && npm test`. Expected: PASS. Existing `executionRaces` tests must stay green.
@@ -263,6 +282,10 @@
     - When `parkedLaneId ∈ stageLaneIds`, it returns `parkedLaneId` unless one of these holds: `exec.worktreePath`, an open PR, or `issue.state === "closed"`.
     - Non-stage lanes keep today's logic.
   - `deriveAttentionBucket(issue, exec, stageState?: StageState)`. When `stageState` is `"approved"` or `"stale"`, `plan_ready` does not count as `needs_you`.
+  - `canParkCardInCustomLane(systemLane, issue, exec, fromStage = false)`. This is the stage-aware rule from spec §8.
+    - With `fromStage`, it also returns true for status `idle`, `plan_ready`, `stopped` or `failed`, provided there is no worktree, no open PR and the issue is not closed.
+    - Without `fromStage`, it is unchanged.
+    - `placeCardInCustomLane` passes `fromStage` when the current placement is a stage lane. When parking such a card, it calls `resetAfterMove` after `setCardPlacement`, so the parked card resolves to Queue and displays in the park column.
   - `BoardCardView` gains:
     - `readonly stage: { readonly laneId: CustomLaneId; readonly kind: StageKind; readonly state: StageState; readonly latestRevision: number | null; readonly latestArtifactId: string | null } | null` for the stage it is displayed in.
     - `readonly artifactCount: number`.
@@ -276,6 +299,8 @@
   - Approve the artifact (`runtime.setArtifactApproved`) → `attention !== "needs_you"` and `stage.state === "approved"`.
   - A card with a worktree, placed in the stage, displays in its system lane.
   - Idle card with a stage placement → `displayLane === planLane`.
+  - A `plan_ready` card in Plan, parked in a park column → `displayLane === parkLane`, status `idle`, artifacts kept.
+  - Without stage columns, `canParkCardInCustomLane` returns the same results as before for every status. This is the K2 guard.
 - [ ] **Step 2:** Run `node --test test/missionControl.test.ts`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run `npm run typecheck && npm test`. Expected: PASS.
@@ -317,7 +342,7 @@
 - **Rule 3.** `legacy` when any of these holds:
   - the target is a park column, a plan column without a stage kind, `in_review` or `done`;
   - `card.lane === "in_review" && target === "in_progress"`;
-  - the target is In Progress or a build column **and** `card.artifacts.length === 0` (C2).
+  - the target is In Progress or a build column, `card.artifacts.length === 0`, **and** `card.displayLane` is not a stage lane (C2).
 - **Rule 2.** Status `starting`/`running`/`stopping` → `"Busy"`; `needs_you` → `"Answer the agent first"`; `orphaned` → `"Confirm stop first"`.
 - **Rule 4.** The target is a stage and (`hasWorktree || hasOpenPr || closed`) → `"Already building · revise in its T3 thread"`.
 - **Rule 5.**
@@ -338,6 +363,7 @@
   - Otherwise → `build`. The label is `"Build with {sent list}"`, then:
     - `" · skips {Stage}"` for an empty skipped stage;
     - `" · {label} draft not sent"` or `" · {label} stale, not sent"` for omissions;
+    - `" · {label} not used by {head label}"` for `unlinked`, which never sets `confirm`;
     - `" · creates worktree"` when nothing is omitted.
   - `confirm` is true when anything strictly between is omitted, or when rule 6 approved something.
 
@@ -372,6 +398,8 @@
   | u | in design, spec v3 approved, plan v3 approved but stale | build column | build, "… · plan v3 stale, not sent", confirm true |
   | v | in plan, plan stale | in_progress | review, 6 |
   | w | in plan, artifacts, blockedBy ["#12"] | in_progress | refused, 8, "Blocked by #12" |
+  | x | in plan, stopped, no artifacts | in_progress | build, "Build · skips Plan", confirm false (C2) |
+  | y | in plan, plan v1 approved (null upstream), spec v2 approved | in_progress | build, "Build with plan v1 · spec v2 not used by plan v1", confirm false |
 
   - Add a **totality** test. Enumerate:
     - status ∈ all 9 `ExecutionStatus` values;
@@ -394,10 +422,14 @@
 **Interfaces:**
 - Consumes: `planSend`, `artifactLabel` (Task 2) and the `claimStep` stage fields (Task 3).
 - Produces:
-  - `DispatchOptions` gains `stageLaneId?: CustomLaneId`.
-  - **`dispatch` with `mode: "plan"`.** If `stageLaneId` is unset and the current placement is a stage lane, use that lane. This is how the drawer's Plan button writes to `card_artifacts`. Then:
+  - `DispatchOptions` gains `stageLaneId?: CustomLaneId` and `stageFeedback?: string`.
+  - **`dispatch` with `mode: "plan"`.** Pick the stage lane:
+    - If `stageLaneId` is unset and the current placement is a stage lane, use that lane. This is how the drawer's Plan button writes to `card_artifacts`.
+    - Otherwise, if the card has artifacts, use the first `plan`-kind stage lane on the board.
+    - If there is none, throw `"This card has stage artifacts; add a Plan column to plan it."`. A chain card never writes the legacy slot (spec §3.6).
+  - Then:
     - compute `planSend(stage lanes left of it)`;
-    - pass `stageLaneId`, `stageUpstreamArtifactId = nearestUpstreamId` and `stageFeedback` to `claimStep`.
+    - pass `stageLaneId`, `stageUpstreamArtifactId = headId` and `stageFeedback` to `claimStep`.
   - **`dispatch` with `mode: "build"`, on a card with artifacts:**
     - `approvedPlan = null`;
     - inject the `planSend(all stage lanes)` artifacts;
@@ -453,7 +485,14 @@
       - `move` → `importLegacyPlan` inserts a `source: "legacy"` plan artifact revision 1. Then `setCardPlacement`, then `resetAfterMove`.
       - `launch_stage` → `approves` → `setArtifactApproved`, then `dispatch(id, "plan", { stageLaneId })`.
       - `build` → `approves` → approve, then `dispatch(id, "build", { sourceLaneId if target is a build column })`.
-  - `placeCardInCustomLane`: when the lane has a `stageKind`, it delegates to `moveCard(card, laneId, { confirmed: true })`. Confirmed because the drag UI already confirmed. The route stays.
+  - `placeCardInCustomLane` computes the consequence first.
+    - When it is not `legacy` (a stage lane, or a build column for a card with artifacts), it delegates to `moveCard(card, laneId, { confirmed: false })`. A drop that needs a confirm therefore fails with 409 over `/place`; the UI uses `/move` for these.
+    - `legacy` keeps today's path.
+  - **Dispatch guard (handoff integrity, spec §3.3).**
+    - Public `dispatch(id, "build")` on a card with artifacts, or displayed in a stage, computes `dropConsequence(card, "in_progress")`.
+    - It throws that consequence's label when the kind is `refused` or `review`, or when the consequence `approves` something. Explicit approval goes through `approveArtifact`.
+    - `moveCard` calls dispatch with the internal option `resolved: true`, which skips this guard.
+    - Covered paths: the `/dispatch` route, Resume's fresh-dispatch fallback and build-on-drop columns.
   - `approveArtifact(cardIdOrKey, artifactId, expectedRevision, opts: { readonly launchNext?: AnyLaneId | null })`
     - Refuses stale artifacts with `"Revise this plan first: built on spec v2; spec is now v3"`.
     - Sets `approved_at`. A `plan_ready` status becomes `idle`.
@@ -473,6 +512,8 @@
   - A backward move from plan to design resets `plan_ready` to `idle` and clears `stageLaneId`.
   - Approving a stale artifact rejects with `/Revise this plan first/`.
   - `approvePlanAndBuild` on a card with artifacts rejects.
+  - `dispatch(id, "build")` on a card in Plan with plan v1 unviewed rejects with `/Review plan v1 first/`, and no worktree is provisioned.
+  - `placeCardInCustomLane(buildColumn)` for a card whose drop needs a confirm rejects with `ConfirmRequiredError`.
   - `listCards()[i].drops["in_progress"]` exists for every card.
 - [ ] **Step 2:** In `test/mcpAndServer.test.ts`, assert that `POST /api/cards/:id/move` without `confirmed` on a confirm drop returns 409 with a `consequence.kind`.
 - [ ] **Step 3:** Run. Expected: FAIL.
@@ -480,7 +521,7 @@
 - [ ] **Step 5:** Run `npm run typecheck && npm test`. Expected: PASS.
 - [ ] **Step 6:** Commit: `"Stage columns: server move resolver, approve/viewed routes"`.
 
-### Task 8: `claimReviseStep` and revise
+### Task 8: `claimReviseStep`, revise, and stage Resume
 
 **Files:**
 - Modify: `src/runtime/RuntimeStore.ts`, `src/runtime/MissionControl.ts`, `src/server/BoardServer.ts`
@@ -500,6 +541,10 @@
     - With a null `threadId`, or when `sendThreadMessage` throws an error matching `/not.?found/i`, it calls `markLaunchFailed`. It then falls back to `dispatch(id, "plan", { stageLaneId: artifact.laneId, extraInstruction: <current artifact + feedback> })`.
     - The fallback still writes `stage_lane_id` through the claim, as Task 6 does.
   - Route: `POST /api/artifacts/:id/revise {expectedRevision, feedback}` → 200 `{card}` or 409.
+  - **Stage Resume (spec §3.5).** In `MissionControl.resume`, when `exec.stageLaneId` is set:
+    - The prompt restates the stage's `board_report_status` contract (`` `status: "plan_ready"` `` with `` `planMarkdown` ``, or `` `status: "needs_you"` `` for a question). It doesn't rely on the bare "call board_report_status" line.
+    - If `sendThreadMessage` throws `/not.?found/i`, it calls `markLaunchFailed` and falls back to `dispatch(id, "plan", { stageLaneId: exec.stageLaneId, resolved: true })`, instead of throwing.
+    - An agent that ends in prose is already reconciled to `stopped` (`reconcileThreadStatus`), so Resume is the way back. Nothing captures prose.
 
 - [ ] **Step 1: Write failing tests:**
   - `revise of spec after plan ran messages design thread`:
@@ -509,6 +554,9 @@
     - After the agent reports, spec v2 has `feedback === "tighten scope"`.
   - Revise while `orphaned` throws. Revise after a worktree exists throws.
   - With a missing thread, it falls back to a launched plan thread and the placement stays on the design lane.
+  - Stage Resume:
+    - A stopped Design step resumed via `resume()` sends a message containing `` `status: "plan_ready"` `` and keeps the placement.
+    - With `bridge` throwing `not_found` on `sendThreadMessage`, it launches a fresh plan thread on the same stage lane.
 - [ ] **Step 2:** Run. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run `npm run typecheck && npm test`. Expected: PASS.
@@ -568,12 +616,14 @@
     - "Spec v2 draft"
     - "✓ Spec v2"
     - "⚠ Plan v3 stale"
+    - Stopped or failed: today's badge plus a Resume action.
 
 - [ ] **Step 1:** Implement.
 - [ ] **Step 2:** Run `npm run typecheck && npm test`. Expected: PASS. `mcpAndServer` serves the HTML.
 - [ ] **Step 3: Manual check.** Use the `run` skill to start `npm run demo` and open the board at 1024px wide.
-  - Add "+ Design → Plan".
-  - Queue, Design, Plan, In Progress and In Review are visible without horizontal scrolling. (Spec §6 requires Queue, Plan, In Progress and In Review with a single Plan column. Check both.)
+  - Add "+ Plan column". Queue, Plan, In Progress and In Review are visible together without horizontal scrolling (spec §6 test).
+  - At 960px, In Progress is reachable with one horizontal scroll.
+  - Add "+ Design → Plan" on a fresh board. It must still lay out cleanly; the spec sets no no-scroll requirement here.
   - The hint disappears once a stage column exists.
 - [ ] **Step 4:** Commit: `"Stage columns UI: presets, hint, widths, glyphs, badges"`.
 
@@ -594,6 +644,7 @@
     - A 409 with `consequence.confirm` re-prompts once with the server's label. This covers a stale cache.
     - A response with `consequence.kind === "review"` opens the drawer for `artifactId` with the target preselected (Task 12).
     - A `move` with `offerStart` opens the drawer.
+  - **`canParkCard`** mirrors Task 4's stage-aware rule when the card is displayed in a stage lane. It is unchanged otherwise.
 
 - [ ] **Step 1:** Implement.
 - [ ] **Step 2:** Run `npm run typecheck && npm test`. Expected: PASS.
@@ -621,10 +672,12 @@
     - Stale warning: "built on spec v2; spec is now v3".
     - "T3 thread ↗" link from `activeThreadUrl`.
   - **Body:** `renderMarkdown(artifact.markdown)`. The issue body and summary sit below it in a collapsed `<details>`.
-  - **Viewed ping:**
-    - A 2-second timer starts when the latest revision is rendered and visible (`IntersectionObserver` on the body; the drawer is open).
+  - **Viewed ping (spec §3.4):**
+    - A 2-second timer starts when a revision the user opened is rendered and visible (`IntersectionObserver` on the body, drawer open).
     - It is cancelled on revision switch or close. On fire it sends `POST viewed` once.
-    - An SSE-driven refresh doesn't restart the timer when the same revision id is already on screen.
+    - An automatic refresh does not count:
+      - If the refresh carries the same revision id that is already on screen, the timer keeps running.
+      - If it brings a **new** revision, the drawer keeps showing the old one, adds a "v3 arrived · Show" notice, and starts no timer until the user clicks Show.
   - **Sticky footer:**
     - **Approve & start {next}:** `launchNext` is the next lane right of the stage (the next stage or `in_progress`), or the preselected target from rule 6, then "Approve & build".
     - **Approve only**
@@ -633,7 +686,10 @@
     - The Approve buttons are disabled for stale artifacts, and a stale artifact shows "Revise first".
     - A stage with no artifact shows only **Start {stage}** (calls `POST /api/cards/:id/dispatch {mode:"plan"}`; Task 6 makes `dispatch` pick up the stage placement) and Return to Queue.
   - **Keys:** `Cmd/Ctrl+Enter` approves and starts, but only when the textarea is not focused. Inside the textarea it sends the Revise. `Shift+Enter` is Approve only, `r` focuses Revise, and `Esc` closes.
-  - **Design Q&A:** when `status === "needs_you"`, show `execution.summary` in full as "Agent asks", a multi-line reply box (Enter + Cmd/Ctrl sends to `/reply`) and the thread link.
+  - **Design Q&A:** when `status === "needs_you"`, show:
+    - `execution.summary` in full, as "Agent asks";
+    - a multi-line reply box, where `Cmd/Ctrl+Enter` sends to `/reply` and `r` focuses the box (spec §6);
+    - the thread link.
   - **Earlier stages:** a collapsed section lists artifacts whose `laneLabel === null`, read-only.
   - The legacy Approve & Build button is hidden when `card.artifactCount > 0`.
 
@@ -696,12 +752,14 @@
 - Build path:
   - For each sent artifact whose lane has `artifactPath`, resolve the path and materialize it, with the message `"Add {spec|plan} for #{n}"`.
   - If `committed === false` and files were written, append to the prompt: `### Uncommitted Artifacts` listing the paths, plus "commit these files first".
+  - If two artifacts resolve to the same path, or a path fails to resolve, write none of them. The Build still launches, and the prompt gets a `### Artifact Files Skipped` note with the reason.
 
 - [ ] **Step 1: Write failing tests** in `test/artifactFiles.test.ts`, using a temporary git repo created with `git init` and the pattern from `GitWorktreeProvisioner` in `test/missionControl.test.ts`:
   - `slugify("Fix: Ümlaut & Co!!")` returns `"fix-mlaut-co"`.
   - `slugify("日本語")` returns `"untitled"`.
   - `slugify` of a 60-character title has length ≤ 50 and does not end in `-`.
   - `resolveArtifactPath rejects escapes`: `"../x.md"` and `"/etc/x.md"` throw. `"docs/{date}-{slug}.md"` resolves inside the worktree.
+  - Two lanes with the template `"docs/{slug}.md"` → nothing is written and the build prompt contains `"### Artifact Files Skipped"`.
   - `materializeArtifacts` creates one commit containing both files. Calling it again with the same content skips both and makes no new commit.
   - A failing `pre-commit` hook (`exit 1`) gives `committed: false` and leaves the files on disk.
   - In `test/missionControl.test.ts`, a build with a lane `artifactPath` and a `GitWorktreeProvisioner` produces a first commit on the branch containing the spec file.
@@ -735,14 +793,15 @@
 | §3.2 mode, `stage_lane_id`, claim upsert, sticky rule | 3, 4 |
 | §3.2 stage state, reset on move, badges, attention | 2, 3, 4, 10 |
 | §3.2 Now view | 13 |
-| §3.2 Return to Queue keeps artifacts; Earlier stages | 5 (rule 1), 7 (`listCardArtifacts`), 12 |
+| §3.2 Return to Queue keeps artifacts and resets stage; Earlier stages | 3 (`dismissToQueue`), 5 (rule 1), 7 (`listCardArtifacts`), 12 |
+| §8 stage-aware `canParkCardInCustomLane` | 4, 11 |
 | §3.3 entry rule, ordered rules 0–8, confirm policy | 5, 7, 11 |
-| §3.3 handoff integrity, every launch path | 6, 7 (`moveCard`, `approvePlanAndBuild`, build columns via `placeCardInCustomLane`) |
+| §3.3 handoff integrity, every launch path | 6, 7 (`moveCard`, dispatch guard, `approvePlanAndBuild`, `/place`) |
 | §3.3 `m` menu | 14 |
 | §3.4 drawer, widths, viewed ping, keys | 12 |
-| §3.5 Design loop, explicit final signal, Resume keeps placement | 3, 6, 12 |
+| §3.5 Design loop, explicit final signal, stage Resume and its fallback | 3, 6, 8, 12 |
 | §3.5 `claimReviseStep` | 8 |
-| §3.6 `card_artifacts`, chaining, stale, never send stale | 2, 6, 7 |
+| §3.1 and §3.6 lineage-based prompts, `card_artifacts`, stale, never send stale | 2 (C3, C5), 6, 7 |
 | §3.6 opt-in repo files | 15 |
 | §3.7 Superpowers presets, no file writes | 6 |
 | §6 widths and the 1024px test | 10 |
