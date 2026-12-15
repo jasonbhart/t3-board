@@ -206,6 +206,17 @@
         grid-auto-flow: column;
         grid-auto-columns: minmax(230px, 280px);
       }
+      @media (max-width: 1099px) {
+        .board-grid.has-custom { grid-auto-columns: minmax(185px, 1fr); }
+      }
+      .stage-hint {
+        display: none; align-items: center; gap: 8px;
+        padding: 5px 14px; font-size: 12px; color: var(--muted);
+        border-bottom: 1px solid var(--border);
+      }
+      .stage-hint.show { display: flex; }
+      .stage-hint button { margin-left: auto; }
+      .preset-row { display: flex; gap: 8px; flex-wrap: wrap; }
       .lane-menu-btn {
         opacity: 0;
         padding: 1px 6px;
@@ -437,6 +448,11 @@
     <div id="connBanner" class="banner"></div>
     <div id="syncBanner" class="banner"></div>
 
+    <div id="stageHint" class="stage-hint" role="note">
+      <span>Want a plan before building? Add a Plan column from the column menu</span>
+      <button id="stageHintDismissBtn" class="sm" title="Dismiss" aria-label="Dismiss hint">✕</button>
+    </div>
+
     <div id="workspace" class="workspace">
       <div id="mainPane" class="main-pane">
         <div style="text-align:center;color:var(--muted);padding:32px 12px">Loading issues…</div>
@@ -499,6 +515,10 @@
         <div style="display:flex;justify-content:space-between;align-items:center">
           <strong id="laneModalTitle">Add Column</strong>
           <button id="closeLaneModalBtn" class="sm">Esc</button>
+        </div>
+        <div id="lanePresetRow" class="preset-row">
+          <button id="presetPlanBtn" type="button">+ Plan column</button>
+          <button id="presetDesignPlanBtn" type="button">+ Design → Plan</button>
         </div>
         <input id="laneNameInput" type="text" maxlength="40" placeholder="Column name (e.g. Backlog, Waiting on Client, Draft Proposal)" />
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
@@ -841,10 +861,34 @@
         return Boolean(pr && pr.isDraft && card.execution.status === "idle");
       }
 
+      /** Badge for a card shown in a stage column (spec §3.2); null means "use today's badge". */
+      function stageBadgeHtml(card) {
+        const st = card.stage;
+        if (!st) return null;
+        const ex = card.execution;
+        if (ex.status === "stopping" || ex.status === "stopped" || ex.status === "failed" || ex.status === "orphaned") return null;
+        const name = st.kind === "design" ? "Spec" : "Plan";
+        const ver = st.latestRevision != null ? `${name} v${st.latestRevision}` : name;
+        if (st.state === "stale") return `<span class="chip amber">⚠ ${escapeHtml(ver)} stale</span>`;
+        if (st.state === "approved") return `<span class="chip green">✓ ${escapeHtml(ver)}</span>`;
+        if (ex.status === "starting" || ex.status === "running") {
+          return `<span class="chip blue">${st.kind === "design" ? "Designing…" : "Planning…"}</span>`;
+        }
+        if (ex.status === "needs_you") return `<span class="chip amber">? Agent asked</span>`;
+        if (st.state === "unviewed" || st.state === "viewed") {
+          if (ex.status === "plan_ready") return `<span class="chip amber">${escapeHtml(ver)} ready</span>`;
+          if (ex.status === "idle") return `<span class="chip">${escapeHtml(ver)} draft</span>`;
+        }
+        return null;
+      }
+
       function cardSubtitle(card) {
         const bits = [`<span>${card.key}</span>`];
         const ex = card.execution;
-        if (ex.status === "starting" || ex.status === "running") {
+        const stageBadge = stageBadgeHtml(card);
+        if (stageBadge) {
+          bits.push(stageBadge);
+        } else if (ex.status === "starting" || ex.status === "running") {
           const elapsed = ex.startedAt ? ` · ${relativeTime(ex.startedAt).replace(" ago", "")}` : "";
           bits.push(`<span class="chip blue" data-elapsed-since="${escapeHtml(ex.startedAt || "")}">${ex.mode || "agent"} running${elapsed}</span>`);
         } else if (ex.status === "stopping") {
@@ -909,6 +953,9 @@
           return `${replyBtn}<button class="sm danger" data-action="stop" data-id="${escapeHtml(card.id)}">Stop</button>`;
         }
         if (ex.status === "plan_ready") {
+          if (card.artifactCount > 0) {
+            return `<button class="sm primary" data-action="review" data-id="${escapeHtml(card.id)}">Review</button>`;
+          }
           return `<button class="sm primary" data-action="approve-plan" data-plan-rev="${ex.planRevision}" data-id="${escapeHtml(card.id)}">Approve &amp; Build</button>`;
         }
         if (ex.status === "failed") {
@@ -942,9 +989,16 @@
         if (ex.reportedPrUrl) {
           return `<a class="btn sm" href="${escapeHtml(ex.reportedPrUrl)}" target="_blank" rel="noreferrer" data-stop-prop>Open PR ↗</a>`;
         }
-        if (card.lane === "queue") {
+        if (cardDisplayLane(card) === "queue") {
           const blocked = unmetDeps.length > 0;
-          return `<button class="sm" data-action="dispatch" data-mode="plan" data-id="${escapeHtml(card.id)}">Plan</button><button class="sm" data-action="dispatch" data-mode="build" data-id="${escapeHtml(card.id)}" ${blocked ? "disabled" : ""}>Build</button>`;
+          const hasArtifacts = card.artifactCount > 0;
+          const planBtn = hasArtifacts
+            ? ""
+            : `<button class="sm" data-action="dispatch" data-mode="plan" data-id="${escapeHtml(card.id)}">Plan</button>`;
+          const buildBtn = hasArtifacts
+            ? `<button class="sm" data-action="build-drop" data-id="${escapeHtml(card.id)}" ${blocked ? "disabled" : ""}>Build</button>`
+            : `<button class="sm" data-action="dispatch" data-mode="build" data-id="${escapeHtml(card.id)}" ${blocked ? "disabled" : ""}>Build</button>`;
+          return `${planBtn}${buildBtn}`;
         }
         return "";
       }
@@ -952,6 +1006,7 @@
       function renderMain() {
         const root = document.getElementById("mainPane");
         if (!hasLoadedOnce) return;
+        updateStageHint();
 
         const savedScrollTop = root.scrollTop;
         const savedScrollLeft = root.scrollLeft;
@@ -1280,7 +1335,7 @@
           html.push(`
             <section class="lane" data-lane="${escapeHtml(lane.id)}">
               <div class="lane-head">
-                <span style="display:inline-flex;align-items:center;gap:5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(lane.label)}${dropBadge}</span>
+                <span style="display:inline-flex;align-items:center;gap:5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${lane.stageKind === "design" ? "✎ " : lane.stageKind === "plan" ? "☰ " : ""}${escapeHtml(lane.label)}${dropBadge}</span>
                 <div class="lane-head-right">
                   ${headMenuBtn}
                   ${lane.id === "done" ? doneFilterSelectHtml() : ""}
@@ -1696,6 +1751,10 @@
 
             const id = btn.dataset.id;
             const action = btn.dataset.action;
+            if (action === "review") {
+              openReviewDrawer(id);
+              return;
+            }
             if (action === "focus-reply") {
               focusedCardId = id;
               openDetail(id);
@@ -1759,6 +1818,8 @@
                   body: JSON.stringify(payload),
                 });
                 if (noteInput) noteInput.value = "";
+              } else if (action === "build-drop") {
+                await handleLaneDrop(id, "in_progress");
               } else if (action === "stop") {
                 await api(`/api/cards/${encodeURIComponent(id)}/stop`, { method: "POST" });
               } else if (action === "dismiss") {
@@ -1781,6 +1842,23 @@
           };
         }
       }
+
+      /** Task 12 replaces this with the review drawer; until then show the card detail. */
+      function openReviewDrawer(cardId) {
+        openDetail(cardId);
+      }
+
+      const STAGE_HINT_KEY = "t3b.stageHintDismissed";
+      function updateStageHint() {
+        const el = document.getElementById("stageHint");
+        if (!el) return;
+        const hasStage = (state.lanes || []).some((l) => l.kind === "custom" && l.stageKind);
+        el.classList.toggle("show", !hasStage && localStorage.getItem(STAGE_HINT_KEY) !== "1");
+      }
+      document.getElementById("stageHintDismissBtn").onclick = () => {
+        localStorage.setItem(STAGE_HINT_KEY, "1");
+        updateStageHint();
+      };
 
       function openDetail(cardId) {
         const switchingCards = selectedCardId !== cardId;
@@ -2282,6 +2360,15 @@
         document.getElementById("laneOnDropSelect").value = existing?.onDrop || "park";
         document.getElementById("laneInstructionInput").value = existing?.instruction || "";
         document.getElementById("laneModalError").textContent = "";
+        const presetRow = document.getElementById("lanePresetRow");
+        presetRow.style.display = existing ? "none" : "flex";
+        const freeSlots = 6 - (state.lanes || []).filter((l) => l.kind === "custom").length;
+        const planPresetBtn = document.getElementById("presetPlanBtn");
+        const dpPresetBtn = document.getElementById("presetDesignPlanBtn");
+        planPresetBtn.disabled = freeSlots < 1;
+        planPresetBtn.title = freeSlots < 1 ? "No free custom column slots (max 6)" : "Add a Plan column";
+        dpPresetBtn.disabled = freeSlots < 2;
+        dpPresetBtn.title = freeSlots < 2 ? "Needs 2 free custom column slots (max 6)" : "Add a Design column followed by a Plan column";
         const delBtn = document.getElementById("deleteLaneBtn");
         delBtn.style.display = existing ? "inline-flex" : "none";
         delete delBtn.dataset.armed;
@@ -2297,6 +2384,27 @@
       document.getElementById("closeLaneModalBtn").onclick = closeLaneModal;
       document.getElementById("cancelLaneModalBtn").onclick = closeLaneModal;
       laneModalWrap.onclick = (e) => { if (e.target === laneModalWrap) closeLaneModal(); };
+      for (const [btnId, preset] of [["presetPlanBtn", "plan"], ["presetDesignPlanBtn", "design_plan"]]) {
+        document.getElementById(btnId).onclick = async () => {
+          const errEl = document.getElementById("laneModalError");
+          errEl.textContent = "";
+          const btn = document.getElementById(btnId);
+          btn.disabled = true;
+          try {
+            await api("/api/lanes/preset", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ preset }),
+            });
+            closeLaneModal();
+            scheduleLoadBoard(true);
+          } catch (err) {
+            errEl.textContent = err instanceof Error ? err.message : "Could not add preset.";
+          } finally {
+            btn.disabled = false;
+          }
+        };
+      }
       document.getElementById("saveLaneModalBtn").onclick = async () => {
         const label = document.getElementById("laneNameInput").value.trim();
         const anchor = document.getElementById("laneAnchorSelect").value;
