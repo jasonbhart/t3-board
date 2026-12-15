@@ -43,3 +43,27 @@ describe("stageBadgeHtml (spec §3.2 badge table)", () => {
     assert.equal(text(badge(card("design", "viewed", 2, "idle"))), "Spec v2 draft");
   });
 });
+
+describe("moveMenuTarget (the m key)", () => {
+  const make = (focusedCardId: string | null, doc: unknown) =>
+    new Function("document", "CSS", "focusedCardId", `${grab("moveMenuTarget")}\nreturn moveMenuTarget;`)(
+      doc,
+      { escape: (s: string) => s },
+      focusedCardId,
+    ) as (active: unknown) => unknown;
+
+  it("falls back to the j/k-focused card when the page body has focus, as Enter does (AG6)", () => {
+    const row = { id: "row-7" };
+    const body = { matches: () => false };
+    const doc = {
+      body,
+      querySelector: (sel: string) => (sel === '#mainPane [data-card-id="I_7"]' ? row : null),
+    };
+    assert.equal(make("I_7", doc)(body), row);
+    assert.equal(make(null, doc)(body), null);
+    const cardEl = { matches: (sel: string) => sel === "#mainPane [data-card-id]" };
+    assert.equal(make("I_7", doc)(cardEl), cardEl);
+    const button = { matches: () => false };
+    assert.equal(make("I_7", doc)(button), null, "a focused button keeps its own keys");
+  });
+});

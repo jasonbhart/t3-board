@@ -3273,6 +3273,13 @@
         el.focus();
       }
 
+      /** The card `m` acts on: the focused card row, else the j/k-focused card while the page body has focus (as Enter). */
+      function moveMenuTarget(active) {
+        if (active?.matches?.("#mainPane [data-card-id]")) return active;
+        if (active !== document.body || !focusedCardId) return null;
+        return document.querySelector(`#mainPane [data-card-id="${CSS.escape(focusedCardId)}"]`);
+      }
+
       // Keyboard nav: never hijacks buttons/links or modal controls!
       document.addEventListener("keydown", (e) => {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -3304,9 +3311,10 @@
           openModal();
           return;
         }
-        if (e.key === "m" && !review && active?.matches?.("#mainPane [data-card-id]")) {
+        const moveTarget = e.key === "m" && !review ? moveMenuTarget(active) : null;
+        if (moveTarget) {
           e.preventDefault();
-          openMoveMenu(active);
+          openMoveMenu(moveTarget);
           return;
         }
         const visibleEls = [...document.querySelectorAll("#mainPane [data-card-id]")];
