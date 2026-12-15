@@ -1183,13 +1183,18 @@
         const html = [`<div class="now-list">`];
         let renderedAny = false;
 
-        const renderRow = (card) => {
+        const stageGlyph = (def) => (def?.stageKind === "design" ? "✎ " : def?.stageKind === "plan" ? "☰ " : "");
+        const renderRow = (card, withStageTag = false) => {
+          const stageDef = withStageTag ? findLaneDef(cardDisplayLane(card)) : null;
+          const stageTag = stageDef?.stageKind
+            ? `<span class="chip" title="Stage column">${stageGlyph(stageDef)}${escapeHtml(stageDef.label)}</span>`
+            : "";
           const cls = `${cardAccentClass(card)} ${isIdleDraftCard(card) ? "draft-row" : ""} ${card.id === selectedCardId ? "selected" : ""} ${card.id === focusedCardId ? "focused" : ""}`;
           return `
             <div class="row-card ${cls}" role="button" tabindex="0" data-card-id="${escapeHtml(card.id)}">
               <div class="row-main">
                 <div class="row-title-line"><span class="row-title">${escapeHtml(card.title)}</span></div>
-                <div class="row-sub">${cardSubtitle(card)}</div>
+                <div class="row-sub">${cardSubtitle(card)}${stageTag}</div>
               </div>
               <div class="row-actions">${primaryActionHtml(card)}</div>
             </div>
@@ -1211,7 +1216,7 @@
           renderedAny = true;
           html.push(`<section>`);
           html.push(`<div class="group-head"><span>${g.title} (${items.length})</span></div>`);
-          html.push(`<div class="group-items">${items.map(renderRow).join("")}</div>`);
+          html.push(`<div class="group-items">${items.map((c) => renderRow(c, true)).join("")}</div>`);
           html.push(`</section>`);
         }
 
@@ -1226,7 +1231,7 @@
           const expanded = expandedCustomLanes.has(cl.id);
           html.push(`<section>`);
           html.push(
-            `<div class="group-head"><button class="group-head" style="width:auto;margin:0" data-toggle-custom="${escapeHtml(cl.id)}"><span>${expanded ? "▾ " : "▸ "}${escapeHtml(cl.label)} (${items.length})</span></button></div>`,
+            `<div class="group-head"><button class="group-head" style="width:auto;margin:0" data-toggle-custom="${escapeHtml(cl.id)}"><span>${expanded ? "▾ " : "▸ "}${stageGlyph(cl)}${escapeHtml(cl.label)} (${items.length})</span></button></div>`,
           );
           if (expanded) {
             html.push(`<div class="group-items">${items.map(renderRow).join("")}</div>`);
