@@ -305,6 +305,12 @@
       .card.drop-after { box-shadow: 0 3px 0 0 var(--primary); }
       .card:hover, .card.focused, .card:focus-visible { border-color: var(--border-hover); box-shadow: 0 0 0 1px var(--border-hover); }
       .card.selected { border-color: var(--primary); }
+      .move-menu { position: fixed; z-index: 60; min-width: 240px; max-width: 340px; background: var(--panel, var(--bg)); color: inherit; border: 1px solid var(--border-hover); border-radius: 8px; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.35); outline: none; font-size: 12.5px; }
+      .move-menu-title { padding: 5px 8px 4px; font-size: 11px; color: var(--muted); }
+      .move-menu [role="option"] { display: flex; flex-direction: column; gap: 1px; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
+      .move-menu [role="option"].active { background: var(--border-hover); }
+      .move-menu [role="option"][aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+      .move-menu .mm-hint { font-size: 11px; color: var(--muted); }
       .card.attn-needs { border-left-color: var(--amber); }
       .card.attn-failed { border-left-color: var(--red); }
       .card.attn-running { border-left-color: var(--blue); }
@@ -1038,6 +1044,9 @@
         if (!hasLoadedOnce) return;
         updateStageHint();
 
+        // The Move-to menu is built from card state, so a re-render closes it (focus goes back to the card below).
+        const moveMenuCardId = moveMenu?.cardId;
+        closeMoveMenu(false);
         const savedScrollTop = root.scrollTop;
         const savedScrollLeft = root.scrollLeft;
         const savedLaneScrolls = new Map();
@@ -1052,6 +1061,7 @@
           renderBoardView(root, cards);
         }
         bindMainEvents(root);
+        if (moveMenuCardId) root.querySelector(`[data-card-id="${CSS.escape(moveMenuCardId)}"]`)?.focus();
 
         root.scrollTop = savedScrollTop;
         root.scrollLeft = savedScrollLeft;
@@ -3157,6 +3167,102 @@
         }
       };
 
+      // `m` "Move to…" menu: keyboard equivalent of every drag-and-drop move. Enter runs handleLaneDrop, so confirms are identical.
+      let moveMenu = null;
+      function closeMoveMenu(restoreFocus = true) {
+        if (!moveMenu) return;
+        const { el, cardId } = moveMenu;
+        moveMenu = null;
+        el.remove();
+        if (restoreFocus) document.querySelector(`#mainPane [data-card-id="${CSS.escape(cardId)}"]`)?.focus();
+      }
+      function openMoveMenu(cardEl) {
+        const card = state.cards.find((c) => c.id === cardEl.dataset.cardId);
+        if (!card) return;
+        closeMoveMenu(false);
+        const own = cardDisplayLane(card);
+        const lanes = (state.lanes || []).filter((l) => l.id !== own);
+        const rows = lanes.map((l, i) => ({ lane: l, enabled: canDropOnLane(l.id, card), hint: laneDropHint(l.id, card), id: `moveOpt${i}` }));
+        const el = document.createElement("div");
+        el.className = "move-menu";
+        el.setAttribute("role", "listbox");
+        el.setAttribute("aria-label", "Move to");
+        el.tabIndex = -1;
+        el.innerHTML =
+          `<div class="move-menu-title" aria-hidden="true">Move to…</div>` +
+          rows
+            .map(
+              (r) =>
+                `<div id="${r.id}" role="option" aria-selected="false"${r.enabled ? "" : ' aria-disabled="true"'} data-move-lane="${escapeHtml(r.lane.id)}"><span>${r.lane.stageKind === "design" ? "✎ " : r.lane.stageKind === "plan" ? "☰ " : ""}${escapeHtml(r.lane.label)}</span>${r.hint ? `<span class="mm-hint">${escapeHtml(r.hint)}</span>` : ""}</div>`,
+            )
+            .join("");
+        document.body.appendChild(el);
+        const rect = cardEl.getBoundingClientRect();
+        const mh = el.offsetHeight;
+        el.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - el.offsetWidth - 8))}px`;
+        el.style.top = `${Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - mh - 8))}px`;
+        moveMenu = { el, cardId: card.id };
+        const optEls = [...el.querySelectorAll('[role="option"]')];
+        let active = -1;
+        const setActive = (i) => {
+          active = i;
+          optEls.forEach((o, j) => {
+            o.classList.toggle("active", j === i);
+            o.setAttribute("aria-selected", j === i ? "true" : "false");
+          });
+          if (i >= 0) {
+            el.setAttribute("aria-activedescendant", optEls[i].id);
+            optEls[i].scrollIntoView({ block: "nearest" });
+          } else el.removeAttribute("aria-activedescendant");
+        };
+        const step = (dir, from) => {
+          for (let n = 1; n <= optEls.length; n++) {
+            const i = (((from + dir * n) % optEls.length) + optEls.length) % optEls.length;
+            if (rows[i].enabled) return i;
+          }
+          return -1;
+        };
+        const choose = (i) => {
+          if (i < 0 || !rows[i].enabled) return;
+          const laneId = rows[i].lane.id;
+          closeMoveMenu();
+          void handleLaneDrop(card.id, laneId);
+        };
+        setActive(step(1, -1));
+        el.addEventListener("keydown", (e) => {
+          if (e.ctrlKey || e.metaKey || e.altKey) return;
+          e.stopPropagation();
+          if (e.key === "Escape") {
+            e.preventDefault();
+            closeMoveMenu();
+          } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            setActive(step(e.key === "ArrowDown" ? 1 : -1, active));
+          } else if (e.key === "Home" || e.key === "End") {
+            e.preventDefault();
+            setActive(e.key === "Home" ? step(1, -1) : step(-1, 0));
+          } else if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            choose(active);
+          } else if (e.key === "Tab") {
+            e.preventDefault();
+            closeMoveMenu();
+          }
+        });
+        el.addEventListener("click", (e) => {
+          const i = optEls.indexOf(e.target.closest('[role="option"]'));
+          if (i >= 0) choose(i);
+        });
+        el.addEventListener("mousemove", (e) => {
+          const i = optEls.indexOf(e.target.closest('[role="option"]'));
+          if (i >= 0 && rows[i].enabled && i !== active) setActive(i);
+        });
+        el.addEventListener("focusout", (e) => {
+          if (!el.contains(e.relatedTarget)) closeMoveMenu(false);
+        });
+        el.focus();
+      }
+
       // Keyboard nav: never hijacks buttons/links or modal controls!
       document.addEventListener("keydown", (e) => {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -3186,6 +3292,11 @@
         if (e.key === "n") {
           e.preventDefault();
           openModal();
+          return;
+        }
+        if (e.key === "m" && !review && active?.matches?.("#mainPane [data-card-id]")) {
+          e.preventDefault();
+          openMoveMenu(active);
           return;
         }
         const visibleEls = [...document.querySelectorAll("#mainPane [data-card-id]")];
