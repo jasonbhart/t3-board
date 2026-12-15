@@ -1340,7 +1340,8 @@ export class MissionControl {
     }
     const resumedIssue = issue;
 
-    const parkedLaneId = this.runtime.getCardPlacement(this.tracker.scope, issue.id);
+    // A stage step resumes in its stage column (claimResumeStep moves it back there), so that column's instruction applies.
+    const parkedLaneId = stageLane?.id ?? this.runtime.getCardPlacement(this.tracker.scope, issue.id);
     const parkedCustomLane = parkedLaneId
       ? this.runtime.getCustomLane(this.tracker.scope, parkedLaneId)
       : null;

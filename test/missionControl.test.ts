@@ -745,6 +745,37 @@ describe("stage columns display", () => {
     }
   });
 
+  it("resuming a parked stage step puts it back in its stage with the stage's instruction (AG4)", async () => {
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    const bridge = new MockT3Bridge();
+    const control = new MissionControl({
+      tracker,
+      runtime,
+      bridge,
+      worktrees: new MockWorktreeProvisioner(),
+      projectDir: process.cwd(),
+    });
+    try {
+      const planLane = control.createStagePreset("plan").created[0]!;
+      const park = control.createCustomLane({ label: "Parked", instruction: "PARK-ONLY-INSTRUCTION" });
+      control.setTransitionInstructions({ resume: "Lane: {{column.label}}" });
+      const issue = await tracker.createIssue({ title: "R", body: "" });
+      await control.dispatch(issue.id, "plan", { stageLaneId: planLane.id });
+      await control.stop(issue.id);
+      await control.placeCardInCustomLane(issue.id, park.id);
+      assert.equal((await control.getCard(issue.id))!.displayLane, park.id);
+
+      const resumed = await control.resume(issue.id);
+      assert.equal(resumed.card.displayLane, planLane.id);
+      assert.equal(runtime.getCardPlacement(tracker.scope, issue.id), planLane.id);
+      const sent = bridge.sentMessages.at(-1)!.message;
+      assert.ok(!sent.includes("Parked"), sent);
+    } finally {
+      runtime.close();
+    }
+  });
+
   it("returns an idle-reset card to the queue via placeCardInCustomLane(null)", async () => {
     const ctx = setup();
     try {

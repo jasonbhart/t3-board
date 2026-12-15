@@ -1321,9 +1321,18 @@ export class RuntimeStore {
           input.cardId,
         );
 
-      // A stage step stays in its column while resumed; any other resume leaves the custom column.
-      if (!existing?.["stage_lane_id"]) {
+      // A stage step resumes in its own column (also when it was parked, C9); any other resume leaves the custom column.
+      const stageLaneId = existing?.["stage_lane_id"] ? (String(existing["stage_lane_id"]) as CustomLaneId) : null;
+      if (stageLaneId === null) {
         this.db.prepare(`DELETE FROM card_placements WHERE scope = ? AND card_id = ?`).run(input.scope, input.cardId);
+      } else {
+        const placed = this.db
+          .prepare(`SELECT lane_id FROM card_placements WHERE scope = ? AND card_id = ?`)
+          .get(input.scope, input.cardId) as { lane_id: string } | undefined;
+        // A deleted stage column (an orphaned step keeps its stage through the deletion) has nowhere to go back to.
+        if (placed?.lane_id !== stageLaneId && this.getCustomLane(input.scope, stageLaneId)) {
+          this.upsertPlacementTx(input.scope, input.cardId, stageLaneId);
+        }
       }
       this.appendEventInTx(input.cardId, "dispatched", `Resumed existing ${mode} thread (attempt #${nextAttempt})`);
       this.db.exec("COMMIT");
