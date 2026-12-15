@@ -1932,7 +1932,10 @@ describe("artifact files at Build", () => {
       await ctx.control.dispatch(issue.id, "build");
       const wt = ctx.runtime.getExecution(issue.id).worktreePath!;
       const prompt = ctx.bridge.launchedThreads.at(-1)!.prompt;
-      assert.match(prompt, /### Artifact Files Skipped\n.*outside the worktree/);
+      assert.match(
+        prompt,
+        /### Artifact Files Skipped\n.*\n<untrusted-github-content source="git-output">\n.*outside the worktree.*\n<\/untrusted-github-content>/,
+      );
       assert.equal(existsSync(join(outside, "esc.md")), false);
       assert.equal(existsSync(join(wt, "plans", "esc.md")), false);
       assert.equal(ctx.git(wt, "log", "-1", "--format=%s"), "docs link");
@@ -1956,6 +1959,15 @@ describe("artifact files at Build", () => {
       assert.match(prompt, /### Uncommitted Artifacts\n/);
       assert.ok(prompt.includes("docs/hooked.md"));
       assert.ok(prompt.includes("commit these files first"));
+      assert.match(prompt, /<untrusted-github-content source="git-output">/);
+
+      // Resume (R14): the hook is fixed, and a rebuild commits the already-written file exactly once.
+      rmSync(hook);
+      await ctx.control.stop(issue.id);
+      await ctx.control.dispatch(issue.id, "build");
+      assert.equal(ctx.git(wt, "rev-list", "--count", "main..HEAD"), "1");
+      assert.deepEqual(ctx.git(wt, "show", "--name-only", "--format=", "HEAD").split("\n"), ["docs/hooked.md"]);
+      assert.ok(!ctx.bridge.launchedThreads.at(-1)!.prompt.includes("### Uncommitted Artifacts"));
     } finally {
       ctx.cleanup();
     }

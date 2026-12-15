@@ -164,6 +164,11 @@ export function fenceUntrusted(source: string, text: string): string {
   return `<${UNTRUSTED_TAG} source="${source}">\n${neutralized.trim()}\n</${UNTRUSTED_TAG}>`;
 }
 
+/** Git, hook or path-check output for a prompt note: one line, at most 300 characters, fenced as untrusted (R16). */
+function gitOutputFence(text: string): string {
+  return fenceUntrusted("git-output", text.replace(/\s+/g, " ").trim().slice(0, 300));
+}
+
 /** A GitHub-authored one-liner (issue title) for prompt text: one line, no fence tags. */
 export function untrustedInline(text: string): string {
   return text
@@ -1546,8 +1551,11 @@ export class MissionControl {
         files.push({ path: resolveArtifactPath(paths.get(a.laneId)!, vars, worktreePath), markdown: a.markdown });
       }
     } catch (err) {
-      const reason = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ");
-      return ["### Artifact Files Skipped", `No artifact files were written to the repository: ${reason}`];
+      return [
+        "### Artifact Files Skipped",
+        "No artifact files were written to the repository:",
+        gitOutputFence(err instanceof Error ? err.message : String(err)),
+      ];
     }
 
     const kinds = [...new Set(targets.map((a) => (a.stageKind === "design" ? "spec" : "plan")))];
@@ -1556,17 +1564,21 @@ export class MissionControl {
       files,
       message: `Add ${kinds.join(" and ")} for #${issue.number || issue.key}`,
     });
-    if (!result.committed && result.written.length > 0) {
-      const reason = result.error ? ` (${result.error.replace(/\s+/g, " ").slice(0, 300)})` : "";
+    if (!result.committed && result.uncommitted.length > 0) {
       return [
         "### Uncommitted Artifacts",
-        `T3 Board wrote these approved artifact files but could not commit them${reason}:`,
-        ...result.written.map((p) => `- \`${relative(worktreePath, p)}\``),
+        "T3 Board wrote these approved artifact files but could not commit them:",
+        ...result.uncommitted.map((p) => `- \`${relative(worktreePath, p)}\``),
+        ...(result.error ? [gitOutputFence(result.error)] : []),
         "Review and commit these files first, before any other change.",
       ];
     }
     if (!result.committed && result.error) {
-      return ["### Artifact Files Skipped", `No artifact files were written to the repository: ${result.error}`];
+      return [
+        "### Artifact Files Skipped",
+        "No artifact files were written to the repository:",
+        gitOutputFence(result.error),
+      ];
     }
     return [];
   }

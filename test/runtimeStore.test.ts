@@ -126,6 +126,10 @@ describe("stage columns schema", () => {
         () => store.updateCustomLane(SCOPE, b.id, { artifactPath: "docs/./a.md" }),
         /another stage column already uses this path/,
       );
+      assert.throws(
+        () => store.updateCustomLane(SCOPE, b.id, { artifactPath: "docs/.Git/x.md" }),
+        /\.git/,
+      );
     } finally {
       store.close();
     }

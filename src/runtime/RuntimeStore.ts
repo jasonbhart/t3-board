@@ -554,6 +554,9 @@ export class RuntimeStore {
     ) {
       throw new Error("Invalid artifact path: it must be relative and must not contain '..'.");
     }
+    if (segments.some((seg) => seg.toLowerCase() === ".git")) {
+      throw new Error("Invalid artifact path: it must not write inside a .git directory.");
+    }
     // Compare normalized forms, so `docs/./x.md` and `docs/x.md` are the same file.
     const norm = (s: string) => posix.normalize(s.trim());
     const others = this.db

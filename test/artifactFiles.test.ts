@@ -48,6 +48,8 @@ describe("resolveArtifactPath", () => {
       const p = resolveArtifactPath("docs/{date}-{slug}.md", VARS, repo);
       assert.equal(p, join(repo, "docs", "2026-12-14-fix-it.md"));
       assert.equal(resolveArtifactPath("docs/{issue}.md", VARS, repo), join(repo, "docs", "42.md"));
+      assert.throws(() => resolveArtifactPath(".git/hooks/pre-commit", VARS, repo), /outside the worktree/);
+      assert.throws(() => resolveArtifactPath("sub/.GIT/x.md", VARS, repo), /outside the worktree/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -65,6 +67,10 @@ describe("resolveArtifactPath", () => {
       writeFileSync(join(repo, "notes", "real.md"), "x", "utf8");
       symlinkSync(join(repo, "notes", "real.md"), join(repo, "notes", "fix-it.md"));
       assert.throws(() => resolveArtifactPath("notes/{slug}.md", VARS, repo), /outside the worktree/);
+
+      // A dangling symlink on the way is refused, not left to fail at mkdir.
+      symlinkSync(join(tmp, "nowhere"), join(repo, "gone"));
+      assert.throws(() => resolveArtifactPath("gone/sub/{slug}.md", VARS, repo), /outside the worktree/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -95,6 +101,70 @@ describe("materializeArtifacts", () => {
       assert.equal(again.written.length, 0);
       assert.equal(again.skipped.length, 2);
       assert.equal(git("rev-list", "--count", "HEAD"), "2");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("reads paths literally, so a bracketed name never pulls an unrelated file into the commit", () => {
+    const { tmp, repo, git } = makeRepo();
+    try {
+      mkdirSync(join(repo, "docs"));
+      writeFileSync(join(repo, "docs", "x.md"), "user work\n", "utf8");
+      const path = resolveArtifactPath("docs/[x].md", VARS, repo);
+      const res = materializeArtifacts({ worktreePath: repo, files: [{ path, markdown: "# Spec\n" }], message: "Add spec for #42" });
+      assert.equal(res.committed, true, res.error);
+      assert.deepEqual(git("show", "--name-only", "--format=", "HEAD").split("\n"), ["docs/[x].md"]);
+      assert.equal(git("status", "--porcelain"), "?? docs/x.md");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("commits identical-but-uncommitted files on a later call (resume after a failed commit)", () => {
+    const { tmp, repo, git } = makeRepo();
+    try {
+      const hook = join(repo, ".git", "hooks", "pre-commit");
+      writeFileSync(hook, "#!/bin/sh\nexit 1\n", "utf8");
+      chmodSync(hook, 0o755);
+      const files = [
+        { path: resolveArtifactPath("docs/{slug}.md", VARS, repo), markdown: "# Spec\n" },
+        { path: resolveArtifactPath("plans/{slug}.md", VARS, repo), markdown: "# Plan\n" },
+      ];
+      const failed = materializeArtifacts({ worktreePath: repo, files, message: "Add spec and plan for #42" });
+      assert.equal(failed.committed, false);
+      assert.deepEqual(failed.uncommitted, files.map((f) => f.path));
+      rmSync(hook);
+      const again = materializeArtifacts({ worktreePath: repo, files, message: "Add spec and plan for #42" });
+      assert.equal(again.committed, true, again.error);
+      assert.equal(again.written.length, 0);
+      assert.equal(again.skipped.length, 2);
+      assert.deepEqual(again.uncommitted, []);
+      assert.equal(git("rev-list", "--count", "HEAD"), "2");
+      assert.deepEqual(git("show", "--name-only", "--format=", "HEAD").split("\n").sort(), ["docs/fix-it.md", "plans/fix-it.md"]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("times out a hanging hook as committed false", () => {
+    const { tmp, repo } = makeRepo();
+    try {
+      const hook = join(repo, ".git", "hooks", "pre-commit");
+      writeFileSync(hook, "#!/bin/sh\nsleep 5\nexit 0\n", "utf8");
+      chmodSync(hook, 0o755);
+      const path = resolveArtifactPath("docs/{slug}.md", VARS, repo);
+      const started = Date.now();
+      const res = materializeArtifacts({
+        worktreePath: repo,
+        files: [{ path, markdown: "# Spec\n" }],
+        message: "Add spec for #42",
+        timeoutMs: 500,
+      });
+      assert.ok(Date.now() - started < 4000);
+      assert.equal(res.committed, false);
+      assert.deepEqual(res.uncommitted, [path]);
+      assert.match(res.error ?? "", /ETIMEDOUT|timed out/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

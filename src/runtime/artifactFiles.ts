@@ -18,6 +18,28 @@ function isInside(root: string, target: string): boolean {
   return rel !== "" && !rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel);
 }
 
+/** Every git call: literal pathspecs, no prompts, and a hard timeout so a hung hook cannot freeze the server. */
+export const GIT_TIMEOUT_MS = 60_000;
+
+function runGit(cwd: string, args: readonly string[], timeoutMs = GIT_TIMEOUT_MS): string {
+  return execFileSync("git", ["--literal-pathspecs", ...args], {
+    cwd,
+    stdio: ["ignore", "pipe", "pipe"],
+    encoding: "utf8",
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_LITERAL_PATHSPECS: "1" },
+  });
+}
+
+function isSymlink(p: string): boolean {
+  try {
+    return lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 function outside(template: string): Error {
   return new Error(`Artifact path "${template}" is outside the worktree.`);
 }
@@ -26,19 +48,19 @@ function outside(template: string): Error {
 function assertInsideWorktree(target: string, worktreePath: string, label: string): void {
   const root = resolve(worktreePath);
   if (!isInside(root, target)) throw outside(label);
+  // Never write into git's own directory (hooks, config): refuse any `.git` segment.
+  if (relative(root, target).split(sep).some((seg) => seg.toLowerCase() === ".git")) throw outside(label);
   // A symlinked directory on the way could point anywhere: compare real paths with real paths.
   const realRoot = realpathSync(root);
   let parent = dirname(target);
-  while (!existsSync(parent)) parent = dirname(parent);
+  while (!existsSync(parent)) {
+    // `existsSync` follows links: a dangling symlink on the way is refused here, not left to fail at mkdir.
+    if (isSymlink(parent)) throw outside(label);
+    parent = dirname(parent);
+  }
   const realParent = realpathSync(parent);
   if (realParent !== realRoot && !isInside(realRoot, realParent)) throw outside(label);
-  let isLink = false;
-  try {
-    isLink = lstatSync(target).isSymbolicLink();
-  } catch {
-    // The target does not exist yet.
-  }
-  if (isLink) throw outside(label);
+  if (isSymlink(target)) throw outside(label);
 }
 
 /**
@@ -64,6 +86,8 @@ export interface MaterializeResult {
   readonly committed: boolean;
   readonly written: readonly string[];
   readonly skipped: readonly string[];
+  /** Target paths that are on disk but not committed after this call (untracked or differing from HEAD). */
+  readonly uncommitted: readonly string[];
   readonly error?: string;
 }
 
@@ -74,17 +98,22 @@ function errorText(err: unknown): string {
 }
 
 /**
- * Writes artifact files into a worktree and commits them in one commit. A file whose content is
- * already identical is skipped (resume). Hooks run as normal; a failed commit leaves the files written.
+ * Writes artifact files into a worktree and commits them in one commit. Writing skips a file whose
+ * content is already identical (resume); whether to commit is decided from git state, so a file left
+ * uncommitted by an earlier failed commit is committed now. Hooks run as normal; a failed or timed-out
+ * commit leaves the files written and lists them in `uncommitted`.
  */
 export function materializeArtifacts(input: {
   readonly worktreePath: string;
   readonly files: readonly { readonly path: string; readonly markdown: string }[];
   readonly message: string;
+  /** Per git call; defaults to `GIT_TIMEOUT_MS`. */
+  readonly timeoutMs?: number;
 }): MaterializeResult {
-  const { worktreePath, files, message } = input;
+  const { worktreePath, files, message, timeoutMs } = input;
   const written: string[] = [];
   const skipped: string[] = [];
+  const git = (args: readonly string[]) => runGit(worktreePath, args, timeoutMs);
   try {
     for (const file of files) {
       const target = resolve(worktreePath, file.path);
@@ -98,31 +127,36 @@ export function materializeArtifacts(input: {
       written.push(file.path);
     }
   } catch (err) {
-    return { committed: false, written, skipped, error: errorText(err) };
+    return { committed: false, written, skipped, uncommitted: written, error: errorText(err) };
   }
-  if (written.length === 0) return { committed: false, written, skipped };
-  const paths = written.map((p) => resolve(worktreePath, p));
+
+  const pending: string[] = [];
   try {
-    const git = (args: readonly string[]) =>
-      execFileSync("git", args, { cwd: worktreePath, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
+    for (const file of [...written, ...skipped]) {
+      const status = git(["status", "--porcelain", "--untracked-files=all", "--", resolve(worktreePath, file)]);
+      if (status.trim() !== "") pending.push(file);
+    }
+  } catch (err) {
+    // Unknown git state: treat everything just written as uncommitted.
+    return { committed: false, written, skipped, uncommitted: written, error: errorText(err) };
+  }
+  if (pending.length === 0) return { committed: false, written, skipped, uncommitted: [] };
+
+  const paths = pending.map((p) => resolve(worktreePath, p));
+  try {
     git(["add", "--", ...paths]);
     // Commit only these paths, so anything else already staged in the worktree stays out.
     git(["commit", "-m", message, "--", ...paths]);
   } catch (err) {
-    return { committed: false, written, skipped, error: errorText(err) };
+    return { committed: false, written, skipped, uncommitted: pending, error: errorText(err) };
   }
-  return { committed: true, written, skipped };
+  return { committed: true, written, skipped, uncommitted: [] };
 }
 
 /** True when `dir` is inside a git work tree (false for a missing directory). */
 export function isGitWorkTree(dir: string): boolean {
   try {
-    const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], {
-      cwd: dir,
-      stdio: ["ignore", "pipe", "ignore"],
-      encoding: "utf8",
-    });
-    return out.trim() === "true";
+    return runGit(dir, ["rev-parse", "--is-inside-work-tree"]).trim() === "true";
   } catch {
     return false;
   }
