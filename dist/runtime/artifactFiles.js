@@ -106,22 +106,33 @@ export function materializeArtifacts(input) {
         }
     }
     catch (err) {
-        return { committed: false, written, skipped, uncommitted: written, error: errorText(err) };
+        return { committed: false, written, skipped, uncommitted: written, ignored: [], error: errorText(err) };
     }
     const pending = [];
+    const ignored = [];
     try {
         for (const file of [...written, ...skipped]) {
-            const status = git(["status", "--porcelain", "--untracked-files=all", "--", resolve(worktreePath, file)]);
-            if (status.trim() !== "")
+            // `git check-ignore` rejects literal pathspecs, so the ignore check is `status --ignored` ("!! path").
+            const status = git([
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--",
+                resolve(worktreePath, file),
+            ]);
+            if (status.split("\n").some((line) => line.startsWith("!! ")))
+                ignored.push(file);
+            else if (status.trim() !== "")
                 pending.push(file);
         }
     }
     catch (err) {
         // Unknown git state: treat everything just written as uncommitted.
-        return { committed: false, written, skipped, uncommitted: written, error: errorText(err) };
+        return { committed: false, written, skipped, uncommitted: written, ignored, error: errorText(err) };
     }
     if (pending.length === 0)
-        return { committed: false, written, skipped, uncommitted: [] };
+        return { committed: false, written, skipped, uncommitted: [], ignored };
     const paths = pending.map((p) => resolve(worktreePath, p));
     try {
         git(["add", "--", ...paths]);
@@ -129,9 +140,9 @@ export function materializeArtifacts(input) {
         git(["commit", "-m", message, "--", ...paths]);
     }
     catch (err) {
-        return { committed: false, written, skipped, uncommitted: pending, error: errorText(err) };
+        return { committed: false, written, skipped, uncommitted: pending, ignored, error: errorText(err) };
     }
-    return { committed: true, written, skipped, uncommitted: [] };
+    return { committed: true, written, skipped, uncommitted: [], ignored };
 }
 /** True when `dir` is inside a git work tree (false for a missing directory). */
 export function isGitWorkTree(dir) {

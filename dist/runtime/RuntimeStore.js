@@ -545,6 +545,14 @@ export class RuntimeStore {
                 .prepare(`SELECT COUNT(*) AS cnt FROM card_placements WHERE scope = ? AND lane_id = ?`)
                 .get(scope, laneId);
             const returnedCards = Number(countRow.cnt ?? 0);
+            // A card that rested in this stage (ready, stopped or failed) would keep a dead stage step and stay
+            // `needs_you`: return it to idle with no stage lane. The FK cascade also drops placements; this is explicit.
+            this.db
+                .prepare(`UPDATE card_execution SET status = 'idle', step_token_hash = NULL, summary = NULL,
+             stage_lane_id = NULL, stage_kind = NULL, stage_upstream_artifact_id = NULL, stage_feedback = NULL
+           WHERE scope = ? AND stage_lane_id = ? AND status IN ('plan_ready', 'stopped', 'failed')`)
+                .run(scope, laneId);
+            this.db.prepare(`DELETE FROM card_placements WHERE scope = ? AND lane_id = ?`).run(scope, laneId);
             const res = this.db
                 .prepare(`DELETE FROM custom_lanes WHERE scope = ? AND lane_id = ?`)
                 .run(scope, laneId);
@@ -1463,9 +1471,11 @@ export class RuntimeStore {
         if (row.revision !== expectedRevision) {
             throw new Error(`Artifact revision changed (expected v${expectedRevision}, found v${row.revision}).`);
         }
+        // An approval always records a view, so it is tied to the revision the user saw (F2).
+        const now = new Date().toISOString();
         this.db
-            .prepare(`UPDATE card_artifacts SET approved_at = COALESCE(approved_at, ?) WHERE id = ?`)
-            .run(new Date().toISOString(), id);
+            .prepare(`UPDATE card_artifacts SET approved_at = COALESCE(approved_at, ?), viewed_at = COALESCE(viewed_at, ?) WHERE id = ?`)
+            .run(now, now, id);
     }
     /** Append the card to the end of a lane (or move it there), inside the caller's transaction. */
     upsertPlacementTx(scope, cardId, laneId) {

@@ -1,6 +1,28 @@
 import { artifactLabel, planSend, stageLaneRefs, stageSnapshots, } from "./artifacts.js";
 const label = (a) => artifactLabel(a.stageKind, a.revision);
 const labels = (xs) => xs.map(label).join(", ");
+/** "Add a Plan stage column" when the board has no Plan stage to point at (F4). */
+export function planStageRefusal(lanes) {
+    return stageLaneRefs(lanes).some((r) => r.stageKind === "plan") ? "Use the Plan stage" : "Add a Plan stage column";
+}
+/**
+ * The latest approved artifact of each deleted column that `send` does not carry (C3 never walks a
+ * deleted column). Shown as "spec v1 (column deleted) not sent", so it never vanishes silently.
+ */
+function deletedNotSent(all, lanes, send, kinds) {
+    const live = new Set(lanes.map((l) => l.id));
+    const sent = new Set(send.send.map((a) => a.id));
+    const byLane = new Map();
+    for (const a of all) {
+        if (live.has(a.laneId) || a.approvedAt === null || !kinds.has(a.stageKind))
+            continue;
+        const cur = byLane.get(a.laneId);
+        if (!cur || a.revision > cur.revision)
+            byLane.set(a.laneId, a);
+    }
+    return [...byLane.values()].filter((a) => !sent.has(a.id));
+}
+const deletedPart = (a) => `${label(a)} (column deleted) not sent`;
 const BUSY_LABEL = {
     starting: "Busy",
     running: "Busy",
@@ -42,7 +64,7 @@ export function dropConsequence(card, target, lanes) {
     }
     // Rule 3
     if (targetClass === "plan_column" && (hasArtifacts || source !== null)) {
-        return { kind: "refused", rule: 3, label: "Use the Plan stage" };
+        return { kind: "refused", rule: 3, label: planStageRefusal(lanes) };
     }
     if (targetClass === "park" ||
         targetClass === "plan_column" ||
@@ -143,14 +165,17 @@ export function dropConsequence(card, target, lanes) {
         const send = planSend(left, all);
         const betweenIds = new Set(between(pos(targetRef.id)).map((r) => r.id));
         const omitted = send.notSent.filter((n) => n.why !== "unlinked" && betweenIds.has(n.artifact.laneId));
+        const deleted = targetRef.stageKind === "plan" ? deletedNotSent(all, lanes, send, new Set(["design"])) : [];
         const parts = [];
         if (send.send.length > 0)
             parts.push(`uses ${labels(send.send)}`);
-        else if (targetRef.stageKind === "plan" && omitted.length === 0)
+        else if (targetRef.stageKind === "plan" && omitted.length === 0 && deleted.length === 0)
             parts.push("no spec");
         for (const n of omitted) {
             parts.push(`${label(n.artifact)} ${n.why === "draft" ? "draft not sent" : "stale, not sent"}`);
         }
+        for (const a of deleted)
+            parts.push(deletedPart(a));
         parts.push("agent, no worktree");
         const verb = targetRef.stageKind === "design" ? "designing" : "planning";
         return {
@@ -183,7 +208,10 @@ export function dropConsequence(card, target, lanes) {
         else
             parts.push(`${label(n.artifact)} not used by ${headLabel}`);
     }
-    if (skips.length === 0 && send.notSent.length === 0)
+    const deleted = deletedNotSent(all, lanes, send, new Set(["design", "plan"]));
+    for (const a of deleted)
+        parts.push(deletedPart(a));
+    if (skips.length === 0 && send.notSent.length === 0 && deleted.length === 0)
         parts.push("creates worktree");
     const omitted = send.notSent.some((n) => n.why !== "unlinked" && betweenIds.has(n.artifact.laneId));
     return {
