@@ -55,11 +55,16 @@ export function dropConsequence(card, target, lanes) {
         return { kind: "reorder", rule: 0 };
     // Rule 1
     if (targetClass === "queue") {
+        // Orphaned (refused) and Done (reopens the issue) keep today's hints, which say so.
+        if (card.status === "orphaned" || card.lane === "done")
+            return { kind: "legacy", rule: 1 };
         const kept = refs
             .map((r) => stageSnapshots([r], card.artifacts).get(r.id)?.latest ?? null)
             .filter((a) => a !== null);
+        // A live agent is stopped and the card stays where it is (plan: "Not adopted from round 6"): say so.
+        const live = card.status === "starting" || card.status === "running" || card.status === "stopping";
         return kept.length > 0
-            ? { kind: "legacy", rule: 1, label: `Return to Queue · keeps ${labels(kept)}` }
+            ? { kind: "legacy", rule: 1, label: `${live ? "Stop agent" : "Return to Queue"} · keeps ${labels(kept)}` }
             : { kind: "legacy", rule: 1 };
     }
     // Rule 3
@@ -77,8 +82,10 @@ export function dropConsequence(card, target, lanes) {
     if (buildTarget && source === null) {
         if (!hasArtifacts)
             return { kind: "legacy", rule: 3 };
-        // C2: a card that left the stage flow is delegated to the legacy path.
-        if (card.lane !== "queue")
+        // C2: a card that left the stage flow is delegated to the legacy path. A parked stage step (C9)
+        // has not left it: it keeps rule 8, so an unsent draft is named and confirmed.
+        const parkedStage = (card.stageLaneId ?? null) !== null && !card.hasWorktree && !card.hasOpenPr && card.lane !== "done";
+        if (card.lane !== "queue" && !parkedStage)
             return { kind: "legacy", rule: 8 };
     }
     // Rule 2

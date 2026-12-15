@@ -380,7 +380,9 @@ export class MissionControl {
         const consequence = target === null ? null : this.consequenceFor(issue, target, false, assume.id);
         if (consequence === null || consequence.kind === "reorder") {
             this.runtime.setArtifactApproved(artifact.id, expectedRevision);
-            if (this.runtime.getExecution(issue.id).status === "plan_ready") {
+            // Only the ready step of this artifact's own stage goes idle; a ready Plan survives a spec approval.
+            const after = this.runtime.getExecution(issue.id);
+            if (after.status === "plan_ready" && after.stageLaneId === artifact.laneId) {
                 this.runtime.resetAfterMove(issue.id);
             }
             this.emit(approvedLabel, issue.id);
@@ -456,7 +458,10 @@ export class MissionControl {
         });
         const label = artifactLabel(artifact.stageKind, artifact.revision);
         const fallback = async (reason) => {
-            this.runtime.markLaunchFailed(issue.id, claimed.stepId, reason);
+            // The step is no longer `starting` when Stop came first: the user's Stop wins, no new thread.
+            if (!this.runtime.markLaunchFailed(issue.id, claimed.stepId, reason)) {
+                throw new Error(`Revise for ${issue.key} was cancelled before continuing.`);
+            }
             const res = await this.launch(issue.id, "plan", {
                 stageLaneId: stageLane.id,
                 stageFeedback: trimmed,
@@ -656,7 +661,7 @@ export class MissionControl {
         if (!issue)
             throw new Error(`Issue not found: ${cardIdOrKey}`);
         // Stage context (C3/C4/C8). Boards without stage columns and cards without artifacts keep today's path (K2).
-        const cardArtifacts = this.runtime.listArtifacts(issue.id);
+        let cardArtifacts = this.runtime.listArtifacts(issue.id);
         const stageRefs = stageLaneRefs(buildOrderedBoardLanes(this.runtime.listCustomLanes(this.tracker.scope)));
         let stageLane = null;
         let upstreamArtifacts = [];
@@ -758,6 +763,7 @@ export class MissionControl {
                 throw new ConfirmRequiredError(fresh);
             }
             upstreamArtifacts = fresh.send.send;
+            cardArtifacts = this.runtime.listArtifacts(issue.id);
             if (fresh.kind === "launch_stage")
                 stageUpstreamArtifactId = fresh.send.headId;
             if (fresh.approves !== null) {
@@ -778,8 +784,12 @@ export class MissionControl {
             }
         }
         else if (mode === "build") {
-            const card = this.resolveCard(issue, this.boardContext(false));
-            if (card.artifacts.length > 0 || stageIds.has(card.displayLane)) {
+            // Re-read after the awaits above: what is sent is what the guard below just checked (C10).
+            const ctx = this.boardContext(false);
+            const card = this.resolveCard(issue, ctx);
+            cardArtifacts = card.artifacts;
+            upstreamArtifacts = cardArtifacts.length > 0 ? planSend(ctx.stageRefs, cardArtifacts).send : [];
+            if (card.artifacts.length > 0 || ctx.stageRefs.some((r) => r.id === card.displayLane)) {
                 const guard = this.consequenceFor(issue, "in_progress", ignoreBlocked);
                 if (guard.kind === "refused" || guard.kind === "review")
                     throw new Error(guard.label);
@@ -906,6 +916,14 @@ export class MissionControl {
             }
             // If Stop arrived mid-launch it left the step in `stopping`; settle it now that launch is over.
             this.runtime.finishStop(issue.id, claimed.stepId, "stopped", "Stopped during launch.");
+            // C10: a failed launch leaves no approval behind. Not when a thread may still run on it
+            // (an unknown outcome or a late thread that could not be stopped leaves the step orphaned).
+            const settled = this.runtime.getExecution(issue.id);
+            if (claimed.approved &&
+                settled.stepId === claimed.stepId &&
+                (settled.status === "failed" || settled.status === "stopped")) {
+                this.runtime.revertClaimApproval(claimed.approved);
+            }
             this.emit(`Launch failed for ${issue.key}: ${msg}`, issue.id);
             throw new Error(msg);
         }
@@ -1035,7 +1053,8 @@ export class MissionControl {
             }
         }
         const resumedIssue = issue;
-        const parkedLaneId = this.runtime.getCardPlacement(this.tracker.scope, issue.id);
+        // A stage step resumes in its stage column (claimResumeStep moves it back there), so that column's instruction applies.
+        const parkedLaneId = stageLane?.id ?? this.runtime.getCardPlacement(this.tracker.scope, issue.id);
         const parkedCustomLane = parkedLaneId
             ? this.runtime.getCustomLane(this.tracker.scope, parkedLaneId)
             : null;
@@ -1074,7 +1093,10 @@ export class MissionControl {
             },
         });
         if (outcome === "not_found" && stageLane) {
-            this.runtime.markLaunchFailed(issue.id, claimed.stepId, `T3 thread ${claimed.threadId} no longer exists; starting a new thread.`);
+            const failed = this.runtime.markLaunchFailed(issue.id, claimed.stepId, `T3 thread ${claimed.threadId} no longer exists; starting a new thread.`);
+            // A Stop during the thread check wins: no new thread.
+            if (!failed)
+                throw new Error(`Resume for ${issue.key} was cancelled before continuing.`);
             return stageFallback(stageLane, issue.id);
         }
         this.emit(`Resumed ${issue.key}`, issue.id);
@@ -1444,6 +1466,7 @@ export class MissionControl {
             blockedBy: ignoreBlocked ? [] : issue.dependencies.filter((d) => !d.met).map((d) => d.key),
             hasLegacyPlan: Boolean(exec.planMarkdown) && exec.planRevision >= 1,
             artifacts: card.artifacts,
+            stageLaneId: exec.stageLaneId,
         };
     }
     /** Recompute, from fresh state, what dropping the card on `target` does (C6: decided on the server). */

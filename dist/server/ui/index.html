@@ -909,12 +909,13 @@
         if (ex.status === "stopping" || ex.status === "stopped" || ex.status === "failed" || ex.status === "orphaned") return null;
         const name = st.kind === "design" ? "Spec" : "Plan";
         const ver = st.latestRevision != null ? `${name} v${st.latestRevision}` : name;
-        if (st.state === "stale") return `<span class="chip amber">⚠ ${escapeHtml(ver)} stale</span>`;
-        if (st.state === "approved") return `<span class="chip green">✓ ${escapeHtml(ver)}</span>`;
+        // A live agent (a Revise on an approved or stale artifact) shows first; stale and approved beat ready and draft.
         if (ex.status === "starting" || ex.status === "running") {
           return `<span class="chip blue">${st.kind === "design" ? "Designing…" : "Planning…"}</span>`;
         }
         if (ex.status === "needs_you") return `<span class="chip amber">? Agent asked</span>`;
+        if (st.state === "stale") return `<span class="chip amber">⚠ ${escapeHtml(ver)} stale</span>`;
+        if (st.state === "approved") return `<span class="chip green">✓ ${escapeHtml(ver)}</span>`;
         if (st.state === "unviewed" || st.state === "viewed") {
           if (ex.status === "plan_ready") return `<span class="chip amber">${escapeHtml(ver)} ready</span>`;
           if (ex.status === "idle") return `<span class="chip">${escapeHtml(ver)} draft</span>`;
@@ -1891,7 +1892,7 @@
             if (action === "focus-reply") {
               focusedCardId = id;
               openDetail(id);
-              requestAnimationFrame(() => document.getElementById("replyInput")?.focus());
+              requestAnimationFrame(focusReplyInput);
               return;
             }
             // ONLY read the detail-pane note when the button is INSIDE #detailPane (never leak across cards!)
@@ -2520,6 +2521,11 @@
         updateStageHint();
       };
 
+      /** The answer box of whichever pane `openDetail` showed: the review drawer's for a stage card, else today's. */
+      function focusReplyInput() {
+        (document.getElementById("drawerReplyInput") || document.getElementById("replyInput"))?.focus();
+      }
+
       function openDetail(cardId) {
         if (wantsReviewDrawer(state.cards.find((c) => c.id === cardId))) return openReviewDrawer(cardId);
         cancelViewTimer();
@@ -3129,11 +3135,18 @@
           btn.classList.add("confirm-arm");
           return;
         }
+        const errEl = document.getElementById("laneModalError");
+        errEl.textContent = "";
         btn.disabled = true;
         try {
           await api(`/api/lanes/${encodeURIComponent(editingLaneId)}`, { method: "DELETE" });
           closeLaneModal();
           scheduleLoadBoard(true);
+        } catch (err) {
+          errEl.textContent = err instanceof Error ? err.message : "Could not delete column.";
+          delete btn.dataset.armed;
+          btn.textContent = "Delete Column";
+          btn.classList.remove("confirm-arm");
         } finally {
           btn.disabled = false;
         }
@@ -3272,6 +3285,13 @@
         el.focus();
       }
 
+      /** The card `m` acts on: the focused card row, else the j/k-focused card while the page body has focus (as Enter). */
+      function moveMenuTarget(active) {
+        if (active?.matches?.("#mainPane [data-card-id]")) return active;
+        if (active !== document.body || !focusedCardId) return null;
+        return document.querySelector(`#mainPane [data-card-id="${CSS.escape(focusedCardId)}"]`);
+      }
+
       // Keyboard nav: never hijacks buttons/links or modal controls!
       document.addEventListener("keydown", (e) => {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -3303,9 +3323,10 @@
           openModal();
           return;
         }
-        if (e.key === "m" && !review && active?.matches?.("#mainPane [data-card-id]")) {
+        const moveTarget = e.key === "m" && !review ? moveMenuTarget(active) : null;
+        if (moveTarget) {
           e.preventDefault();
-          openMoveMenu(active);
+          openMoveMenu(moveTarget);
           return;
         }
         const visibleEls = [...document.querySelectorAll("#mainPane [data-card-id]")];

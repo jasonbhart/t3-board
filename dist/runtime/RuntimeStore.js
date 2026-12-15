@@ -781,8 +781,14 @@ export class RuntimeStore {
             if (curStatus === "needs_you" && existing?.["active_thread_id"]) {
                 throw new Error(`${label} is waiting for your input in its T3 Code thread. Reply to it, or Stop it, before starting a new run.`);
             }
+            let approved;
             if (input.approveArtifactId !== undefined) {
+                const approvedAtOf = (id) => this.db.prepare(`SELECT approved_at FROM card_artifacts WHERE id = ?`).get(id)?.approved_at ?? null;
+                const prior = approvedAtOf(input.approveArtifactId);
                 this.setArtifactApprovedTx(input.approveArtifactId, input.approveExpectedRevision ?? -1);
+                const written = approvedAtOf(input.approveArtifactId);
+                if (prior === null && written !== null)
+                    approved = { artifactId: input.approveArtifactId, approvedAt: written };
             }
             let stageKind = null;
             if (input.stageLaneId) {
@@ -848,7 +854,7 @@ export class RuntimeStore {
             }
             this.appendEventInTx(input.cardId, "dispatched", `Dispatched ${input.mode} (attempt #${nextAttempt})`);
             this.db.exec("COMMIT");
-            return { stepId, stepToken, attempt: nextAttempt };
+            return approved ? { stepId, stepToken, attempt: nextAttempt, approved } : { stepId, stepToken, attempt: nextAttempt };
         }
         catch (err) {
             this.db.exec("ROLLBACK");
@@ -973,9 +979,19 @@ export class RuntimeStore {
                updated_at = ?
            WHERE card_id = ? AND status IN ('stopped', 'failed')`)
                 .run(input.scope, stepId, tokenHash, nextAttempt, `Resuming ${mode} thread (attempt ${nextAttempt})…`, now, input.cardId);
-            // A stage step stays in its column while resumed; any other resume leaves the custom column.
-            if (!existing?.["stage_lane_id"]) {
+            // A stage step resumes in its own column (also when it was parked, C9); any other resume leaves the custom column.
+            const stageLaneId = existing?.["stage_lane_id"] ? String(existing["stage_lane_id"]) : null;
+            if (stageLaneId === null) {
                 this.db.prepare(`DELETE FROM card_placements WHERE scope = ? AND card_id = ?`).run(input.scope, input.cardId);
+            }
+            else {
+                const placed = this.db
+                    .prepare(`SELECT lane_id FROM card_placements WHERE scope = ? AND card_id = ?`)
+                    .get(input.scope, input.cardId);
+                // A deleted stage column (an orphaned step keeps its stage through the deletion) has nowhere to go back to.
+                if (placed?.lane_id !== stageLaneId && this.getCustomLane(input.scope, stageLaneId)) {
+                    this.upsertPlacementTx(input.scope, input.cardId, stageLaneId);
+                }
             }
             this.appendEventInTx(input.cardId, "dispatched", `Resumed existing ${mode} thread (attempt #${nextAttempt})`);
             this.db.exec("COMMIT");
@@ -1085,6 +1101,17 @@ export class RuntimeStore {
             throw err;
         }
     }
+    /**
+     * Take back the approval a claim wrote, once its launch failed before any thread received it (C10).
+     * Only that exact approval is cleared; the view it recorded stays. Returns whether it was cleared.
+     */
+    revertClaimApproval(approved) {
+        const res = this.db
+            .prepare(`UPDATE card_artifacts SET approved_at = NULL WHERE id = ? AND approved_at = ?`)
+            .run(approved.artifactId, approved.approvedAt);
+        return Number(res.changes) > 0;
+    }
+    /** Returns false when the step is no longer `starting` (a Stop got there first): nothing was changed. */
     markLaunchFailed(cardId, stepId, sanitizedMessage) {
         const now = new Date().toISOString();
         this.db.exec("BEGIN IMMEDIATE");
@@ -1094,10 +1121,12 @@ export class RuntimeStore {
            SET status = 'failed', step_token_hash = NULL, summary = ?, updated_at = ?
            WHERE card_id = ? AND step_id = ? AND status = 'starting'`)
                 .run(sanitizedMessage, now, cardId, stepId);
-            if (Number(res.changes) > 0) {
+            const changed = Number(res.changes) > 0;
+            if (changed) {
                 this.appendEventInTx(cardId, "error", `Launch failed: ${sanitizedMessage}`);
             }
             this.db.exec("COMMIT");
+            return changed;
         }
         catch (err) {
             this.db.exec("ROLLBACK");
