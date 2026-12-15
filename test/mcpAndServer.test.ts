@@ -139,6 +139,30 @@ describe("BoardServer loopback auth + Streamable HTTP MCP + drag-and-drop API E2
       assert.ok(presetData.lanes.some((l) => l.stageKind === "plan"));
       assert.equal(presetData.created.length, 1);
 
+      // A stage column's artifactPath round-trips through PATCH and the lane list, and null clears it.
+      const stageLaneUrl = `${url}/api/lanes/${encodeURIComponent(presetData.created[0]!.id)}`;
+      const setPathRes = await fetch(stageLaneUrl, {
+        method: "PATCH",
+        headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+        body: JSON.stringify({ artifactPath: "docs/plans/{date}-{slug}.md" }),
+      });
+      assert.equal(setPathRes.status, 200);
+      const setPathData = (await setPathRes.json()) as {
+        readonly lane: { readonly artifactPath: string | null };
+        readonly lanes: readonly { readonly id: string; readonly artifactPath?: string | null }[];
+      };
+      assert.equal(setPathData.lane.artifactPath, "docs/plans/{date}-{slug}.md");
+      assert.equal(
+        setPathData.lanes.find((l) => l.id === presetData.created[0]!.id)?.artifactPath,
+        "docs/plans/{date}-{slug}.md",
+      );
+      const clearPathRes = await fetch(stageLaneUrl, {
+        method: "PATCH",
+        headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+        body: JSON.stringify({ artifactPath: null }),
+      });
+      assert.equal(((await clearPathRes.json()) as { lane: { artifactPath: string | null } }).lane.artifactPath, null);
+
       const instrRes = await fetch(`${url}/api/instructions`, {
         method: "PUT",
         headers: { Cookie: cookiePair, "Content-Type": "application/json" },

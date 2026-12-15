@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, posix } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   ArtifactSource,
@@ -554,13 +554,15 @@ export class RuntimeStore {
     ) {
       throw new Error("Invalid artifact path: it must be relative and must not contain '..'.");
     }
-    const clash = this.db
+    // Compare normalized forms, so `docs/./x.md` and `docs/x.md` are the same file.
+    const norm = (s: string) => posix.normalize(s.trim());
+    const others = this.db
       .prepare(
-        `SELECT lane_id FROM custom_lanes
-         WHERE scope = ? AND stage_kind IS NOT NULL AND artifact_path = ? AND lane_id != ?`,
+        `SELECT artifact_path FROM custom_lanes
+         WHERE scope = ? AND stage_kind IS NOT NULL AND artifact_path IS NOT NULL AND lane_id != ?`,
       )
-      .get(scope, p, selfLaneId ?? "") as { lane_id: string } | undefined;
-    if (clash) {
+      .all(scope, selfLaneId ?? "") as { artifact_path: string }[];
+    if (others.some((r) => norm(String(r.artifact_path)) === norm(p))) {
       throw new Error("Invalid artifact path: another stage column already uses this path.");
     }
     return p;

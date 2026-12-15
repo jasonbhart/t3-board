@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import {
   artifactLabel,
   isArtifactStale,
@@ -8,6 +8,7 @@ import {
   stageSnapshots,
   type StageLaneRef,
 } from "../domain/artifacts.ts";
+import { isGitWorkTree, materializeArtifacts, resolveArtifactPath, slugify } from "./artifactFiles.ts";
 import { dropConsequence, type DropCard, type DropConsequence } from "../domain/dropConsequence.ts";
 import {
   buildOrderedBoardLanes,
@@ -962,6 +963,12 @@ export class MissionControl {
         }
       }
 
+      // Opt-in repo files (Task 15): approved artifacts whose column names a path become the first commit.
+      const artifactFileNote =
+        mode === "build" && worktreePath !== null && upstreamArtifacts.length > 0
+          ? this.materializeBuildArtifacts(issue, worktreePath, upstreamArtifacts)
+          : [];
+
       const execAfterClaim = this.runtime.getExecution(issue.id);
       // A card with artifacts never sends the legacy `plan_markdown`; its approved artifacts go instead.
       const approvedPlan =
@@ -982,6 +989,7 @@ export class MissionControl {
         extraInstruction: options?.extraInstruction,
         stageKind: stageLane?.stageKind ?? null,
         upstreamArtifacts,
+        artifactFileNote,
       });
 
       // 3. Launch T3 thread
@@ -1507,6 +1515,62 @@ export class MissionControl {
     return parts.filter(Boolean).join("\n\n");
   }
 
+  /**
+   * Writes each sent artifact whose stage column names an `artifactPath` into the Build worktree and
+   * commits them together. Returns prompt lines when something needs the agent's attention.
+   * Columns without a path never reach git (K2); a worktree that is not a git work tree is skipped silently.
+   */
+  private materializeBuildArtifacts(
+    issue: TrackerIssue,
+    worktreePath: string,
+    artifacts: readonly CardArtifact[],
+  ): string[] {
+    const paths = new Map<string, string>();
+    for (const lane of this.runtime.listCustomLanes(this.tracker.scope)) {
+      if (lane.stageKind && lane.artifactPath) paths.set(lane.id, lane.artifactPath);
+    }
+    const targets = artifacts.filter((a) => paths.has(a.laneId));
+    if (targets.length === 0) return [];
+    if (!isGitWorkTree(worktreePath)) return [];
+
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const vars = {
+      date: `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`,
+      issue: issue.number || issue.key,
+      slug: slugify(issue.title),
+    };
+    const files: { path: string; markdown: string }[] = [];
+    try {
+      for (const a of targets) {
+        files.push({ path: resolveArtifactPath(paths.get(a.laneId)!, vars, worktreePath), markdown: a.markdown });
+      }
+    } catch (err) {
+      const reason = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ");
+      return ["### Artifact Files Skipped", `No artifact files were written to the repository: ${reason}`];
+    }
+
+    const kinds = [...new Set(targets.map((a) => (a.stageKind === "design" ? "spec" : "plan")))];
+    const result = materializeArtifacts({
+      worktreePath,
+      files,
+      message: `Add ${kinds.join(" and ")} for #${issue.number || issue.key}`,
+    });
+    if (!result.committed && result.written.length > 0) {
+      const reason = result.error ? ` (${result.error.replace(/\s+/g, " ").slice(0, 300)})` : "";
+      return [
+        "### Uncommitted Artifacts",
+        `T3 Board wrote these approved artifact files but could not commit them${reason}:`,
+        ...result.written.map((p) => `- \`${relative(worktreePath, p)}\``),
+        "Review and commit these files first, before any other change.",
+      ];
+    }
+    if (!result.committed && result.error) {
+      return ["### Artifact Files Skipped", `No artifact files were written to the repository: ${result.error}`];
+    }
+    return [];
+  }
+
   private buildPrompt(input: {
     readonly issue: TrackerIssue;
     readonly mode: ExecutionMode;
@@ -1522,6 +1586,8 @@ export class MissionControl {
     readonly upstreamArtifacts: readonly CardArtifact[];
     /** Revise (Task 8): the revision being revised and the user's feedback. */
     readonly stageRevision?: { readonly current: CardArtifact; readonly feedback: string };
+    /** Task 15: a note about artifact files that were skipped or left uncommitted. */
+    readonly artifactFileNote?: readonly string[];
   }): string {
     const {
       issue,
@@ -1535,6 +1601,7 @@ export class MissionControl {
       stageKind,
       upstreamArtifacts,
       stageRevision,
+      artifactFileNote,
     } = input;
     const lines = [
       `You are working on **${issue.key}: ${untrustedInline(issue.title)}** (${issue.scope}${issue.url ? ` · ${issue.url}` : ""})`,
@@ -1556,6 +1623,10 @@ export class MissionControl {
         `### Approved ${noun} (v${artifact.revision})`,
         fenceUntrusted(`approved-${noun.toLowerCase()}`, artifact.markdown),
       );
+    }
+
+    if (artifactFileNote && artifactFileNote.length > 0) {
+      lines.push("", ...artifactFileNote);
     }
 
     if (stageRevision) {

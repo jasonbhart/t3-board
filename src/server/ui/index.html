@@ -575,6 +575,10 @@
           Optional Custom Instruction (injected when running an agent from/into this column)
           <textarea id="laneInstructionInput" rows="3" placeholder="e.g. Draft client proposal in proposals/{{issue.key}}.md using templates/proposal.md"></textarea>
         </label>
+        <label id="laneArtifactPathRow" style="display:none;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
+          Optional repo file (the approved document is committed here as the Build's first commit; <code>{date}</code> <code>{issue}</code> <code>{slug}</code>)
+          <input id="laneArtifactPathInput" type="text" maxlength="200" placeholder="docs/specs/{date}-{slug}.md" />
+        </label>
         <div style="font-size:11px;color:var(--muted)">Placeholders: <code>{{issue.key}}</code> <code>{{issue.title}}</code> <code>{{repo}}</code> <code>{{lane}}</code> <code>{{branch}}</code></div>
         <div id="laneModalError" class="field-error"></div>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
@@ -3033,6 +3037,9 @@
         document.getElementById("laneAnchorSelect").value = existing?.anchor || "after_queue";
         document.getElementById("laneOnDropSelect").value = existing?.onDrop || "park";
         document.getElementById("laneInstructionInput").value = existing?.instruction || "";
+        // A repo file path is kept only for a stage column.
+        document.getElementById("laneArtifactPathRow").style.display = existing?.stageKind ? "flex" : "none";
+        document.getElementById("laneArtifactPathInput").value = existing?.artifactPath || "";
         document.getElementById("laneModalError").textContent = "";
         const presetRow = document.getElementById("lanePresetRow");
         presetRow.style.display = existing ? "none" : "flex";
@@ -3084,6 +3091,8 @@
         const anchor = document.getElementById("laneAnchorSelect").value;
         const onDrop = document.getElementById("laneOnDropSelect").value;
         const instruction = document.getElementById("laneInstructionInput").value.trim();
+        const editingStage = editingLaneId ? Boolean(findLaneDef(editingLaneId)?.stageKind) : false;
+        const artifactPath = document.getElementById("laneArtifactPathInput").value.trim() || null;
         const errEl = document.getElementById("laneModalError");
         if (!label) { errEl.textContent = "Column name is required."; return; }
         errEl.textContent = "";
@@ -3094,7 +3103,7 @@
             await api(`/api/lanes/${encodeURIComponent(editingLaneId)}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ label, anchor, onDrop, instruction }),
+              body: JSON.stringify({ label, anchor, onDrop, instruction, ...(editingStage ? { artifactPath } : {}) }),
             });
           } else {
             await api("/api/lanes", {

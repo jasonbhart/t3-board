@@ -1849,3 +1849,115 @@ describe("stage revise and stage resume", () => {
     }
   });
 });
+
+describe("artifact files at Build", () => {
+  function setup() {
+    const tmp = mkdtempSync(join(tmpdir(), "t3-board-artfiles-"));
+    const repoDir = join(tmp, "repo");
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+    execFileSync("git", ["init", "-b", "main", repoDir]);
+    git(repoDir, "config", "user.email", "test@example.com");
+    git(repoDir, "config", "user.name", "Test");
+    writeFileSync(join(repoDir, "README.md"), "# main\n", "utf8");
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "main commit");
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    const bridge = new MockT3Bridge();
+    const worktrees = new GitWorktreeProvisioner(join(tmp, "worktrees"));
+    const control = new MissionControl({ tracker, runtime, bridge, worktrees, projectDir: repoDir });
+    const created = control.createStagePreset("design_plan").created;
+    const design = created.find((l) => l.stageKind === "design")!;
+    const plan = created.find((l) => l.stageKind === "plan")!;
+    const addApproved = (cardId: string, lane: typeof design, markdown: string, upstream: string | null = null) => {
+      const art = runtime.insertArtifact({
+        scope: tracker.scope,
+        cardId,
+        laneId: lane.id,
+        stageKind: lane.stageKind!,
+        markdown,
+        source: "agent",
+        feedback: null,
+        threadId: null,
+        threadUrl: null,
+        upstreamArtifactId: upstream,
+      });
+      runtime.markArtifactViewed(art.id);
+      runtime.setArtifactApproved(art.id, art.revision);
+      return art;
+    };
+    const cleanup = () => {
+      runtime.close();
+      rmSync(tmp, { recursive: true, force: true });
+    };
+    return { tmp, repoDir, git, tracker, runtime, bridge, control, design, plan, addApproved, cleanup };
+  }
+
+  it("commits the approved spec as the first commit on the Build branch", async () => {
+    const ctx = setup();
+    try {
+      ctx.control.updateCustomLane(ctx.design.id, { artifactPath: "docs/specs/{issue}-{slug}.md" });
+      const issue = await ctx.tracker.createIssue({ title: "Add Widget!", body: "" });
+      const spec = ctx.addApproved(issue.id, ctx.design, "# Widget spec\n");
+      ctx.addApproved(issue.id, ctx.plan, "# Widget plan\n", spec.id);
+      await ctx.control.dispatch(issue.id, "build");
+      const wt = ctx.runtime.getExecution(issue.id).worktreePath!;
+      assert.equal(ctx.git(wt, "log", "-1", "--format=%s"), `Add spec for #${issue.number}`);
+      assert.equal(ctx.git(wt, "rev-list", "--count", "main..HEAD"), "1");
+      assert.deepEqual(ctx.git(wt, "show", "--name-only", "--format=", "HEAD").split("\n"), [
+        `docs/specs/${issue.number}-add-widget.md`,
+      ]);
+      const prompt = ctx.bridge.launchedThreads.at(-1)!.prompt;
+      assert.ok(!prompt.includes("### Uncommitted Artifacts"));
+      assert.ok(!prompt.includes("### Artifact Files Skipped"));
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it("launches the Build with a Skipped note and writes nothing when a path escapes through a symlink", async () => {
+    const ctx = setup();
+    try {
+      ctx.control.updateCustomLane(ctx.design.id, { artifactPath: "docs/{slug}.md" });
+      ctx.control.updateCustomLane(ctx.plan.id, { artifactPath: "plans/{slug}.md" });
+      const issue = await ctx.tracker.createIssue({ title: "Esc", body: "" });
+      const spec = ctx.addApproved(issue.id, ctx.design, "# Spec\n");
+      ctx.addApproved(issue.id, ctx.plan, "# Plan\n", spec.id);
+      // `docs` in the new worktree will be a committed symlink to a directory outside it.
+      const outside = join(ctx.tmp, "outside");
+      execFileSync("mkdir", [outside]);
+      execFileSync("ln", ["-s", outside, join(ctx.repoDir, "docs")]);
+      ctx.git(ctx.repoDir, "add", ".");
+      ctx.git(ctx.repoDir, "commit", "-m", "docs link");
+      await ctx.control.dispatch(issue.id, "build");
+      const wt = ctx.runtime.getExecution(issue.id).worktreePath!;
+      const prompt = ctx.bridge.launchedThreads.at(-1)!.prompt;
+      assert.match(prompt, /### Artifact Files Skipped\n.*outside the worktree/);
+      assert.equal(existsSync(join(outside, "esc.md")), false);
+      assert.equal(existsSync(join(wt, "plans", "esc.md")), false);
+      assert.equal(ctx.git(wt, "log", "-1", "--format=%s"), "docs link");
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it("asks the agent to commit the files when the commit fails", async () => {
+    const ctx = setup();
+    try {
+      ctx.control.updateCustomLane(ctx.design.id, { artifactPath: "docs/{slug}.md" });
+      const issue = await ctx.tracker.createIssue({ title: "Hooked", body: "" });
+      ctx.addApproved(issue.id, ctx.design, "# Spec\n");
+      const hook = join(ctx.repoDir, ".git", "hooks", "pre-commit");
+      writeFileSync(hook, "#!/bin/sh\nexit 1\n", { encoding: "utf8", mode: 0o755 });
+      await ctx.control.dispatch(issue.id, "build");
+      const wt = ctx.runtime.getExecution(issue.id).worktreePath!;
+      assert.equal(existsSync(join(wt, "docs", "hooked.md")), true);
+      const prompt = ctx.bridge.launchedThreads.at(-1)!.prompt;
+      assert.match(prompt, /### Uncommitted Artifacts\n/);
+      assert.ok(prompt.includes("docs/hooked.md"));
+      assert.ok(prompt.includes("commit these files first"));
+    } finally {
+      ctx.cleanup();
+    }
+  });
+});
