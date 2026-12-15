@@ -989,7 +989,7 @@
         if (ex.reportedPrUrl) {
           return `<a class="btn sm" href="${escapeHtml(ex.reportedPrUrl)}" target="_blank" rel="noreferrer" data-stop-prop>Open PR ↗</a>`;
         }
-        if (cardDisplayLane(card) === "queue") {
+        if (card.lane === "queue" && !findLaneDef(cardDisplayLane(card))?.stageKind) {
           const blocked = unmetDeps.length > 0;
           const hasArtifacts = card.artifactCount > 0;
           const planBtn = hasArtifacts
@@ -1853,7 +1853,7 @@
         const el = document.getElementById("stageHint");
         if (!el) return;
         const hasStage = (state.lanes || []).some((l) => l.kind === "custom" && l.stageKind);
-        el.classList.toggle("show", !hasStage && localStorage.getItem(STAGE_HINT_KEY) !== "1");
+        el.classList.toggle("show", !hasStage && currentViewMode() === "board" && localStorage.getItem(STAGE_HINT_KEY) !== "1");
       }
       document.getElementById("stageHintDismissBtn").onclick = () => {
         localStorage.setItem(STAGE_HINT_KEY, "1");
