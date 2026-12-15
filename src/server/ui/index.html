@@ -2018,6 +2018,33 @@
         return reviewShown()?.laneId ?? card?.stage?.laneId ?? null;
       }
 
+      /** The stage the drawer acts on: the card's stage column, or the lane it opened on for a Queue card. */
+      function reviewHomeLane(card) {
+        return card?.stage?.laneId ?? review?.initialLaneId ?? null;
+      }
+
+      /** Which footer the drawer shows; keyboard shortcuts and actions follow the same answer. */
+      function reviewFooterMode(card) {
+        if (!review || !card || review.artifacts === null) return "loading";
+        const ex = card.execution;
+        if (card.lane === "done" || !(card.stage || card.lane === "queue")) return "readonly";
+        if (ex.status === "starting" || ex.status === "running" || ex.status === "stopping" || ex.status === "orphaned") return "busy";
+        if (ex.status === "needs_you") return "needs_you";
+        const shown = reviewShown();
+        if (shown) return shown.laneLabel === null || shown.laneId !== reviewHomeLane(card) ? "earlier" : "review";
+        return card.stage ? "start" : "return";
+      }
+
+      function reviewLatestInLane(laneId) {
+        return highestRevision((review?.artifacts || []).filter((a) => a.laneId === laneId));
+      }
+
+      function reviewCanApprove(card) {
+        const shown = reviewShown();
+        if (!shown || review.busy || shown.stale || reviewFooterMode(card) !== "review") return false;
+        return reviewLatestInLane(shown.laneId)?.id === shown.id;
+      }
+
       function reviewTarget(card) {
         const lane = reviewFocusLane(card);
         if (review.launchNext && lane === review.initialLaneId) return review.launchNext;
@@ -2049,11 +2076,11 @@
         lastDetailSignature = JSON.stringify(state.cards.find((c) => c.id === cardId) ?? null);
         renderMain();
         renderReviewDrawer(true);
-        void refreshReviewArtifacts(true);
+        void refreshReviewArtifacts();
       }
 
       /** Always fetch: the drawer can open right after a board reload that was not awaited. */
-      async function refreshReviewArtifacts(initial = false) {
+      async function refreshReviewArtifacts() {
         const r = review;
         if (!r) return;
         const seq = ++r.fetchSeq;
@@ -2065,6 +2092,8 @@
         }
         if (review !== r || seq !== r.fetchSeq) return;
         const card = reviewCard();
+        // Initial until a fetch has landed: a refresh racing the first fetch must not drop the opened revision.
+        const initial = r.artifacts === null;
         const prevIds = r.knownIds;
         r.artifacts = list;
         r.knownIds = new Set(list.map((a) => a.id));
@@ -2163,15 +2192,13 @@
         const laneDef = findLaneDef(lane);
         const laneName = shown?.laneLabel ?? laneDef?.label ?? "";
         const revs = all.filter((a) => a.laneLabel !== null && a.laneId === lane).sort((a, b) => a.revision - b.revision);
-        const latestInLane = highestRevision(revs);
         const earlier = all.filter((a) => a.laneLabel === null);
         const upstream = shown?.upstreamArtifactId ? all.find((a) => a.id === shown.upstreamArtifactId) : null;
         const pending = all.find((a) => a.id === r.pendingId) || null;
         const threadUrl = [shown?.threadUrl, ex.activeThreadUrl].find((u) => typeof u === "string" && /^https?:\/\//i.test(u));
         const busy = ex.status === "starting" || ex.status === "running" || ex.status === "stopping" || ex.status === "orphaned";
         const needsYou = ex.status === "needs_you";
-        const canAct = card.lane !== "done" && Boolean(card.stage || card.lane === "queue");
-        const isLatest = Boolean(shown && latestInLane && shown.id === latestInLane.id);
+        const mode = reviewFooterMode(card);
         const stageNoun = (laneDef?.stageKind ?? shown?.stageKind) === "design" ? "spec" : "plan";
         const target = reviewTarget(card);
         const id = escapeHtml(card.id);
@@ -2214,22 +2241,29 @@
           : "";
 
         let foot = "";
-        if (!canAct) {
+        if (mode === "loading" || mode === "readonly") {
           foot = "";
-        } else if (busy) {
+        } else if (mode === "busy") {
           foot = `<div class="row">${primaryActionHtml(card, true)}</div>`;
-        } else if (needsYou) {
+        } else if (mode === "needs_you") {
           foot = `<div class="row">
             ${ex.activeThreadId ? `<button class="sm primary" id="drawerReplyBtn">Send reply</button>` : ""}
             ${primaryActionHtml(card, true)}
             ${returnBtn}
           </div>`;
-        } else if (shown) {
-          const approveDisabled = shown.stale || !isLatest || r.busy ? "disabled" : "";
+        } else if (mode === "earlier") {
+          const home = reviewLatestInLane(reviewHomeLane(card));
+          foot = `<div class="row">
+            <span class="hint">Viewing an earlier stage</span>
+            ${home ? `<button class="sm" data-rev-id="${escapeHtml(home.id)}">Back to ${escapeHtml(artifactName(home))}</button>` : ""}
+          </div>`;
+        } else if (mode === "review") {
+          const latest = reviewLatestInLane(shown.laneId);
+          const approveDisabled = reviewCanApprove(card) ? "" : "disabled";
           const reason = shown.stale
             ? `<span class="drawer-warn">Revise first</span>`
-            : !isLatest
-              ? `<span class="hint">Older revision: approve v${latestInLane.revision}</span>`
+            : latest && latest.id !== shown.id
+              ? `<span class="hint">Older revision: approve v${latest.revision}</span>`
               : "";
           foot = `
             <div class="row">
@@ -2241,7 +2275,7 @@
             </div>
             <textarea id="reviseInput" rows="2" placeholder="What should change in this ${stageNoun}? (Cmd/Ctrl+Enter sends the revision)">${escapeHtml(prevRevise)}</textarea>
             <div class="row"><button class="sm" id="drawerSendReviseBtn">Send revision</button><span class="hint">Cmd/Ctrl+Enter approve &amp; start · Shift+Enter approve only · r revise · f full width · Esc close</span></div>`;
-        } else if (card.stage) {
+        } else if (mode === "start") {
           const stageLane = findLaneDef(card.stage.laneId);
           foot = `<div class="row">
             <button class="sm${r.offerStart ? " primary" : ""}" id="drawerStartBtn" title="Cmd/Ctrl+Enter">Start ${escapeHtml(stageLane?.label ?? "stage")}</button>
@@ -2254,7 +2288,7 @@
         pane.innerHTML = `
           <div class="detail-head drawer-head">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-              <span style="color:var(--muted);font-size:12px">${escapeHtml(card.key)}${card.url ? ` · <a href="${escapeHtml(card.url)}" target="_blank" rel="noreferrer" style="color:var(--blue)">Tracker ↗</a>` : ""}${laneName ? ` · ${escapeHtml(laneName)}` : ""}</span>
+              <span style="color:var(--muted);font-size:12px">${escapeHtml(card.key)}${card.url && /^https?:\/\//i.test(card.url) ? ` · <a href="${escapeHtml(card.url)}" target="_blank" rel="noreferrer" style="color:var(--blue)">Tracker ↗</a>` : ""}${laneName ? ` · ${escapeHtml(laneName)}` : ""}</span>
               <div style="display:flex;align-items:center;gap:6px">
                 <button id="drawerFullBtn" class="sm" title="Toggle full width (f)">${r.full ? "⤡" : "⤢"}</button>
                 <button id="closeDetailBtn" class="sm">Close</button>
@@ -2287,6 +2321,7 @@
           ${foot ? `<div class="drawer-foot">${foot}</div>` : ""}
         `;
         pane.classList.toggle("drawer-full", r.full);
+        if (r.busy) for (const b of pane.querySelectorAll(".drawer-foot button")) b.disabled = true;
         pane.querySelector(".detail-body").scrollTop = savedScroll;
         if (focusId) {
           const el = pane.querySelector(`#${CSS.escape(focusId)}`);
@@ -2341,7 +2376,7 @@
       function reviewApprove(withLaunch) {
         const a = reviewShown();
         const card = reviewCard();
-        if (!a || !card || a.stale) return;
+        if (!a || !card || !reviewCanApprove(card)) return;
         const launchNext = withLaunch ? reviewTarget(card) : null;
         return reviewRun(async (r) => {
           await api(`/api/artifacts/${encodeURIComponent(a.id)}/approve`, {
@@ -2356,7 +2391,7 @@
       function reviewRevise() {
         const a = reviewShown();
         const input = document.getElementById("reviseInput");
-        if (!a || !input) return;
+        if (!a || !input || reviewFooterMode(reviewCard()) !== "review") return;
         const feedback = input.value.trim();
         if (!feedback) {
           showToast("Say what should change first.", true);
@@ -2376,7 +2411,7 @@
 
       function reviewStartStage() {
         const card = reviewCard();
-        if (!card?.stage) return;
+        if (!card?.stage || reviewFooterMode(card) !== "start") return;
         maybeAskNotificationPermission();
         return reviewRun(async (r) => {
           await api(`/api/cards/${encodeURIComponent(card.id)}/dispatch`, {
@@ -2426,14 +2461,17 @@
             if (active?.id === "reviseInput") void reviewRevise();
             else if (active?.id === "drawerReplyInput") void reviewReply();
             else if (typing) handled = false;
-            else if (reviewShown()) {
-              if (!document.getElementById("drawerApproveStartBtn")?.disabled) void reviewApprove(true);
-            } else if (document.getElementById("drawerStartBtn")) void reviewStartStage();
-            else handled = false;
+            else {
+              const approveBtn = document.getElementById("drawerApproveStartBtn");
+              const startBtn = document.getElementById("drawerStartBtn");
+              if (approveBtn && !approveBtn.disabled) void reviewApprove(true);
+              else if (startBtn && !startBtn.disabled) void reviewStartStage();
+            }
           } else if (typing || mod || e.altKey) {
             handled = false;
           } else if (e.key === "Enter" && e.shiftKey) {
-            if (!document.getElementById("drawerApproveOnlyBtn")?.disabled && reviewShown()) void reviewApprove(false);
+            const onlyBtn = document.getElementById("drawerApproveOnlyBtn");
+            if (onlyBtn && !onlyBtn.disabled) void reviewApprove(false);
           } else if (e.key === "r") {
             const box = document.getElementById("drawerReplyInput") || document.getElementById("reviseInput");
             if (box) box.focus();
