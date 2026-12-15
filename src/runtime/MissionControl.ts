@@ -590,7 +590,9 @@ export class MissionControl {
     const consequence = target === null ? null : this.consequenceFor(issue, target, false, assume.id);
     if (consequence === null || consequence.kind === "reorder") {
       this.runtime.setArtifactApproved(artifact.id, expectedRevision);
-      if (this.runtime.getExecution(issue.id).status === "plan_ready") {
+      // Only the ready step of this artifact's own stage goes idle; a ready Plan survives a spec approval.
+      const after = this.runtime.getExecution(issue.id);
+      if (after.status === "plan_ready" && after.stageLaneId === artifact.laneId) {
         this.runtime.resetAfterMove(issue.id);
       }
       this.emit(approvedLabel, issue.id);

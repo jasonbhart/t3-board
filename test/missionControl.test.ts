@@ -982,6 +982,33 @@ describe("stage prompts and artifact chaining", () => {
     }
   });
 
+  it("Approve only on a spec leaves a ready Plan step alone (AG12)", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "A", body: "" });
+      const spec = addArtifact(ctx, issue.id, ctx.design!, "SPEC", { approve: true });
+      const run = await ctx.control.dispatch(issue.id, "plan", { stageLaneId: ctx.plan!.id });
+      await ctx.control.reportStatusFromAgent({
+        stepToken: run.stepToken,
+        status: "plan_ready",
+        summary: "plan",
+        idempotencyKey: "p1",
+        planMarkdown: "PLAN",
+      });
+      await ctx.control.approveArtifact(issue.id, spec.id, spec.revision);
+      const exec = ctx.runtime.getExecution(issue.id);
+      assert.equal(exec.status, "plan_ready");
+      assert.equal(exec.stageLaneId, ctx.plan!.id);
+
+      // Approving the plan itself still turns its ready step idle.
+      const plan = (await ctx.control.listCardArtifacts(issue.id)).find((a) => a.laneId === ctx.plan!.id)!;
+      await ctx.control.approveArtifact(issue.id, plan.id, plan.revision);
+      assert.equal(ctx.runtime.getExecution(issue.id).status, "idle");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
   it("refuses a bare plan dispatch for a card with artifacts or displayed in a stage (C8)", async () => {
     const ctx = setup();
     try {
