@@ -1397,12 +1397,12 @@
           return;
         }
         const path = `/api/cards/${encodeURIComponent(card.id)}/move`;
-        const post = (confirmed) =>
+        const post = (confirmed, quiet) =>
           api(path, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ laneId: targetLane, confirmed }),
-            quiet409: true,
+            quiet409: quiet,
           });
         const ask = (d) =>
           confirmDialog({
@@ -1417,7 +1417,7 @@
         }
         let result;
         try {
-          result = await post(confirmed);
+          result = await post(confirmed, true);
         } catch (err) {
           const fresh = err.status === 409 ? err.data?.consequence : null;
           if (!fresh || !fresh.confirm || confirmed) {
@@ -1430,7 +1430,12 @@
             scheduleLoadBoard(true);
             return;
           }
-          result = await post(true);
+          try {
+            result = await post(true, false);
+          } catch (retryErr) {
+            scheduleLoadBoard(true);
+            throw retryErr;
+          }
         }
         scheduleLoadBoard(true);
         const c = result.consequence;
