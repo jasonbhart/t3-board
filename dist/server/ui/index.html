@@ -138,7 +138,7 @@
       }
       .seg button.active { background: var(--surface); color: var(--text); }
 
-      button, a.btn {
+      button, .btn {
         background: var(--surface-2);
         color: var(--text);
         border: 1px solid var(--border);
@@ -153,14 +153,14 @@
         gap: 5px;
         line-height: 1.25;
       }
-      button:hover:not(:disabled), a.btn:hover { border-color: var(--border-hover); }
+      button:hover:not(:disabled), .btn:is(:hover, :focus-visible) { border-color: var(--border-hover); }
       button:disabled { opacity: 0.45; cursor: not-allowed; }
-      button.primary, a.btn.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-fg); }
+      button.primary, .btn.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-fg); }
       button.danger { color: var(--red); border-color: rgba(239,68,68,.4); }
       button.danger.confirm-arm { background: var(--red); border-color: var(--red); color: #fff; }
       button.warn.confirm-arm { background: var(--amber); border-color: var(--amber); color: #111; }
       button.toggle.active { border-color: var(--primary); color: var(--primary); }
-      button.sm, a.btn.sm { padding: 3px 8px; font-size: 11px; }
+      button.sm, .btn.sm { padding: 3px 8px; font-size: 11px; }
 
       .workspace { flex: 1; display: flex; min-height: 0; position: relative; }
       .main-pane { flex: 1; min-width: 0; overflow: auto; padding: 12px 14px; }
@@ -182,17 +182,24 @@
         cursor: pointer;
         outline: none;
       }
-      .row-card:hover, .row-card.focused, .row-card:focus-visible { border-color: var(--border-hover); box-shadow: 0 0 0 1px var(--border-hover); }
+      .row-card:hover { border-color: var(--border-hover); box-shadow: 0 0 0 1px var(--border-hover); }
       .row-card.selected { border-color: var(--primary); }
       .row-card.attn-needs { border-left-color: var(--amber); }
       .row-card.attn-failed { border-left-color: var(--red); }
       .row-card.attn-running { border-left-color: var(--blue); }
       .row-card.draft-row { opacity: 0.8; }
-      .row-main { min-width: 0; flex: 1; }
+      .row-main { min-width: 0; flex: 1 1 260px; }
       .row-title-line { display: flex; align-items: center; gap: 7px; font-weight: 500; line-height: 1.35; }
       .row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .row-sub { color: var(--muted); font-size: 11.5px; margin-top: 3px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-      .row-actions { display: flex; gap: 5px; flex-shrink: 0; }
+      .row-card, .row-actions { flex-wrap: wrap; }
+      .row-actions { display: flex; gap: 5px; }
+      .row-actions:empty { display: none; }
+      .empty-hint {
+        display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+        padding: 6px 2px; gap: 6px; font-size: 11.5px; color: var(--muted);
+      }
+      .empty-hint.page { justify-content: center; padding: 32px 12px; font-size: inherit; }
 
       .board-grid {
         display: grid;
@@ -202,6 +209,7 @@
         align-items: start;
       }
       .board-grid.has-custom {
+        min-width: min-content;
         grid-template-columns: none;
         grid-auto-flow: column;
         grid-auto-columns: minmax(230px, 280px);
@@ -217,14 +225,13 @@
       .stage-hint.show { display: flex; }
       .stage-hint button { margin-left: auto; }
       .preset-row { display: flex; gap: 8px; flex-wrap: wrap; }
-      .lane-menu-btn {
-        opacity: 0;
-        padding: 1px 6px;
-        font-size: 12px;
-        line-height: 1.1;
-        transition: opacity .12s;
+      .lane-head .lane-menu-btn {
+        width: 24px; padding: 0; justify-content: center; font-size: 12px; line-height: 1;
+        background: transparent; border-color: transparent; color: var(--muted);
       }
-      .lane:hover .lane-menu-btn, .lane:focus-within .lane-menu-btn { opacity: 1; }
+      .lane-head .lane-menu-btn:hover, .lane-head .lane-menu-btn:focus-visible {
+        color: var(--text); border-color: var(--border-hover);
+      }
       .add-lane-col {
         display: flex;
         align-items: flex-start;
@@ -274,7 +281,12 @@
         border-bottom: 1px solid var(--border);
         font-size: 12px; font-weight: 600;
       }
-      .lane-head-right { display: flex; align-items: center; gap: 6px; }
+      /* Reserve the same space for counts, menus and the Done filter. */
+      .lane-title { display: flex; align-items: center; gap: 4px; min-width: 0; }
+      .lane-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .lane-title .chip { flex: none; white-space: nowrap; }
+      .lane-head-right { display: flex; flex: none; align-items: center; gap: 6px; min-height: 22px; }
+      .lane-head-right :is(.lane-menu-btn, .lane-filter) { height: 22px; }
       .lane-filter {
         background: var(--surface-2);
         color: var(--muted);
@@ -287,6 +299,8 @@
         text-transform: none;
         letter-spacing: 0;
       }
+      .lane-head .lane-filter { min-width: 0; }
+      .lane-head-right:has(.lane-filter) { max-width: calc(100% - 42px); }
       .lane-filter:hover { border-color: var(--border-hover); color: var(--text); }
       .lane-body { padding: 8px; display: flex; flex-direction: column; gap: 7px; overflow-y: auto; min-height: 72px; }
       .card {
@@ -299,12 +313,19 @@
         outline: none;
         position: relative;
       }
-      a.card.pr-activity { cursor: pointer; color: inherit; }
-      .card:active { cursor: grabbing; }
+      .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+      a.pr-activity { cursor: pointer; color: inherit; text-decoration: none; }
+      a.pr-activity:is(:hover, :focus-visible) .btn { border-color: var(--border-hover); }
+      .card, .row-sub { overflow-wrap: anywhere; }
+      [draggable="true"].card:active { cursor: grabbing; }
+      :is(.card, .row-card, button, a, select, input, textarea):focus-visible {
+        outline: 2px solid var(--primary);
+        outline-offset: 1px;
+      }
       .card.dragging { opacity: 0.4; }
       .card.drop-before { box-shadow: 0 -3px 0 0 var(--primary); }
       .card.drop-after { box-shadow: 0 3px 0 0 var(--primary); }
-      .card:hover, .card.focused, .card:focus-visible { border-color: var(--border-hover); box-shadow: 0 0 0 1px var(--border-hover); }
+      .card:hover { border-color: var(--border-hover); box-shadow: 0 0 0 1px var(--border-hover); }
       .card.selected { border-color: var(--primary); }
       .move-menu { position: fixed; z-index: 60; min-width: 240px; max-width: 340px; background: var(--panel, var(--bg)); color: inherit; border: 1px solid var(--border-hover); border-radius: 8px; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.35); outline: none; font-size: 12.5px; }
       .move-menu-title { padding: 5px 8px 4px; font-size: 11px; color: var(--muted); }
@@ -339,22 +360,33 @@
         flex-direction: column;
         min-height: 0;
       }
-      .detail-pane.open { display: flex; }
-      /* Drawer width (spec §3.4): min(680px, 55vw) at 1000px and up; docked above 1360px, overlaid below so Board never collapses into Now on click */
+      .detail-pane.open { display: flex; overflow-wrap: anywhere; }
+      .detail-head select, .detail-head input { min-width: 0; }
+      .pr-details { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+      .workspace { --drawer-width: min(680px, 55vw); }
+      /* Keep lane widths stable under the overlay. Leave enough scroll space
+         after Done to bring even the last lane clear of the drawer. */
       @media (min-width: 1000px) {
-        .detail-pane { width: min(680px, 55vw); }
-      }
-      @media (max-width: 1360px) and (min-width: 1000px) {
-        .detail-pane.open {
-          position: absolute;
-          top: 0;
-          right: 0;
-          bottom: 0;
-          z-index: 20;
-          box-shadow: -8px 0 28px rgba(0,0,0,.35);
+        .detail-pane { width: var(--drawer-width); }
+        .workspace.overlay .detail-pane.open:not(.drawer-full) {
+          position: absolute; inset: 0 0 0 auto; width: var(--drawer-width);
+          z-index: 20; box-shadow: -8px 0 28px rgba(0,0,0,.35);
+        }
+        .workspace.overlay .main-pane:has(+ .detail-pane.open:not(.drawer-full)) {
+          padding-right: calc(14px + var(--drawer-width));
+          scroll-padding-right: var(--drawer-width);
+        }
+        .workspace.overlay .main-pane:has(+ .detail-pane.open:not(.drawer-full)) .board-grid {
+          width: calc(100% + var(--drawer-width));
         }
       }
-      @media (max-width: 999px) {
+      @media (min-width: 1360px) {
+        /* Reserve 920px for four lanes, gaps, padding and a scrollbar. */
+        .main-pane:has(.board-grid:not(.has-custom)) + .detail-pane:not(.drawer-full) {
+          width: min(680px, 100% - 920px);
+        }
+      }
+      @media (width < 1000px) {
         .detail-pane.open {
           position: fixed;
           inset: 0;
@@ -489,9 +521,9 @@
 
     <div id="workspace" class="workspace">
       <div id="mainPane" class="main-pane">
-        <div style="text-align:center;color:var(--muted);padding:32px 12px">Loading issues…</div>
+        <div class="empty-hint page">Loading issues…</div>
       </div>
-      <aside id="detailPane" class="detail-pane"></aside>
+      <aside id="detailPane" class="detail-pane" aria-label="Issue details"></aside>
     </div>
 
     <div id="modalWrap" class="modal-wrap">
@@ -631,6 +663,7 @@
       let hasLoadedOnce = false;
       let selectedCardId = localStorage.getItem("t3b.selected") || null;
       let focusedCardId = null;
+      let focusedPrId = null;
       let doneExpanded = localStorage.getItem("t3b.doneExpanded") === "1";
       let expandedCustomLanes = new Set(JSON.parse(localStorage.getItem("t3b.customExpanded") || "[]"));
       let editingLaneId = null;
@@ -771,15 +804,18 @@
           if (selectedCardId) {
             const exists = state.cards.some((c) => c.id === selectedCardId);
             if (exists) {
-              document.getElementById("detailPane").classList.add("open");
+              const pane = document.getElementById("detailPane");
+              const reopening = !pane.classList.contains("open");
+              pane.classList.add("open");
               renderDetail(selectedCardId);
+              if (reopening) revealDrawerSelection();
             } else {
               closeDetail();
             }
           }
         } catch {
           if (!hasLoadedOnce) {
-            document.getElementById("mainPane").innerHTML = `<div style="padding:24px;text-align:center;color:var(--muted)">Failed to load T3 Board. <button class="sm" id="retryInitBtn">Retry</button></div>`;
+            document.getElementById("mainPane").innerHTML = `<div class="empty-hint page">Failed to load T3 Board. <button class="sm" id="retryInitBtn">Retry</button></div>`;
             const btn = document.getElementById("retryInitBtn");
             if (btn) btn.onclick = () => void loadBoard();
           }
@@ -1069,7 +1105,10 @@
         updateStageHint();
 
         // The Move-to menu is built from card state, so a re-render closes it (focus goes back to the card below).
-        const moveMenuCardId = moveMenu?.cardId;
+        const active = document.activeElement;
+        const activeRow = root.contains(active) ? active.dataset : null;
+        const restoreId = moveMenu?.cardId || activeRow?.cardId;
+        const restorePrId = activeRow?.activityPrId;
         closeMoveMenu(false);
         const savedScrollTop = root.scrollTop;
         const savedScrollLeft = root.scrollLeft;
@@ -1084,8 +1123,12 @@
         } else {
           renderBoardView(root, cards);
         }
+        updateDrawerLayout();
         bindMainEvents(root);
-        if (moveMenuCardId) root.querySelector(`[data-card-id="${CSS.escape(moveMenuCardId)}"]`)?.focus();
+        if (restoreId) root.querySelector(`[data-card-id="${CSS.escape(restoreId)}"]`)?.focus({ preventScroll: true });
+        if (restorePrId) root.querySelector(`[data-activity-pr-id="${CSS.escape(restorePrId)}"]`)?.focus({ preventScroll: true });
+        if (focusedPrId && !root.querySelector(`[data-activity-pr-id="${CSS.escape(focusedPrId)}"]`)) focusedPrId = null;
+        if (focusedCardId && !root.querySelector(`[data-card-id="${CSS.escape(focusedCardId)}"]`)) focusedCardId = null;
 
         root.scrollTop = savedScrollTop;
         root.scrollLeft = savedScrollLeft;
@@ -1098,9 +1141,9 @@
       function emptyStateHtml() {
         const hasFilters = Boolean(searchQuery.trim() || filterMine || filterActive);
         if (hasFilters) {
-          return `<div style="text-align:center;color:var(--muted);padding:32px 12px">No issues match your current filters. <button class="sm" id="clearFiltersBtn">Clear filters</button></div>`;
+          return `<div class="empty-hint page">No issues match your current filters. <button class="sm" id="clearFiltersBtn">Clear filters</button></div>`;
         }
-        return `<div style="text-align:center;color:var(--muted);padding:32px 12px">No issues yet. <button class="sm primary" id="emptyNewBtn">+ New Issue</button></div>`;
+        return `<div class="empty-hint page">No issues yet. <button class="sm primary" id="emptyNewBtn">+ New Issue</button></div>`;
       }
 
       function startOfLocalTodayMs() {
@@ -1127,18 +1170,36 @@
             const time = Date.parse(pr.mergedAt) || Date.parse(pr.closedAt);
             if (!Number.isFinite(time)) continue;
             const entry = byId.get(pr.id);
-            if (entry) entry.keys.push(card.key);
-            else byId.set(pr.id, { pr, time, keys: [card.key] });
+            if (entry) {
+              entry.keys.push(card.key);
+              if (entry.scope?.toLowerCase() !== card.scope?.toLowerCase()) entry.scope = null;
+            } else byId.set(pr.id, { pr, time, keys: [card.key], scope: card.scope });
           }
         }
         return [...byId.values()].filter((entry) => !represented.has(entry.pr.id));
       }
 
-      function prActivityHtml(entry) {
-        const { pr, time, keys } = entry;
-        return `<a class="card pr-activity" href="${escapeHtml(pr.url)}" target="_blank" rel="noreferrer">
+      function prActivityHtml(entry, surface) {
+        const { pr, time, keys, scope } = entry;
+        const link = `data-activity-pr-id="${escapeHtml(pr.id)}" href="${escapeHtml(pr.url)}" target="_blank" rel="noreferrer" draggable="false"`;
+        const repo = !pr.repository || pr.repository.toLowerCase() === scope?.toLowerCase() ? "" : escapeHtml(pr.repository);
+        const meta = `<span>${escapeHtml(keys.join(", "))}</span>
+          <span class="chip${pr.state === "merged" ? " green" : ""}">PR ${repo}#${pr.number} · ${escapeHtml(pr.state)}</span>
+          <span>${relativeTime(new Date(time).toISOString())}</span>`;
+        const action = '<span class="btn sm">Open PR <span aria-hidden="true">↗</span><span class="sr-only"> (opens in a new tab)</span></span>';
+        if (surface === "now") {
+          return `<a class="row-card pr-activity" ${link}>
+            <div class="row-main">
+              <div class="row-title-line"><span class="row-title">${escapeHtml(pr.title)}</span></div>
+              <div class="row-sub">${meta}</div>
+            </div>
+            <div class="row-actions">${action}</div>
+          </a>`;
+        }
+        return `<a class="card pr-activity" ${link}>
           <div class="card-title">${escapeHtml(pr.title)}</div>
-          <div class="card-meta">${escapeHtml(pr.repository)}#${pr.number} · ${pr.state} ${relativeTime(new Date(time).toISOString())} · ${escapeHtml(keys.join(", "))}</div>
+          <div class="card-meta">${meta}</div>
+          <div class="card-footer">${action}</div>
         </a>`;
       }
 
@@ -1171,10 +1232,10 @@
 
       function doneEmptyHintHtml(hiddenCount) {
         if (doneFilter === "prs_today") {
-          return '<div class="card-meta">No linked PRs merged or closed today</div>';
+          return '<div class="empty-hint">No linked PRs merged or closed today</div>';
         }
         if (hiddenCount <= 0) {
-          return `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">No completed issues or merges</div>`;
+          return `<div class="empty-hint">No completed issues or merges</div>`;
         }
         const label =
           doneFilter === "today"
@@ -1182,9 +1243,9 @@
             : doneFilter === "7d"
               ? "Nothing completed in 7 days"
               : "Nothing completed in 30 days";
-        const nextFilter = doneFilter === "today" ? "7d" : "all";
-        const nextLabel = nextFilter === "7d" ? "Show 7d" : "Show all";
-        return `<div style="color:var(--muted);font-size:11.5px;padding:8px 2px;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap"><span>${label} (${hiddenCount} older)</span><button class="sm" data-set-done-filter="${nextFilter}">${nextLabel}</button></div>`;
+        const nextFilter = doneFilter === "today" ? "7d" : doneFilter === "7d" ? "30d" : "all";
+        const nextLabel = nextFilter === "all" ? "Show all" : `Show ${nextFilter.slice(0, -1)} days`;
+        return `<div class="empty-hint"><span>${label} (${hiddenCount} hidden)</span><button class="sm" data-set-done-filter="${nextFilter}">${nextLabel}</button></div>`;
       }
 
       function cardDisplayLane(card) {
@@ -1222,7 +1283,7 @@
           const stageTag = stageDef?.stageKind
             ? `<span class="chip" title="Stage column">${stageGlyph(stageDef)}${escapeHtml(stageDef.label)}</span>`
             : "";
-          const cls = `${cardAccentClass(card)} ${isIdleDraftCard(card) ? "draft-row" : ""} ${card.id === selectedCardId ? "selected" : ""} ${card.id === focusedCardId ? "focused" : ""}`;
+          const cls = `${cardAccentClass(card)} ${isIdleDraftCard(card) ? "draft-row" : ""} ${card.id === selectedCardId ? "selected" : ""}`;
           return `
             <div class="row-card ${cls}" role="button" tabindex="0" data-card-id="${escapeHtml(card.id)}">
               <div class="row-main">
@@ -1287,7 +1348,7 @@
           if (doneExpanded) {
             html.push(`<div class="group-items">`);
             if (doneItems.length === 0) html.push(doneEmptyHintHtml(hiddenCount));
-            else html.push(doneItems.map((item) => item.pr ? prActivityHtml(item) : renderRow(item)).join(""));
+            else html.push(doneItems.map((item) => item.pr ? prActivityHtml(item, "now") : renderRow(item)).join(""));
             html.push(`</div>`);
           }
           html.push(`</section>`);
@@ -1300,6 +1361,12 @@
 
       function hasOpenPr(card) {
         return Boolean(card.primaryOpenPrId || card.pendingPrUrl);
+      }
+
+      function laneRunLabel(lane) {
+        if (lane?.onDrop === "build") return "build";
+        if (lane?.onDrop === "plan") return lane.stageKind === "design" ? "design" : "plan";
+        return null;
       }
 
       function laneDropHint(laneId, draggedCard) {
@@ -1318,7 +1385,7 @@
           if (laneDef?.onDrop === "plan" || laneDef?.onDrop === "build") {
             if (isRunning || st === "orphaned") return `Already ${st}`;
             if (draggedCard.lane === "done") return `Reopen before running ${label}`;
-            return `Drop to run ${laneDef.onDrop} (${label})`;
+            return `Drop to run ${laneRunLabel(laneDef)} (${label})`;
           }
           if (draggedCard.lane === "done") return `Drop to reopen & park in ${label}`;
           if (!draggedCard.canPark) return `Only idle Queue or stopped cards can park here`;
@@ -1399,22 +1466,25 @@
           const done = lane.id === "done" ? doneGroup(cards) : null;
           const items = done?.items ?? sortLaneCards(lane.id, cards.filter((c) => cardDisplayLane(c) === lane.id));
           const countLabel = done?.countLabel ?? String(items.length);
-          const dropBadge =
-            isCust && (lane.onDrop === "plan" || lane.onDrop === "build")
-              ? `<span class="chip blue" title="Dropping a card runs ${lane.onDrop}">⚡ ${lane.onDrop}</span>`
-              : isCust && lane.instruction
-                ? `<span class="chip" title="Has custom instruction">instr</span>`
-                : "";
+          const run = isCust && laneRunLabel(lane);
+          const dropBadge = run
+            ? `<span class="chip blue" title="Dropping a card runs ${run}">⚡ ${run}</span>`
+            : isCust && lane.instruction
+              ? `<span class="chip" title="Has custom instruction">instr</span>`
+              : "";
           const headMenuBtn = isCust
-            ? `<button class="sm lane-menu-btn" data-edit-lane="${escapeHtml(lane.id)}" title="Edit or delete column">⋯</button>`
+            ? `<button class="sm lane-menu-btn" data-edit-lane="${escapeHtml(lane.id)}" aria-label="Edit or delete ${escapeHtml(lane.label)} column" title="Edit or delete column">⋯</button>`
             : lane.id === "in_progress"
-              ? `<button class="sm lane-menu-btn" id="openInstructionsBtn" title="Configure transition instructions (Plan / Build / Fix / Resume)" style="${hasInstructions ? "opacity:1;color:var(--blue)" : ""}">⋯</button>`
+              ? `<button class="sm lane-menu-btn" id="openInstructionsBtn" aria-label="Configure transition instructions" title="Configure transition instructions (Plan / Build / Fix / Resume)" style="${hasInstructions ? "color:var(--blue)" : ""}">⋯</button>`
               : "";
 
           html.push(`
             <section class="lane" data-lane="${escapeHtml(lane.id)}">
               <div class="lane-head">
-                <span style="display:inline-flex;align-items:center;gap:5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${lane.stageKind === "design" ? "✎ " : lane.stageKind === "plan" ? "☰ " : ""}${escapeHtml(lane.label)}${dropBadge}</span>
+                <span class="lane-title" title="${escapeHtml(lane.label)}">
+                  ${lane.stageKind === "design" ? "✎" : lane.stageKind === "plan" ? "☰" : ""}
+                  <span class="lane-name">${escapeHtml(lane.label)}</span>${dropBadge}
+                </span>
                 <div class="lane-head-right">
                   ${headMenuBtn}
                   ${lane.id === "done" ? doneFilterSelectHtml() : ""}
@@ -1423,8 +1493,8 @@
               </div>
               <div class="lane-hint" data-lane-hint="${escapeHtml(lane.id)}"></div>
               <div class="lane-body" data-lane-body="${escapeHtml(lane.id)}">
-                ${items.length === 0 ? (done ? doneEmptyHintHtml(done.hiddenCount) : `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">${isCust ? "Drag issues here" : "No issues"}</div>`) : items.map((card) => card.pr ? prActivityHtml(card) : `
-                  <article class="card ${cardAccentClass(card)} ${card.id === selectedCardId ? "selected" : ""} ${card.id === focusedCardId ? "focused" : ""}" role="button" tabindex="0" draggable="true" data-card-id="${escapeHtml(card.id)}" data-card-lane="${escapeHtml(lane.id)}">
+                ${items.length === 0 ? (done ? doneEmptyHintHtml(done.hiddenCount) : `<div class="empty-hint">${isCust ? "Drag issues here" : "No issues"}</div>`) : items.map((card) => card.pr ? prActivityHtml(card, "board") : `
+                  <article class="card ${cardAccentClass(card)} ${card.id === selectedCardId ? "selected" : ""}" role="button" tabindex="0" draggable="true" data-card-id="${escapeHtml(card.id)}" data-card-lane="${escapeHtml(lane.id)}">
                     <div class="card-title">${escapeHtml(card.title)}</div>
                     <div class="card-meta">${cardSubtitle(card)}</div>
                     <div class="card-footer">${primaryActionHtml(card, "board")}</div>
@@ -1545,7 +1615,7 @@
           if (card.lane === "done") {
             // Reopening is a GitHub write (and a run-on-drop column also launches an agent): confirm like Done does.
             const targetDef = findLaneDef(targetLane);
-            const runs = targetDef && (targetDef.onDrop === "plan" || targetDef.onDrop === "build") ? targetDef.onDrop : null;
+            const runs = laneRunLabel(targetDef);
             const ok = await confirmDialog({
               title: `Reopen ${card.key}?`,
               message: `This will reopen "${card.title}" on ${state.tracker.scope || "your tracker"}${runs ? ` and start a ${runs} agent` : ""}.`,
@@ -2106,6 +2176,7 @@
         lastDetailSignature = JSON.stringify(state.cards.find((c) => c.id === cardId) ?? null);
         renderMain();
         renderReviewDrawer(true);
+        revealDrawerSelection();
         void refreshReviewArtifacts();
       }
 
@@ -2199,6 +2270,20 @@
         renderReviewDrawer(false, true);
       }
 
+      // Capture only controls belonging to this drawer. A refresh must not steal focus from elsewhere.
+      function saveDrawerFocus(pane, reset) {
+        const active = document.activeElement;
+        if (reset || !pane.contains(active)) return () => {};
+        const id = active.id;
+        const selection = active.selectionStart == null ? null : [active.selectionStart, active.selectionEnd, active.selectionDirection];
+        return () => {
+          const control = id && pane.querySelector(`#${CSS.escape(id)}`);
+          const target = control || pane.querySelector("#closeDetailBtn");
+          target?.focus({ preventScroll: true });
+          if (selection && control?.setSelectionRange) control.setSelectionRange(...selection);
+        };
+      }
+
       function renderReviewDrawer(reset = false, scrollTop = false) {
         const r = review;
         if (!r) return;
@@ -2211,9 +2296,7 @@
         const prevReply = reset ? "" : (pane.querySelector("#drawerReplyInput")?.value ?? "");
         const prevIssueOpen = !reset && Boolean(pane.querySelector("#drawerIssue")?.open);
         const prevEarlierOpen = !reset && Boolean(pane.querySelector("#drawerEarlier")?.open);
-        const active = document.activeElement;
-        const focusId = !reset && active && pane.contains(active) && active.id ? active.id : null;
-        const sel = focusId && "selectionStart" in active ? [active.selectionStart, active.selectionEnd] : null;
+        const restoreFocus = saveDrawerFocus(pane, reset);
 
         const ex = card.execution;
         const all = r.artifacts || [];
@@ -2317,7 +2400,7 @@
 
         pane.innerHTML = `
           <div class="detail-head drawer-head">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
               <span style="color:var(--muted);font-size:12px">${escapeHtml(card.key)}${card.url && /^https?:\/\//i.test(card.url) ? ` · <a href="${escapeHtml(card.url)}" target="_blank" rel="noreferrer" style="color:var(--blue)">Tracker ↗</a>` : ""}${laneName ? ` · ${escapeHtml(laneName)}` : ""}</span>
               <div style="display:flex;align-items:center;gap:6px">
                 <button id="drawerFullBtn" class="sm" title="Toggle full width (f)">${r.full ? "⤡" : "⤢"}</button>
@@ -2353,13 +2436,7 @@
         pane.classList.toggle("drawer-full", r.full);
         if (r.busy) for (const b of pane.querySelectorAll(".drawer-foot button")) b.disabled = true;
         pane.querySelector(".detail-body").scrollTop = savedScroll;
-        if (focusId) {
-          const el = pane.querySelector(`#${CSS.escape(focusId)}`);
-          if (el) {
-            el.focus();
-            if (sel && "setSelectionRange" in el) el.setSelectionRange(sel[0], sel[1]);
-          }
-        }
+        restoreFocus();
         pane.querySelector("#closeDetailBtn").onclick = closeDetail;
         pane.querySelector("#drawerFullBtn").onclick = toggleDrawerFull;
         for (const b of pane.querySelectorAll("[data-rev-id]")) b.onclick = () => showRevision(b.dataset.revId);
@@ -2385,6 +2462,7 @@
         document.getElementById("detailPane").classList.toggle("drawer-full", review.full);
         const b = document.getElementById("drawerFullBtn");
         if (b) b.textContent = review.full ? "⤡" : "⤢";
+        revealDrawerSelection();
       }
 
       async function reviewRun(fn) {
@@ -2548,9 +2626,32 @@
         lastDetailSignature = "";
         renderMain();
         renderDetail(cardId, switchingCards);
+        revealDrawerSelection();
+      }
+
+      function updateDrawerLayout() {
+        const grid = workspaceEl.querySelector(".board-grid");
+        // Custom boards include the Add Column slot in their minimum width.
+        const custom = grid?.classList.contains("has-custom");
+        const minWidth = custom ? grid.childElementCount * (230 + 10) - 10 + 28 + 680 : 1360;
+        workspaceEl.classList.toggle("overlay", Boolean(grid) && workspaceWidth < minWidth);
+        const pane = document.getElementById("detailPane");
+        const full = pane.classList.contains("open") && getComputedStyle(pane).position === "fixed";
+        for (const el of document.querySelectorAll("body > header, .toolbar, .banner, #stageHint, #mainPane")) el.inert = full;
+      }
+
+      function revealDrawerSelection() {
+        updateDrawerLayout();
+        const pane = document.getElementById("detailPane");
+        if (getComputedStyle(pane).position === "fixed") {
+          if (!pane.contains(document.activeElement)) pane.querySelector("#closeDetailBtn")?.focus();
+          return;
+        }
+        document.querySelector("#mainPane .selected")?.scrollIntoView({ block: "nearest", inline: "nearest" });
       }
 
       function closeDetail() {
+        const returnId = document.getElementById("detailPane").contains(document.activeElement) ? selectedCardId : null;
         cancelViewTimer();
         review = null;
         document.getElementById("detailPane").classList.remove("drawer-full");
@@ -2559,6 +2660,7 @@
         lastDetailSignature = "";
         document.getElementById("detailPane").classList.remove("open");
         renderMain();
+        if (returnId) document.querySelector(`#mainPane [data-card-id="${CSS.escape(returnId)}"]`)?.focus({ preventScroll: true });
       }
 
       function renderDetail(cardId, resetInput = false) {
@@ -2582,6 +2684,7 @@
 
         const pane = document.getElementById("detailPane");
         const prevBody = pane.querySelector(".detail-body");
+        const restoreFocus = saveDrawerFocus(pane, resetInput);
         const savedScroll = resetInput ? 0 : (prevBody ? prevBody.scrollTop : 0);
         const prevDetailsOpen = resetInput ? false : (pane.querySelector("details")?.open ?? false);
         const prevNote = resetInput ? "" : (pane.querySelector("#extraInstructionInput")?.value ?? "");
@@ -2612,9 +2715,9 @@
 
         pane.innerHTML = `
           <div class="detail-head">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
               <span style="color:var(--muted);font-size:12px">${card.key}${card.url ? ` · <a href="${escapeHtml(card.url)}" target="_blank" rel="noreferrer" style="color:var(--blue)">Tracker ↗</a>` : ""}${ex.activeThreadUrl && /^https?:\/\//i.test(ex.activeThreadUrl) ? ` · <a href="${escapeHtml(ex.activeThreadUrl)}" target="_blank" rel="noreferrer" style="color:var(--blue)" title="Open this card's agent thread in T3 Code">T3 thread ↗</a>` : ""}</span>
-              <div style="display:flex;align-items:center;gap:6px">
+              <div style="display:flex;align-items:center;gap:6px;min-width:0">
                 ${showColumnPicker ? `<select id="detailColumnSelect" class="lane-filter" title="Move card to custom column"><option value=""${!isCustomLane(curDisplay) ? " selected" : ""}>${card.lane === "in_progress" ? "In Progress (default)" : "Queue (default)"}</option>${customParkLanes.map((l) => `<option value="${escapeHtml(l.id)}"${curDisplay === l.id ? " selected" : ""}>${escapeHtml(l.label)}</option>`).join("")}</select>` : ""}
                 <button id="closeDetailBtn" class="sm">Close</button>
               </div>
@@ -2657,7 +2760,7 @@
                   ${card.pullRequests.map((pr) => `
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap">
                       <a href="${escapeHtml(pr.url)}" target="_blank" rel="noreferrer">#${pr.number} ${escapeHtml(pr.title)}</a>
-                      <div style="display:flex;gap:4px;align-items:center">
+                      <div class="pr-details">
                         <span class="chip">${pr.relationship} · ${pr.state}</span>
                         ${pr.state === "open" && pr.isDraft ? `<span class="chip draft">draft</span>` : ""}
                         ${pr.isFork ? `<span class="chip" title="Branch lives in a fork; Fix PR is not available">fork</span>` : ""}
@@ -2700,6 +2803,7 @@
         `;
 
         pane.querySelector(".detail-body").scrollTop = savedScroll;
+        restoreFocus();
         pane.querySelector("#closeDetailBtn").onclick = closeDetail;
         const colSel = pane.querySelector("#detailColumnSelect");
         if (colSel) {
@@ -2818,7 +2922,9 @@
       new ResizeObserver((entries) => {
         const w = entries[0]?.contentRect.width ?? window.innerWidth;
         const prevMode = currentViewMode();
+        if (workspaceWidth === w) return;
         workspaceWidth = w;
+        if (selectedCardId && hasLoadedOnce) revealDrawerSelection();
         if (hasLoadedOnce && viewPref === "auto" && currentViewMode() !== prevMode) {
           cancelAnimationFrame(resizeRaf);
           resizeRaf = requestAnimationFrame(() => { renderHeader(); renderMain(); });
@@ -2967,6 +3073,7 @@
         history.replaceState(null, "", `/?project=${encodeURIComponent(nextId)}`);
         closeDetail();
         focusedCardId = null;
+        focusedPrId = null;
         lastDetailSignature = "";
         void loadBoard().then(() => {
           const syncedAt = state.health?.lastSyncedAt ? Date.parse(state.health.lastSyncedAt) : 0;
@@ -3048,7 +3155,11 @@
         document.getElementById("laneModalTitle").textContent = existing ? "Edit Column" : "Add Column";
         document.getElementById("laneNameInput").value = existing?.label || "";
         document.getElementById("laneAnchorSelect").value = existing?.anchor || "after_queue";
-        document.getElementById("laneOnDropSelect").value = existing?.onDrop || "park";
+        const dropSelect = document.getElementById("laneOnDropSelect");
+        dropSelect.value = existing?.onDrop || "park";
+        dropSelect.querySelector('[value="plan"]').textContent = existing?.stageKind === "design" ? "Run Design agent" : "Run Plan agent";
+        dropSelect.disabled = Boolean(existing?.stageKind);
+        document.getElementById("laneAnchorSelect").disabled = Boolean(existing?.stageKind);
         document.getElementById("laneInstructionInput").value = existing?.instruction || "";
         // A repo file path is kept only for a stage column.
         document.getElementById("laneArtifactPathRow").style.display = existing?.stageKind ? "flex" : "none";
@@ -3299,6 +3410,26 @@
         return document.querySelector(`#mainPane [data-card-id="${CSS.escape(focusedCardId)}"]`);
       }
 
+      // PR activity is a native link. Never let it inherit an issue's Move or drawer target.
+      const navSelector = "#mainPane [data-card-id], #mainPane [data-activity-pr-id]";
+      document.addEventListener("focusin", (e) => {
+        const row = e.target?.closest?.(navSelector);
+        if (!row) return;
+        focusedCardId = row.dataset.cardId || null;
+        focusedPrId = row.dataset.activityPrId || null;
+      });
+
+      function navigateRows(rows, active, step) {
+        const activeRow = active?.closest?.(navSelector);
+        const current = activeRow
+          ? rows.indexOf(activeRow)
+          : rows.findIndex((row) => focusedPrId ? row.dataset.activityPrId === focusedPrId : focusedCardId && row.dataset.cardId === focusedCardId);
+        const next = rows[Math.max(0, Math.min(rows.length - 1, current + step))];
+        if (!next) return;
+        next.focus({ preventScroll: true });
+        next.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+
       // Keyboard nav: never hijacks buttons/links or modal controls!
       document.addEventListener("keydown", (e) => {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -3320,6 +3451,7 @@
         if (confirmModalWrap.classList.contains("open") || laneModalWrap.classList.contains("open") || instructionsModalWrap.classList.contains("open") || addProjectModalWrap.classList.contains("open") || modalWrap.classList.contains("open")) return;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
+        if (document.getElementById("mainPane").inert) return;
         if (e.key === "/") {
           e.preventDefault();
           document.getElementById("searchInput").focus();
@@ -3336,23 +3468,9 @@
           openMoveMenu(moveTarget);
           return;
         }
-        const visibleEls = [...document.querySelectorAll("#mainPane [data-card-id]")];
-        if (!visibleEls.length) return;
-        const curIdx = visibleEls.findIndex((el) => el.dataset.cardId === focusedCardId);
-        if (e.key === "j") {
+        if (e.key === "j" || e.key === "k") {
           e.preventDefault();
-          const next = visibleEls[Math.min(visibleEls.length - 1, curIdx + 1)];
-          focusedCardId = next.dataset.cardId;
-          renderMain();
-          const el = document.querySelector(`#mainPane [data-card-id="${CSS.escape(focusedCardId)}"]`);
-          el?.scrollIntoView({ block: "nearest" });
-        } else if (e.key === "k") {
-          e.preventDefault();
-          const prev = visibleEls[Math.max(0, curIdx <= 0 ? 0 : curIdx - 1)];
-          focusedCardId = prev.dataset.cardId;
-          renderMain();
-          const el = document.querySelector(`#mainPane [data-card-id="${CSS.escape(focusedCardId)}"]`);
-          el?.scrollIntoView({ block: "nearest" });
+          navigateRows([...document.querySelectorAll(navSelector)], active, e.key === "j" ? 1 : -1);
         } else if (e.key === "Enter" || e.key === " ") {
           // Only handle Enter/Space when focus is on body or directly on a card row (NEVER buttons/links!)
           const focusedRow = active?.matches?.("#mainPane [data-card-id]") ? active : null;

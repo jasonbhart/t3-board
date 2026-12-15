@@ -94,7 +94,7 @@ T3 Board is deliberately opinionated so it works cleanly on GitHub without custo
 
 ### Adaptive Views (`Auto | Now | Board`)
 - **Now** (automatic below `940px`, ideal for T3 Code's narrow split panel): Attention-first vertical list grouped by **Needs You → Running → In Review → Queue → collapsed Done**.
-- **Board** (automatic at `≥ 940px`): 4 derived-state lanes (**Queue**, **In Progress**, **In Review**, **Done**) with an overlay/split detail drawer that preserves scroll position and Markdown formatting, a configurable **Done** filter (`Today` default, `PRs today`, `7 days`, `30 days`, `All`), and optional **per-project custom columns** (`+ Column`) plus **custom transition instructions** (`⋯` on **In Progress** or any custom column).
+- **Board** (automatic at `≥ 940px`): 4 derived-state lanes (**Queue**, **In Progress**, **In Review**, **Done**) with a detail drawer (full screen below 1000px, overlay until the lanes fit beside it, then split) that preserves scroll position and Markdown formatting, a configurable **Done** filter (`Today` default, `PRs today`, `7 days`, `30 days`, `All`), and optional **per-project custom columns** (`+ Column`) plus **custom transition instructions** (`⋯` on **In Progress** or any custom column).
 
 ### Agent Workflow
 | Action | What It Does |
@@ -145,8 +145,8 @@ The default board is unchanged. If you want a review step before building, add s
 ### Keyboard Shortcuts & Filtering
 - `/` — focus search filter (matches `#number`, title, labels, assignees)
 - `Mine` / `Active` — filter to issues assigned to your GitHub login or active work
-- `j` / `k` — move focus through visible cards
-- `Enter` / `Space` — open the focused card's detail drawer (never hijacks buttons or links)
+- `j` / `k` — move focus through visible issues and PR links
+- `Enter` / `Space` — open the focused issue’s detail drawer. On PR links, `Enter` opens the PR in a new tab.
 - `n` — open **New Issue** modal (`Ctrl/Cmd+Enter` submits **Create & Plan**)
 - `Esc` — close active modal, blur search, or close detail drawer
 
