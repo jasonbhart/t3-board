@@ -1224,7 +1224,7 @@
         for (const cl of customLanes) {
           const items = sortLaneCards(
             cl.id,
-            cards.filter((c) => cardDisplayLane(c) === cl.id && c.attention !== "done" && c.attention !== "needs_you" && c.attention !== "running"),
+            cards.filter((c) => cardDisplayLane(c) === cl.id && c.attention !== "done" && c.attention !== "needs_you" && c.attention !== "running" && !(cl.stageKind && c.attention === "in_review")),
           );
           if (items.length === 0) continue;
           renderedAny = true;
@@ -1234,7 +1234,7 @@
             `<div class="group-head"><button class="group-head" style="width:auto;margin:0" data-toggle-custom="${escapeHtml(cl.id)}"><span>${expanded ? "▾ " : "▸ "}${stageGlyph(cl)}${escapeHtml(cl.label)} (${items.length})</span></button></div>`,
           );
           if (expanded) {
-            html.push(`<div class="group-items">${items.map(renderRow).join("")}</div>`);
+            html.push(`<div class="group-items">${items.map((c) => renderRow(c)).join("")}</div>`);
           }
           html.push(`</section>`);
         }
