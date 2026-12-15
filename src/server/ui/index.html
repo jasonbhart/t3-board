@@ -317,6 +317,7 @@
       .card.attn-running { border-left-color: var(--blue); }
       .card-title { font-weight: 500; line-height: 1.35; margin: 2px 0 6px; }
       .card-meta { font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+      .card-footer:empty { display: none; }
       .card-footer { margin-top: 8px; display: flex; gap: 5px; flex-wrap: wrap; }
 
       .chip {
@@ -786,6 +787,7 @@
       }
 
       function cardActivityMs(card) {
+        if (card.pr) return card.time;
         if (card.lane === "done") return cardCompletedAtMs(card);
         const issueTime = Date.parse(card.updatedAt) || 0;
         if (card.lane === "queue" && !card.stage) return issueTime;
@@ -804,7 +806,7 @@
           const ra = typeof a.priorityRank === "number" ? a.priorityRank : Number.MAX_SAFE_INTEGER;
           const rb = typeof b.priorityRank === "number" ? b.priorityRank : Number.MAX_SAFE_INTEGER;
           if (ra !== rb) return ra - rb;
-          if (laneId !== "queue") {
+          if (laneId !== "queue" && laneId !== "done") {
             const aa = attnRank[a.attention] ?? 9;
             const ab = attnRank[b.attention] ?? 9;
             if (aa !== ab) return aa - ab;
@@ -980,7 +982,7 @@
       }
 
       /** Only Needs-You actions get `.primary` blue so the user's eye snaps to urgent items. */
-      function primaryActionHtml(card, inDetail = false) {
+      function primaryActionHtml(card, surface) {
         const ex = card.execution;
         const openPr = selectPrimaryOpenPr(card);
         const unmetDeps = card.dependencies.filter((d) => !d.met);
@@ -995,7 +997,7 @@
           return ex.status === "needs_you" ? `<button class="sm danger" data-action="stop" data-id="${escapeHtml(card.id)}">Stop</button>` : "";
         }
         if (ex.status === "needs_you") {
-          const replyBtn = inDetail
+          const replyBtn = surface === "detail"
             ? ""
             : ex.activeThreadId
               ? `<button class="sm primary" data-action="focus-reply" data-id="${escapeHtml(card.id)}">Reply</button>`
@@ -1045,10 +1047,18 @@
           const planBtn = hasArtifacts
             ? ""
             : `<button class="sm" data-action="dispatch" data-mode="plan" data-id="${escapeHtml(card.id)}">Plan</button>`;
+          const inQueue = cardDisplayLane(card) === "queue";
+          const design = inQueue && surface !== "detail" && state.lanes.find(
+            (lane) => lane.stageKind === "design" && card.drops?.[lane.id]?.kind === "launch_stage",
+          );
+          const designBtn = design
+            ? `<button class="sm" data-action="design" data-id="${escapeHtml(card.id)}" data-target-lane="${escapeHtml(design.id)}" title="${escapeHtml(card.drops[design.id].label)}">Design</button>`
+            : "";
+          if (surface === "board" && inQueue) return designBtn + planBtn;
           const buildBtn = hasArtifacts
             ? `<button class="sm" data-action="build-drop" data-id="${escapeHtml(card.id)}" ${blocked ? "disabled" : ""}>Build</button>`
             : `<button class="sm" data-action="dispatch" data-mode="build" data-id="${escapeHtml(card.id)}" ${blocked ? "disabled" : ""}>Build</button>`;
-          return `${planBtn}${buildBtn}`;
+          return designBtn + planBtn + buildBtn;
         }
         return "";
       }
@@ -1105,28 +1115,23 @@
         return Math.max(Date.parse(card.closedAt) || 0, ...merges);
       }
 
-      function matchesDoneFilter(card) {
-        if (doneFilter === "all") return true;
-        const cutoff = doneFilter === "today" ? startOfLocalTodayMs()
-          : Date.now() - (doneFilter === "7d" ? 7 : 30) * 86_400_000;
-        return cardCompletedAtMs(card) >= cutoff;
-      }
-
-      // PR activity spans lanes. Keep one link per PR and never duplicate draggable issue cards.
-      function todayPrActivity(cards) {
-        const since = startOfLocalTodayMs();
+      // A merge can close one card and merely reference several others. Collect all
+      // relationships before deciding whether the issue already represents the merge.
+      function prActivity(cards, prsOnly) {
         const byId = new Map();
+        const represented = new Set();
         for (const card of cards) {
           for (const pr of card.pullRequests) {
-            if (pr.state !== "merged" && pr.state !== "closed") continue;
+            if (pr.state !== "merged" && !(prsOnly && pr.state === "closed")) continue;
+            if (!prsOnly && card.lane === "done" && pr.isClosingPr) represented.add(pr.id);
             const time = Date.parse(pr.mergedAt) || Date.parse(pr.closedAt);
-            if (!(time >= since)) continue;
+            if (!Number.isFinite(time)) continue;
             const entry = byId.get(pr.id);
             if (entry) entry.keys.push(card.key);
             else byId.set(pr.id, { pr, time, keys: [card.key] });
           }
         }
-        return [...byId.values()].sort((a, b) => b.time - a.time);
+        return [...byId.values()].filter((entry) => !represented.has(entry.pr.id));
       }
 
       function prActivityHtml(entry) {
@@ -1138,15 +1143,17 @@
       }
 
       function doneGroup(cards) {
-        if (doneFilter === "prs_today") {
-          const items = todayPrActivity(cards);
-          return { items, countLabel: String(items.length), hiddenCount: 0, activity: true };
-        }
-        const all = cards.filter((c) => c.lane === "done");
-        const items = sortLaneCards("done", all.filter(matchesDoneFilter));
-        const hiddenCount = all.length - items.length;
+        const prsOnly = doneFilter === "prs_today";
+        const issues = prsOnly ? [] : cards.filter((c) => c.lane === "done");
+        const all = [...issues, ...prActivity(cards, prsOnly)];
+        const cutoff = doneFilter === "7d" || doneFilter === "30d"
+          ? Date.now() - (doneFilter === "7d" ? 7 : 30) * 86_400_000
+          : startOfLocalTodayMs();
+        const visible = doneFilter === "all" ? all : all.filter((item) => cardActivityMs(item) >= cutoff);
+        const items = sortLaneCards("done", visible);
+        const hiddenCount = prsOnly ? 0 : all.length - items.length;
         const countLabel = hiddenCount ? `${items.length}/${all.length}` : String(items.length);
-        return { items, countLabel, hiddenCount, activity: false };
+        return { items, countLabel, hiddenCount };
       }
 
       function doneFilterSelectHtml() {
@@ -1167,14 +1174,14 @@
           return '<div class="card-meta">No linked PRs merged or closed today</div>';
         }
         if (hiddenCount <= 0) {
-          return `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">No issues</div>`;
+          return `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">No completed issues or merges</div>`;
         }
         const label =
           doneFilter === "today"
-            ? "Nothing closed today"
+            ? "Nothing completed today"
             : doneFilter === "7d"
-              ? "Nothing closed in 7 days"
-              : "Nothing closed in 30 days";
+              ? "Nothing completed in 7 days"
+              : "Nothing completed in 30 days";
         const nextFilter = doneFilter === "today" ? "7d" : "all";
         const nextLabel = nextFilter === "7d" ? "Show 7d" : "Show all";
         return `<div style="color:var(--muted);font-size:11.5px;padding:8px 2px;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap"><span>${label} (${hiddenCount} older)</span><button class="sm" data-set-done-filter="${nextFilter}">${nextLabel}</button></div>`;
@@ -1222,7 +1229,7 @@
                 <div class="row-title-line"><span class="row-title">${escapeHtml(card.title)}</span></div>
                 <div class="row-sub">${cardSubtitle(card)}${stageTag}</div>
               </div>
-              <div class="row-actions">${primaryActionHtml(card)}</div>
+              <div class="row-actions">${primaryActionHtml(card, "now")}</div>
             </div>
           `;
         };
@@ -1266,8 +1273,12 @@
         }
 
         // Collapsible Done group with Done filter
-        const { items: doneItems, countLabel, hiddenCount, activity } = doneGroup(cards);
-        if (cards.length && (doneItems.length || hiddenCount || activity || todayPrActivity(cards).length)) {
+        const { items: doneItems, countLabel, hiddenCount } = doneGroup(cards);
+        // Keep the filter reachable even if today's only activity is an unmerged closure.
+        const since = startOfLocalTodayMs();
+        const showDone = doneItems.length || hiddenCount || doneFilter === "prs_today" ||
+          cards.some((card) => card.pullRequests.some((pr) => pr.state === "closed" && Date.parse(pr.closedAt) >= since));
+        if (cards.length && showDone) {
           renderedAny = true;
           html.push(`<section>`);
           html.push(
@@ -1276,7 +1287,7 @@
           if (doneExpanded) {
             html.push(`<div class="group-items">`);
             if (doneItems.length === 0) html.push(doneEmptyHintHtml(hiddenCount));
-            else html.push(doneItems.map((item) => activity ? prActivityHtml(item) : renderRow(item)).join(""));
+            else html.push(doneItems.map((item) => item.pr ? prActivityHtml(item) : renderRow(item)).join(""));
             html.push(`</div>`);
           }
           html.push(`</section>`);
@@ -1412,11 +1423,11 @@
               </div>
               <div class="lane-hint" data-lane-hint="${escapeHtml(lane.id)}"></div>
               <div class="lane-body" data-lane-body="${escapeHtml(lane.id)}">
-                ${items.length === 0 ? (done ? doneEmptyHintHtml(done.hiddenCount) : `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">${isCust ? "Drag issues here" : "No issues"}</div>`) : done?.activity ? items.map(prActivityHtml).join("") : items.map((card) => `
+                ${items.length === 0 ? (done ? doneEmptyHintHtml(done.hiddenCount) : `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">${isCust ? "Drag issues here" : "No issues"}</div>`) : items.map((card) => card.pr ? prActivityHtml(card) : `
                   <article class="card ${cardAccentClass(card)} ${card.id === selectedCardId ? "selected" : ""} ${card.id === focusedCardId ? "focused" : ""}" role="button" tabindex="0" draggable="true" data-card-id="${escapeHtml(card.id)}" data-card-lane="${escapeHtml(lane.id)}">
                     <div class="card-title">${escapeHtml(card.title)}</div>
                     <div class="card-meta">${cardSubtitle(card)}</div>
-                    <div class="card-footer">${primaryActionHtml(card)}</div>
+                    <div class="card-footer">${primaryActionHtml(card, "board")}</div>
                   </article>
                 `).join("")}
               </div>
@@ -1948,6 +1959,9 @@
                   body: JSON.stringify(payload),
                 });
                 if (noteInput) noteInput.value = "";
+              } else if (action === "design") {
+                maybeAskNotificationPermission();
+                await handleLaneDrop(id, btn.dataset.targetLane);
               } else if (action === "build-drop") {
                 await handleLaneDrop(id, "in_progress");
               } else if (action === "stop") {
@@ -2260,11 +2274,11 @@
         if (mode === "loading" || mode === "readonly") {
           foot = "";
         } else if (mode === "busy") {
-          foot = `<div class="row">${primaryActionHtml(card, true)}</div>`;
+          foot = `<div class="row">${primaryActionHtml(card, "detail")}</div>`;
         } else if (mode === "needs_you") {
           foot = `<div class="row">
             ${ex.activeThreadId ? `<button class="sm primary" id="drawerReplyBtn">Send reply</button>` : ""}
-            ${primaryActionHtml(card, true)}
+            ${primaryActionHtml(card, "detail")}
             ${returnBtn}
           </div>`;
         } else if (mode === "earlier") {
@@ -2607,7 +2621,7 @@
             </div>
             <div style="font-weight:600;font-size:15px;line-height:1.35">${escapeHtml(card.title)}</div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-              ${primaryActionHtml(card, true)}
+              ${primaryActionHtml(card, "detail")}
               ${showNewRun ? `<button class="sm" data-action="dispatch" data-mode="${ex.mode || "build"}" ${newRunPrAttrs} data-id="${escapeHtml(card.id)}">New Run</button>` : ""}
               ${showRevisePlan ? `<button class="sm" data-action="dispatch" data-mode="plan" data-id="${escapeHtml(card.id)}">Revise Plan</button>` : ""}
               ${card.artifactCount > 0 && ex.status !== "plan_ready" ? `<button class="sm" data-action="review" data-id="${escapeHtml(card.id)}">Specs &amp; plans (${card.artifactCount})</button>` : ""}
