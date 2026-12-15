@@ -106,6 +106,7 @@ export class RuntimeStore {
         target_pr_id TEXT,
         target_pr_number INTEGER,
         reported_pr_url TEXT,
+        reported_pr_at TEXT,
         cost_usd REAL NOT NULL DEFAULT 0,
         started_at TEXT,
         updated_at TEXT NOT NULL
@@ -180,6 +181,9 @@ export class RuntimeStore {
         // Backwards-compatible column additions for existing databases
         this.ensureColumn("card_execution", "scope", "TEXT NOT NULL DEFAULT ''");
         this.ensureColumn("card_execution", "target_pr_id", "TEXT");
+        this.ensureColumn("card_execution", "reported_pr_at", "TEXT");
+        // Backfill once so later execution changes cannot revive a legacy report.
+        this.db.exec("UPDATE card_execution SET reported_pr_at = updated_at WHERE reported_pr_url IS NOT NULL AND reported_pr_at IS NULL");
         this.ensureColumn("step_receipts", "payload_hash", "TEXT NOT NULL DEFAULT ''");
         this.ensureColumn("step_receipts", "response_json", "TEXT NOT NULL DEFAULT ''");
         // System lane a drag-reorder rank was set in (legacy rows: NULL, treated as `queue`)
@@ -711,6 +715,7 @@ export class RuntimeStore {
                 targetPrId: null,
                 targetPrNumber: null,
                 reportedPrUrl: null,
+                reportedPrAt: null,
                 stageLaneId: null,
                 stageKind: null,
                 stageUpstreamArtifactId: null,
@@ -739,6 +744,7 @@ export class RuntimeStore {
             targetPrId: row["target_pr_id"] ? String(row["target_pr_id"]) : null,
             targetPrNumber: typeof row["target_pr_number"] === "number" ? row["target_pr_number"] : null,
             reportedPrUrl: row["reported_pr_url"] ? String(row["reported_pr_url"]) : null,
+            reportedPrAt: row["reported_pr_at"] ? String(row["reported_pr_at"]) : null,
             stageLaneId: row["stage_lane_id"] ? String(row["stage_lane_id"]) : null,
             stageKind: isStageKind(row["stage_kind"]) ? row["stage_kind"] : null,
             stageUpstreamArtifactId: row["stage_upstream_artifact_id"]
@@ -832,7 +838,7 @@ export class RuntimeStore {
             approved_plan_revision = excluded.approved_plan_revision,
             active_thread_id = NULL,
             active_thread_url = NULL,
-            reported_pr_url = NULL,
+            reported_pr_url = NULL, reported_pr_at = NULL,
             target_pr_id = excluded.target_pr_id,
             target_pr_number = excluded.target_pr_number,
             started_at = excluded.started_at,
@@ -920,7 +926,7 @@ export class RuntimeStore {
             summary = excluded.summary,
             active_thread_id = excluded.active_thread_id,
             active_thread_url = excluded.active_thread_url,
-            reported_pr_url = NULL,
+            reported_pr_url = NULL, reported_pr_at = NULL,
             target_pr_id = NULL,
             target_pr_number = NULL,
             started_at = excluded.started_at,
@@ -1254,7 +1260,7 @@ export class RuntimeStore {
            SET status = 'idle',
                step_token_hash = NULL,
                summary = NULL,
-               reported_pr_url = NULL,
+               reported_pr_url = NULL, reported_pr_at = NULL,
                stage_lane_id = NULL, stage_kind = NULL,
                stage_upstream_artifact_id = NULL, stage_feedback = NULL,
                updated_at = ?
@@ -1276,7 +1282,7 @@ export class RuntimeStore {
     resetAfterMove(cardId) {
         this.db
             .prepare(`UPDATE card_execution
-         SET status = 'idle', step_token_hash = NULL, summary = NULL, reported_pr_url = NULL,
+         SET status = 'idle', step_token_hash = NULL, summary = NULL, reported_pr_url = NULL, reported_pr_at = NULL,
              stage_lane_id = NULL, stage_kind = NULL,
              stage_upstream_artifact_id = NULL, stage_feedback = NULL,
              updated_at = ?
@@ -1391,9 +1397,10 @@ export class RuntimeStore {
                plan_revision = ?,
                approved_plan_revision = CASE WHEN ? = 1 THEN NULL ELSE approved_plan_revision END,
                reported_pr_url = COALESCE(?, reported_pr_url),
+               reported_pr_at = COALESCE(?, reported_pr_at),
                updated_at = ?
            WHERE card_id = ? AND step_id = ?`)
-                .run(input.nextStatus, nextTokenHash, input.summary, allowPlanMutation ? 1 : 0, allowPlanMutation ? (input.planMarkdown ?? null) : null, nextPlanRev, allowPlanMutation ? 1 : 0, input.prUrl ?? null, now, input.cardId, input.stepId);
+                .run(input.nextStatus, nextTokenHash, input.summary, allowPlanMutation ? 1 : 0, allowPlanMutation ? (input.planMarkdown ?? null) : null, nextPlanRev, allowPlanMutation ? 1 : 0, input.prUrl ?? null, input.prUrl != null ? now : null, now, input.cardId, input.stepId);
             if (isStageReport && isStageKind(current.stage_kind)) {
                 this.insertArtifactTx({
                     scope: String(current.scope),

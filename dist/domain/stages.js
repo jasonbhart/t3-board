@@ -1,3 +1,31 @@
+function prUrlKey(url) {
+    return url.split(/[?#]/, 1)[0].replace(/\/+$/, "").toLowerCase();
+}
+export function prRelationship(pr, exec) {
+    if (pr.isClosingPr)
+        return "closing";
+    if (exec.targetPrId === pr.id || (exec.reportedPrUrl && prUrlKey(exec.reportedPrUrl) === prUrlKey(pr.url))) {
+        return "associated";
+    }
+    return "reference";
+}
+// Allow several sync cycles for a newly reported URL to appear in GitHub's issue timeline.
+const REPORT_GRACE_MS = 10 * 60_000;
+export function pendingPrUrl(issue, exec) {
+    const url = exec.reportedPrUrl;
+    if (!url || !/^https?:\/\//i.test(url) || !exec.reportedPrAt)
+        return null;
+    const age = Date.now() - Date.parse(exec.reportedPrAt);
+    if (!Number.isFinite(age) || age < 0 || age >= REPORT_GRACE_MS)
+        return null;
+    return issue.pullRequests.some((pr) => prUrlKey(pr.url) === prUrlKey(url)) ? null : url;
+}
+export function openWorkflowPrs(issue, exec) {
+    return issue.pullRequests.filter((pr) => pr.state === "open" && prRelationship(pr, exec) !== "reference");
+}
+export function hasWorkflowPr(issue, exec) {
+    return openWorkflowPrs(issue, exec).length > 0 || Boolean(pendingPrUrl(issue, exec));
+}
 /**
  * Select the primary open PR for an issue, preferring:
  * 1. Ready (`!isDraft`) closing PR
@@ -43,9 +71,11 @@ export function isTransitionKey(value) {
  * Live agents, open PRs, and closed/merged cards always stay in their authoritative system lanes.
  */
 export function canParkCardInCustomLane(systemLane, issue, exec) {
+    if (systemLane === "done")
+        return false;
     if (systemLane === "queue" && exec.status === "idle")
         return true;
-    const hasOpenPr = issue.pullRequests.some((pr) => pr.state === "open");
+    const hasOpenPr = hasWorkflowPr(issue, exec);
     if (exec.status === "stopped" && !hasOpenPr) {
         return true;
     }
@@ -53,8 +83,7 @@ export function canParkCardInCustomLane(systemLane, issue, exec) {
     if ((exec.status === "plan_ready" || exec.status === "failed") &&
         exec.stageLaneId !== null &&
         exec.worktreePath === null &&
-        !hasOpenPr &&
-        systemLane !== "done") {
+        !hasOpenPr) {
         return true;
     }
     return false;
@@ -64,7 +93,7 @@ export function resolveDisplayLane(systemLane, issue, exec, parkedLaneId, validC
     // Stage placements are sticky (C11): they hold until a worktree, an open PR or Done takes over.
     if (parkedLaneId && stageLaneIds.has(parkedLaneId)) {
         const pinnedElsewhere = exec.worktreePath !== null ||
-            issue.pullRequests.some((pr) => pr.state === "open") ||
+            hasWorkflowPr(issue, exec) ||
             systemLane === "done";
         return pinnedElsewhere ? systemLane : parkedLaneId;
     }
@@ -142,11 +171,11 @@ export function deriveCardLane(issue, exec) {
         exec.status === "orphaned") {
         return "in_progress";
     }
-    const primaryOpenPr = selectPrimaryOpenPr(issue.pullRequests);
+    const primaryOpenPr = selectPrimaryOpenPr(openWorkflowPrs(issue, exec));
     if (primaryOpenPr) {
         return primaryOpenPr.isDraft ? "in_progress" : "in_review";
     }
-    if (exec.reportedPrUrl) {
+    if (pendingPrUrl(issue, exec)) {
         return "in_review";
     }
     if (issue.projectStatus) {
@@ -177,7 +206,8 @@ export function deriveAttentionBucket(issue, exec, stageState) {
     if (lane === "done")
         return "done";
     // Draft PR CI failures / conflicts are normal WIP noise and never alarm Needs You
-    const readyOpenPrs = issue.pullRequests.filter((pr) => pr.state === "open" && !pr.isDraft);
+    const open = openWorkflowPrs(issue, exec);
+    const readyOpenPrs = open.filter((pr) => !pr.isDraft);
     const prNeedsAttention = readyOpenPrs.some((pr) => pr.checksState === "failing" ||
         pr.reviewState === "changes_requested" ||
         pr.mergeable === "conflicting");
@@ -195,7 +225,7 @@ export function deriveAttentionBucket(issue, exec, stageState) {
         return "in_review";
     }
     // Idle draft PRs appear quietly at the bottom of Now's In Review section rather than buried in Queue
-    if (exec.status === "idle" && issue.pullRequests.some((pr) => pr.state === "open" && pr.isDraft)) {
+    if (exec.status === "idle" && open.some((pr) => pr.isDraft)) {
         return "in_review";
     }
     // Intentional `stopped` stays visible in `in_progress` lane on Board without inflating the urgent Needs You badge

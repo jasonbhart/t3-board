@@ -84,3 +84,102 @@ describe("focusReplyInput (the card-face Reply button)", () => {
     assert.deepEqual(run([]), []);
   });
 });
+
+describe("board lifecycle dates", () => {
+  const helpers = [
+    "startOfLocalTodayMs",
+    "cardCompletedAtMs",
+    "matchesDoneFilter",
+    "todayPrActivity",
+    "doneGroup",
+    "cardActivityMs",
+    "sortLaneCards",
+    "relativeTime",
+    "escapeHtml",
+    "prActivityHtml",
+  ]
+    .map(grab)
+    .join("\n");
+  const ui = (filter: string) =>
+    new Function("doneFilter", helpers + "\nreturn { doneGroup, sortLaneCards, prActivityHtml };")(filter);
+  const now = new Date();
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const yesterday = new Date(midnight.getTime() - 1).toISOString();
+  const today = midnight.toISOString();
+  const old = new Date(now.getTime() - 40 * 86400000).toISOString();
+  const done = { lane: "done", updatedAt: today, createdAt: old, closedAt: today, pullRequests: [] };
+  const pr = { id: "PR1", state: "merged", isClosingPr: true, mergedAt: yesterday };
+
+  it("uses the later of a closing merge and issue closure, never an unrelated edit", () => {
+    const closed = { ...done, pullRequests: [pr] };
+    const merged = { ...done, closedAt: old, pullRequests: [{ ...pr, mergedAt: today }] };
+    const edited = { ...done, closedAt: yesterday };
+    const undated = { ...done, closedAt: null };
+    const cards = [closed, merged, edited, undated];
+    assert.deepEqual(ui("today").doneGroup(cards).items, [closed, merged]);
+    assert.equal(ui("all").doneGroup(cards).items.length, 4);
+    const twoWeeks = { ...done, closedAt: new Date(now.getTime() - 14 * 86400000).toISOString() };
+    assert.deepEqual(ui("7d").doneGroup([twoWeeks]).items, []);
+    assert.deepEqual(ui("30d").doneGroup([twoWeeks]).items, [twoWeeks]);
+  });
+
+  it("lists today's PRs once across open and closed issues using only PR timestamps", () => {
+    const merged = {
+      ...pr,
+      title: "<fix>",
+      url: "https://github.com/demo/repo/pull/1",
+      repository: "demo/repo",
+      number: 1,
+      mergedAt: today,
+      isClosingPr: false,
+    };
+    const open = { ...done, lane: "queue", key: "#1230", pullRequests: [merged] };
+    const closed = {
+      ...done,
+      key: "#12",
+      pullRequests: [
+        merged,
+        { id: "PR2", state: "closed", closedAt: today },
+        { id: "PR3", state: "closed" },
+        { ...pr, id: "PR4" },
+      ],
+    };
+    const view = ui("prs_today");
+    const group = view.doneGroup([open, closed]);
+    assert.equal(group.countLabel, "2");
+    assert.deepEqual(group.items[0].keys, ["#1230", "#12"]);
+    const html = view.prActivityHtml(group.items[0]);
+    assert.match(html, /&lt;fix&gt;/);
+    assert.doesNotMatch(html, /data-card-id|draggable/);
+    assert.equal(ui("today").doneGroup([open]).items.length, 0);
+  });
+
+  it("orders by workflow PR and execution activity while preserving manual rank", () => {
+    const review = {
+      lane: "in_review",
+      updatedAt: old,
+      execution: { status: "idle" },
+      pullRequests: [{ state: "open", relationship: "associated", updatedAt: today }],
+    };
+    const other = {
+      ...review,
+      updatedAt: today,
+      pullRequests: [
+        { state: "open", relationship: "closing", updatedAt: old },
+        { state: "open", relationship: "reference", updatedAt: today },
+      ],
+    };
+    const sort = ui("today").sortLaneCards;
+    assert.deepEqual(sort("in_review", [other, review]), [review, other]);
+    const pinned = { ...other, priorityRank: 1 };
+    assert.deepEqual(sort("in_review", [review, pinned]), [pinned, review]);
+    const running = {
+      lane: "in_progress",
+      updatedAt: old,
+      execution: { status: "running", updatedAt: today },
+      pullRequests: [],
+    };
+    const earlier = { ...running, updatedAt: today, execution: { status: "running", updatedAt: old } };
+    assert.deepEqual(sort("in_progress", [earlier, running]), [running, earlier]);
+  });
+});

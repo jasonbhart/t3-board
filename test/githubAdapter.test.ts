@@ -51,6 +51,7 @@ describe("GitHubTrackerAdapter v1 correctness, isolation & pinning", () => {
                           repository: { nameWithOwner: "acme/app" },
                           reviewDecision: "APPROVED",
                           mergeable: "MERGEABLE",
+                          updatedAt: "2026-12-12T11:00:00Z",
                           mergedAt: "2026-12-12T10:00:00Z",
                           closedAt: "2026-12-12T10:00:00Z",
                           commits: { nodes: [] },
@@ -125,6 +126,7 @@ describe("GitHubTrackerAdapter v1 correctness, isolation & pinning", () => {
       assert.ok(issue);
       assert.equal(issue.author, "jason");
       assert.equal(issue.pullRequests[0]?.isClosingPr, false);
+      assert.equal(issue.pullRequests[0]?.updatedAt, "2026-12-12T11:00:00Z");
       assert.equal(issue.pullRequests[0]?.mergedAt, "2026-12-12T10:00:00Z");
       assert.notEqual(deriveCardLane(issue, runtime.getExecution(issue.id)), "done");
       assert.equal(await adapter.getIssue("I_foreign"), null);

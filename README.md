@@ -84,6 +84,8 @@ T3 Board is deliberately opinionated so it works cleanly on GitHub without custo
   - **In Progress:** Active/paused local agent runs, or issues with an open **draft** PR (WIP).
   - **In Review:** Issues with a **ready** open PR. *(For non-code/doc repos, PRs work great as a clean review diff for Markdown reports or specs—or skip PRs and drag finished tasks straight to **Done** to close the issue.)*
   - **Done:** Closed issues or merged closing PRs (filtered to **Today** by default).
+  - **PR relationships:** Closing PRs, agent-reported PRs, and PRs explicitly targeted by Fix PR drive review and progress. Other mentions remain visible in the issue drawer without moving the card or triggering an alert.
+  - **Done dates:** Today starts at local midnight. The 7-day and 30-day filters use rolling windows. Completion uses the latest issue closure or closing PR merge. **PRs today** lists each linked PR merged or closed today once across the filtered cards, including open issues. It covers the loaded board snapshot, so PRs outside that snapshot are omitted.
 - **Human-in-the-loop & team-safe:** Agents plan, write on isolated branches, and open PRs—**you** approve plans, mark drafts ready, and merge PRs. Because T3 Board never writes proprietary `stage:*` labels or hidden body metadata, teammates who don't use T3 Code or T3 Board never see bot clutter on GitHub.
 
 ---

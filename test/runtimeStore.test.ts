@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -163,6 +164,29 @@ describe("stage columns schema", () => {
       assert.equal(exec.stageFeedback, null);
     } finally {
       store.close();
+    }
+  });
+
+  it("backfills legacy PR report times once, without reviving them after a later update", () => {
+    const dir = mkdtempSync(join(tmpdir(), "t3board-"));
+    try {
+      const file = join(dir, "rt.db");
+      new RuntimeStore(file).close();
+      const legacy = new DatabaseSync(file);
+      legacy.exec("ALTER TABLE card_execution DROP COLUMN reported_pr_at");
+      const reported = "2025-01-01T00:00:00Z";
+      legacy.prepare("INSERT INTO card_execution (card_id, reported_pr_url, updated_at) VALUES (?, ?, ?)")
+        .run("I_1", "https://github.com/acme/app/pull/7", reported);
+      legacy.close();
+      const migrated = new RuntimeStore(file);
+      assert.equal(migrated.clearWorktreeMetadata("I_1").reportedPrAt, reported);
+      migrated.close();
+      const reopened = new RuntimeStore(file);
+      assert.equal(reopened.getExecution("I_1").reportedPrAt, reported);
+      assert.equal(reopened.dismissToQueue("I_1").reportedPrAt, null);
+      reopened.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
