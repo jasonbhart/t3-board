@@ -2104,7 +2104,7 @@ describe("artifact files at Build", () => {
     }
   });
 
-  it("launches the Build with a Skipped note and writes nothing when a path escapes through a symlink", async () => {
+  it("launches the Build with a Skipped note and writes nothing when a path escapes through a symlink", { skip: process.platform === "win32" }, async () => {
     const ctx = setup();
     try {
       ctx.control.updateCustomLane(ctx.design.id, { artifactPath: "docs/{slug}.md" });

@@ -1338,7 +1338,7 @@ export class MissionControl {
             ? [
                 "### Artifact Files Skipped",
                 fenceUntrusted("git-output", result.ignored
-                    .map((p) => `${relative(worktreePath, p)} is gitignored; written but not committed`)
+                    .map((p) => `${relative(worktreePath, p).replaceAll("\\", "/")} is gitignored; written but not committed`)
                     .join("\n")),
             ]
             : [];
@@ -1346,7 +1346,7 @@ export class MissionControl {
             return [
                 "### Uncommitted Artifacts",
                 "T3 Board wrote these approved artifact files but could not commit them:",
-                ...result.uncommitted.map((p) => `- \`${relative(worktreePath, p)}\``),
+                ...result.uncommitted.map((p) => `- \`${relative(worktreePath, p).replaceAll("\\", "/")}\``),
                 ...(result.error ? [gitOutputFence(result.error)] : []),
                 "Review and commit these files first, before any other change.",
                 ...(ignoredNote.length > 0 ? ["", ...ignoredNote] : []),

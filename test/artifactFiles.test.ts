@@ -173,7 +173,7 @@ describe("materializeArtifacts", () => {
     }
   });
 
-  it("times out a hanging hook as committed false", () => {
+  it("times out a hanging hook as committed false", { skip: process.platform === "win32" }, () => {
     const { tmp, repo } = makeRepo();
     try {
       const hook = join(repo, ".git", "hooks", "pre-commit");
