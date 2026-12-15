@@ -3130,11 +3130,18 @@
           btn.classList.add("confirm-arm");
           return;
         }
+        const errEl = document.getElementById("laneModalError");
+        errEl.textContent = "";
         btn.disabled = true;
         try {
           await api(`/api/lanes/${encodeURIComponent(editingLaneId)}`, { method: "DELETE" });
           closeLaneModal();
           scheduleLoadBoard(true);
+        } catch (err) {
+          errEl.textContent = err instanceof Error ? err.message : "Could not delete column.";
+          delete btn.dataset.armed;
+          btn.textContent = "Delete Column";
+          btn.classList.remove("confirm-arm");
         } finally {
           btn.disabled = false;
         }

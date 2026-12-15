@@ -176,6 +176,13 @@ describe("BoardServer loopback auth + Streamable HTTP MCP + drag-and-drop API E2
       });
       assert.equal(delLaneRes.status, 200);
 
+      // Deleting a stage column while its agent runs is a conflict (409), not a server error (AG10).
+      const busy = await tracker.createIssue({ title: "Busy stage", body: "" });
+      await control.dispatch(busy.id, "plan", { stageLaneId: presetData.created[0]!.id as `custom:${string}` });
+      const busyDelRes = await fetch(stageLaneUrl, { method: "DELETE", headers: { Cookie: cookiePair } });
+      assert.equal(busyDelRes.status, 409);
+      assert.match(((await busyDelRes.json()) as { error: string }).error, /Stop the agent/);
+
       // 6. MCP Streamable HTTP compliance
       assert.equal((await fetch(`${url}/mcp`)).status, 405);
       const notifRes = await fetch(`${url}/mcp`, {

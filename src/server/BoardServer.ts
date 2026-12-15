@@ -670,7 +670,13 @@ export class BoardServer {
       }
 
       if (method === "DELETE" && !subAction) {
-        const resDel = control.deleteCustomLane(laneId);
+        let resDel: ReturnType<typeof control.deleteCustomLane>;
+        try {
+          resDel = control.deleteCustomLane(laneId);
+        } catch (err) {
+          // An agent still running in the column: a conflict the user resolves by stopping it.
+          return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+        }
         if (!resDel.deleted) return sendJson(res, 404, { error: "Custom column not found" });
         return sendJson(res, 200, { ...resDel, lanes: control.listBoardLanes() });
       }
