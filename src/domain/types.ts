@@ -85,6 +85,7 @@ export interface IssuePullRequest {
   readonly checksState: "pending" | "passing" | "failing" | "unknown";
   readonly reviewState: "pending" | "approved" | "changes_requested" | "unknown";
   readonly mergeable: "mergeable" | "conflicting" | "unknown";
+  readonly updatedAt?: string | null;
   readonly mergedAt?: string | null;
   readonly closedAt?: string | null;
 }
@@ -169,6 +170,7 @@ export interface CardExecution {
   readonly targetPrId: string | null;
   readonly targetPrNumber: number | null;
   readonly reportedPrUrl: string | null;
+  readonly reportedPrAt: string | null;
   readonly stageLaneId: CustomLaneId | null;
   readonly stageKind: StageKind | null;
   readonly stageUpstreamArtifactId: string | null;
@@ -179,7 +181,13 @@ export interface CardExecution {
   readonly events: readonly ExecutionEvent[];
 }
 
+export type PrRelationship = "closing" | "associated" | "reference";
+
 export interface BoardCardView extends TrackerIssue {
+  readonly pullRequests: readonly (IssuePullRequest & { readonly relationship: PrRelationship })[];
+  readonly canPark: boolean;
+  readonly primaryOpenPrId: string | null;
+  readonly pendingPrUrl: string | null;
   /** Authoritative derived system lane (`queue` | `in_progress` | `in_review` | `done`). */
   readonly lane: BoardLane;
   /** Presentation lane (either `lane` or an eligible local custom column ID). */

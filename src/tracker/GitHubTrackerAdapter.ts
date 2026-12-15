@@ -31,6 +31,7 @@ interface GraphQlPrNode {
   readonly repository?: { readonly nameWithOwner: string } | null;
   readonly reviewDecision: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
   readonly mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+  readonly updatedAt?: string | null;
   readonly mergedAt?: string | null;
   readonly closedAt?: string | null;
   readonly commits?: {
@@ -325,6 +326,8 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
                 p.state,
                 p.isDraft,
                 p.author ?? null,
+                p.updatedAt ?? null,
+                p.closedAt ?? null,
                 p.mergedAt ?? null,
                 p.isClosingPr,
                 p.isFork ?? false,
@@ -731,6 +734,7 @@ export class GitHubTrackerAdapter implements TrackerAdapter {
         checksState: mapChecksState(rollup),
         reviewState: mapReviewState(src.reviewDecision),
         mergeable: mapMergeable(src.mergeable),
+        updatedAt: src.updatedAt ?? existing?.updatedAt ?? null,
         mergedAt: src.mergedAt ?? existing?.mergedAt ?? null,
         closedAt: src.closedAt ?? existing?.closedAt ?? null,
       });
@@ -796,6 +800,7 @@ const PR_FIELDS_FRAGMENT = `
   repository { nameWithOwner }
   reviewDecision
   mergeable
+  updatedAt
   mergedAt
   closedAt
   commits(last: 1) {
@@ -858,6 +863,7 @@ const CLOSED_ISSUE_FIELDS_FRAGMENT = `
       state
       isDraft
       author { login }
+      updatedAt
       mergedAt
       closedAt
       repository { nameWithOwner }

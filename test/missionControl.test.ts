@@ -341,6 +341,10 @@ describe("MissionControl v1 hardened lifecycle & invariants", () => {
         idempotencyKey: "done-1",
       });
       assert.equal(doneReport.applied, true);
+      const pending = await control.getCard(issue.id);
+      assert.equal(pending?.pendingPrUrl, "https://github.com/demo/t3-board/pull/99");
+      assert.equal(pending?.lane, "in_review");
+      assert.ok(pending.execution.reportedPrAt);
 
       // 4. Offline daemon recovery: thread finishes (`idle`) while PR is already open on GitHub -> auto-reconciles to In Review!
       const issue2 = await tracker.createIssue({ title: "Offline PR reconciliation", body: "Brief" });
@@ -840,7 +844,7 @@ describe("stage columns display", () => {
     }
   });
 
-  it("leaves canParkCardInCustomLane unchanged without stage context (K2 guard)", async () => {
+  it("only parks idle Queue or unfinished stopped cards without stage context", async () => {
     const { canParkCardInCustomLane } = await import("../src/domain/stages.ts");
     const tracker = new MemoryTrackerAdapter({ seed: false });
     const runtime = new RuntimeStore(":memory:");
@@ -851,7 +855,7 @@ describe("stage columns display", () => {
       for (const lane of ["queue", "in_progress", "in_review", "done"] as const) {
         for (const status of statuses) {
           const expected =
-            (lane === "queue" && status === "idle") || status === "stopped";
+            (lane === "queue" && status === "idle") || (lane !== "done" && status === "stopped");
           assert.equal(
             canParkCardInCustomLane(lane, issue, { ...base, status }),
             expected,

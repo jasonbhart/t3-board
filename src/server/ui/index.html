@@ -299,6 +299,7 @@
         outline: none;
         position: relative;
       }
+      a.card.pr-activity { cursor: pointer; color: inherit; }
       .card:active { cursor: grabbing; }
       .card.dragging { opacity: 0.4; }
       .card.drop-before { box-shadow: 0 -3px 0 0 var(--primary); }
@@ -784,6 +785,19 @@
         }
       }
 
+      function cardActivityMs(card) {
+        if (card.lane === "done") return cardCompletedAtMs(card);
+        const issueTime = Date.parse(card.updatedAt) || 0;
+        if (card.lane === "queue" && !card.stage) return issueTime;
+        const prTimes = card.pullRequests
+          .filter((p) => p.relationship !== "reference" && p.state === "open")
+          .map((p) => Date.parse(p.updatedAt) || 0);
+        const executionTime = card.pendingPrUrl
+          ? Date.parse(card.execution.reportedPrAt) || 0
+          : card.execution.status !== "idle" || card.stage ? Date.parse(card.execution.updatedAt) || 0 : 0;
+        return Math.max(executionTime, ...prTimes) || issueTime;
+      }
+
       function sortLaneCards(laneId, items) {
         const attnRank = { needs_you: 0, running: 1, in_review: 2, queue: 3, done: 4 };
         return [...items].sort((a, b) => {
@@ -795,19 +809,15 @@
             const ab = attnRank[b.attention] ?? 9;
             if (aa !== ab) return aa - ab;
           }
-          return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+          return cardActivityMs(b) - cardActivityMs(a);
         });
-      }
-
-      function sortQueueCards(items) {
-        return sortLaneCards("queue", items);
       }
 
       function isCardMine(card, viewer) {
         if (!viewer) return true;
         if (card.assignees.some((a) => a.toLowerCase() === viewer)) return true;
         if (card.assignees.length === 0 && (card.author || "").toLowerCase() === viewer) return true;
-        if (card.pullRequests.some((p) => (p.author || "").toLowerCase() === viewer)) return true;
+        if (card.pullRequests.some((p) => p.relationship !== "reference" && (p.author || "").toLowerCase() === viewer)) return true;
         if (card.execution && card.execution.status !== "idle") return true;
         return false;
       }
@@ -818,7 +828,7 @@
         return state.cards.filter((c) => {
           if (filterMine && viewer && !isCardMine(c, viewer)) return false;
           if (filterActive && c.lane === "done") return false;
-          if (filterActive && c.lane === "queue" && c.execution.status === "idle") return false;
+          if (filterActive && cardDisplayLane(c) === "queue" && c.execution.status === "idle") return false;
           if (q) {
             const hay = `${c.key} ${c.title} ${c.author || ""} ${c.labels.join(" ")} ${c.assignees.join(" ")}`.toLowerCase();
             if (!hay.includes(q)) return false;
@@ -879,6 +889,7 @@
       }
 
       function cardAccentClass(card) {
+        if (card.lane === "done") return "";
         if (card.execution.status === "failed" || card.execution.status === "orphaned") return "attn-failed";
         if (card.attention === "needs_you") return "attn-needs";
         if (card.execution.status === "running" || card.execution.status === "starting") return "attn-running";
@@ -886,14 +897,7 @@
       }
 
       function selectPrimaryOpenPr(card) {
-        const open = (card.pullRequests || []).filter((p) => p.state === "open");
-        if (open.length === 0) return null;
-        return (
-          open.find((p) => !p.isDraft && p.isClosingPr) ||
-          open.find((p) => !p.isDraft) ||
-          open.find((p) => p.isClosingPr) ||
-          open[0]
-        );
+        return card.pullRequests.find((p) => p.id === card.primaryOpenPrId) || null;
       }
 
       function isIdleDraftCard(card) {
@@ -927,7 +931,9 @@
         const bits = [`<span>${card.key}</span>`];
         const ex = card.execution;
         const stageBadge = stageBadgeHtml(card);
-        if (stageBadge) {
+        if (card.lane === "done") {
+          bits.push('<span class="chip green">done</span>');
+        } else if (stageBadge) {
           bits.push(stageBadge);
         } else if (ex.status === "starting" || ex.status === "running") {
           const elapsed = ex.startedAt ? ` · ${relativeTime(ex.startedAt).replace(" ago", "")}` : "";
@@ -947,7 +953,7 @@
         }
 
         const pr =
-          selectPrimaryOpenPr(card) ||
+          (card.lane !== "done" && selectPrimaryOpenPr(card)) ||
           card.pullRequests.find((p) => p.state === "merged" && p.isClosingPr) ||
           null;
         if (pr) {
@@ -959,7 +965,7 @@
           if (pr.reviewState === "approved") bits.push(`<span class="chip green">approved</span>`);
           if (pr.reviewState === "changes_requested") bits.push(`<span class="chip amber">changes requested</span>`);
           if (pr.mergeable === "conflicting") bits.push(`<span class="chip red">conflicts</span>`);
-        } else if (ex.reportedPrUrl) {
+        } else if (card.pendingPrUrl) {
           bits.push(`<span class="chip green">PR opened</span>`);
         }
 
@@ -984,6 +990,9 @@
         }
         if (ex.status === "orphaned") {
           return `<button class="sm primary" data-action="stop" data-id="${escapeHtml(card.id)}">Retry Stop</button>`;
+        }
+        if (card.lane === "done") {
+          return ex.status === "needs_you" ? `<button class="sm danger" data-action="stop" data-id="${escapeHtml(card.id)}">Stop</button>` : "";
         }
         if (ex.status === "needs_you") {
           const replyBtn = inDetail
@@ -1027,8 +1036,8 @@
         if (openPr) {
           return `<a class="btn sm" href="${escapeHtml(openPr.url)}" target="_blank" rel="noreferrer" data-stop-prop>Open PR ↗</a>`;
         }
-        if (ex.reportedPrUrl) {
-          return `<a class="btn sm" href="${escapeHtml(ex.reportedPrUrl)}" target="_blank" rel="noreferrer" data-stop-prop>Open PR ↗</a>`;
+        if (card.pendingPrUrl) {
+          return `<a class="btn sm" href="${escapeHtml(card.pendingPrUrl)}" target="_blank" rel="noreferrer" data-stop-prop>Open PR ↗</a>`;
         }
         if (card.lane === "queue" && !findLaneDef(cardDisplayLane(card))?.stageKind) {
           const blocked = unmetDeps.length > 0;
@@ -1090,37 +1099,54 @@
       }
 
       function cardCompletedAtMs(card) {
-        const closingMerged = card.pullRequests
+        const merges = card.pullRequests
           .filter((p) => p.state === "merged" && p.isClosingPr)
-          .map((p) => Date.parse(p.mergedAt || p.closedAt || ""))
-          .filter((t) => Number.isFinite(t));
-        if (closingMerged.length > 0) return Math.max(...closingMerged);
-        const closedMs = card.closedAt ? Date.parse(card.closedAt) : Number.NaN;
-        if (Number.isFinite(closedMs)) return closedMs;
-        const updMs = Date.parse(card.updatedAt);
-        return Number.isFinite(updMs) ? updMs : 0;
+          .map((p) => Date.parse(p.mergedAt) || Date.parse(p.closedAt) || 0);
+        return Math.max(Date.parse(card.closedAt) || 0, ...merges);
       }
 
       function matchesDoneFilter(card) {
         if (doneFilter === "all") return true;
-        if (doneFilter === "today") {
-          return cardCompletedAtMs(card) >= startOfLocalTodayMs();
+        const cutoff = doneFilter === "today" ? startOfLocalTodayMs()
+          : Date.now() - (doneFilter === "7d" ? 7 : 30) * 86_400_000;
+        return cardCompletedAtMs(card) >= cutoff;
+      }
+
+      // PR activity spans lanes. Keep one link per PR and never duplicate draggable issue cards.
+      function todayPrActivity(cards) {
+        const since = startOfLocalTodayMs();
+        const byId = new Map();
+        for (const card of cards) {
+          for (const pr of card.pullRequests) {
+            if (pr.state !== "merged" && pr.state !== "closed") continue;
+            const time = Date.parse(pr.mergedAt) || Date.parse(pr.closedAt);
+            if (!(time >= since)) continue;
+            const entry = byId.get(pr.id);
+            if (entry) entry.keys.push(card.key);
+            else byId.set(pr.id, { pr, time, keys: [card.key] });
+          }
         }
+        return [...byId.values()].sort((a, b) => b.time - a.time);
+      }
+
+      function prActivityHtml(entry) {
+        const { pr, time, keys } = entry;
+        return `<a class="card pr-activity" href="${escapeHtml(pr.url)}" target="_blank" rel="noreferrer">
+          <div class="card-title">${escapeHtml(pr.title)}</div>
+          <div class="card-meta">${escapeHtml(pr.repository)}#${pr.number} · ${pr.state} ${relativeTime(new Date(time).toISOString())} · ${escapeHtml(keys.join(", "))}</div>
+        </a>`;
+      }
+
+      function doneGroup(cards) {
         if (doneFilter === "prs_today") {
-          const since = startOfLocalTodayMs();
-          return card.pullRequests.some((p) => {
-            if (p.state !== "merged" && p.state !== "closed") return false;
-            const ts = Date.parse(p.mergedAt || p.closedAt || card.closedAt || card.updatedAt || "");
-            return Number.isFinite(ts) && ts >= since;
-          });
+          const items = todayPrActivity(cards);
+          return { items, countLabel: String(items.length), hiddenCount: 0, activity: true };
         }
-        if (doneFilter === "7d") {
-          return cardCompletedAtMs(card) >= Date.now() - 7 * 86_400_000;
-        }
-        if (doneFilter === "30d") {
-          return cardCompletedAtMs(card) >= Date.now() - 30 * 86_400_000;
-        }
-        return true;
+        const all = cards.filter((c) => c.lane === "done");
+        const items = sortLaneCards("done", all.filter(matchesDoneFilter));
+        const hiddenCount = all.length - items.length;
+        const countLabel = hiddenCount ? `${items.length}/${all.length}` : String(items.length);
+        return { items, countLabel, hiddenCount, activity: false };
       }
 
       function doneFilterSelectHtml() {
@@ -1137,18 +1163,19 @@
       }
 
       function doneEmptyHintHtml(hiddenCount) {
+        if (doneFilter === "prs_today") {
+          return '<div class="card-meta">No linked PRs merged or closed today</div>';
+        }
         if (hiddenCount <= 0) {
           return `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">No issues</div>`;
         }
         const label =
-          doneFilter === "prs_today"
-            ? "No PRs closed today"
-            : doneFilter === "today"
-              ? "Nothing closed today"
-              : doneFilter === "7d"
-                ? "Nothing closed in 7 days"
-                : "Nothing closed in 30 days";
-        const nextFilter = doneFilter === "today" || doneFilter === "prs_today" ? "7d" : "all";
+          doneFilter === "today"
+            ? "Nothing closed today"
+            : doneFilter === "7d"
+              ? "Nothing closed in 7 days"
+              : "Nothing closed in 30 days";
+        const nextFilter = doneFilter === "today" ? "7d" : "all";
         const nextLabel = nextFilter === "7d" ? "Show 7d" : "Show all";
         return `<div style="color:var(--muted);font-size:11.5px;padding:8px 2px;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap"><span>${label} (${hiddenCount} older)</span><button class="sm" data-set-done-filter="${nextFilter}">${nextLabel}</button></div>`;
       }
@@ -1163,22 +1190,6 @@
 
       function findLaneDef(laneId) {
         return (state.lanes || []).find((l) => l.id === laneId) || null;
-      }
-
-      function canParkCard(card) {
-        const ex = card.execution;
-        if (card.lane === "queue" && ex.status === "idle") return true;
-        const openPr = card.pullRequests.some((p) => p.state === "open");
-        if (ex.status === "stopped" && !openPr) return true;
-        // C9: a finished stage step (no worktree, no PR) may be parked.
-        if (
-          (ex.status === "plan_ready" || ex.status === "failed") &&
-          ex.stageLaneId &&
-          !ex.worktreePath &&
-          !openPr &&
-          card.lane !== "done"
-        ) return true;
-        return false;
       }
 
       /** Server-computed drop for this card and lane; legacy and reorder mean "use the existing client rules". */
@@ -1224,8 +1235,8 @@
             return true;
           });
           if (items.length === 0) continue;
-          if (g.key === "queue") items = sortQueueCards(items);
-          else if (g.key === "in_review") {
+          items = sortLaneCards(g.key, items);
+          if (g.key === "in_review") {
             items = [...items].sort((a, b) => Number(isIdleDraftCard(a)) - Number(isIdleDraftCard(b)));
           }
           renderedAny = true;
@@ -1255,13 +1266,8 @@
         }
 
         // Collapsible Done group with Done filter
-        const allDone = cards.filter((c) => c.attention === "done");
-        if (allDone.length > 0) {
-          const doneItems = allDone
-            .filter(matchesDoneFilter)
-            .sort((a, b) => cardCompletedAtMs(b) - cardCompletedAtMs(a));
-          const hiddenCount = allDone.length - doneItems.length;
-          const countLabel = hiddenCount > 0 ? `${doneItems.length}/${allDone.length}` : String(doneItems.length);
+        const { items: doneItems, countLabel, hiddenCount, activity } = doneGroup(cards);
+        if (cards.length && (doneItems.length || hiddenCount || activity || todayPrActivity(cards).length)) {
           renderedAny = true;
           html.push(`<section>`);
           html.push(
@@ -1270,7 +1276,7 @@
           if (doneExpanded) {
             html.push(`<div class="group-items">`);
             if (doneItems.length === 0) html.push(doneEmptyHintHtml(hiddenCount));
-            else html.push(doneItems.map(renderRow).join(""));
+            else html.push(doneItems.map((item) => activity ? prActivityHtml(item) : renderRow(item)).join(""));
             html.push(`</div>`);
           }
           html.push(`</section>`);
@@ -1282,7 +1288,7 @@
       }
 
       function hasOpenPr(card) {
-        return card.pullRequests.some((p) => p.state === "open") || Boolean(card.execution.reportedPrUrl);
+        return Boolean(card.primaryOpenPrId || card.pendingPrUrl);
       }
 
       function laneDropHint(laneId, draggedCard) {
@@ -1304,7 +1310,7 @@
             return `Drop to run ${laneDef.onDrop} (${label})`;
           }
           if (draggedCard.lane === "done") return `Drop to reopen & park in ${label}`;
-          if (!canParkCard(draggedCard)) return `Only idle Queue or stopped cards can park here`;
+          if (!draggedCard.canPark) return `Only idle Queue or stopped cards can park here`;
           return `Drop to park in ${label}`;
         }
 
@@ -1357,7 +1363,7 @@
             return !isBusy && draggedCard.lane !== "done";
           }
           if (draggedCard.lane === "done") return !isBusy;
-          return canParkCard(draggedCard);
+          return draggedCard.canPark;
         }
 
         if (laneId === "in_review") {
@@ -1379,19 +1385,9 @@
         const html = [`<div class="board-grid${customCount > 0 ? " has-custom" : ""}">`];
         for (const lane of state.lanes) {
           const isCust = lane.kind === "custom" || isCustomLane(lane.id);
-          const allLaneCards = cards.filter((c) => cardDisplayLane(c) === lane.id);
-          const visibleLaneCards = lane.id === "done" ? allLaneCards.filter(matchesDoneFilter) : allLaneCards;
-          const hiddenCount = lane.id === "done" ? allLaneCards.length - visibleLaneCards.length : 0;
-          const items =
-            lane.id === "done"
-              ? [...visibleLaneCards].sort((a, b) => {
-                  const ra = typeof a.priorityRank === "number" ? a.priorityRank : Number.MAX_SAFE_INTEGER;
-                  const rb = typeof b.priorityRank === "number" ? b.priorityRank : Number.MAX_SAFE_INTEGER;
-                  if (ra !== rb) return ra - rb;
-                  return cardCompletedAtMs(b) - cardCompletedAtMs(a);
-                })
-              : sortLaneCards(lane.id, visibleLaneCards);
-          const countLabel = hiddenCount > 0 ? `${items.length}/${allLaneCards.length}` : String(items.length);
+          const done = lane.id === "done" ? doneGroup(cards) : null;
+          const items = done?.items ?? sortLaneCards(lane.id, cards.filter((c) => cardDisplayLane(c) === lane.id));
+          const countLabel = done?.countLabel ?? String(items.length);
           const dropBadge =
             isCust && (lane.onDrop === "plan" || lane.onDrop === "build")
               ? `<span class="chip blue" title="Dropping a card runs ${lane.onDrop}">⚡ ${lane.onDrop}</span>`
@@ -1416,7 +1412,7 @@
               </div>
               <div class="lane-hint" data-lane-hint="${escapeHtml(lane.id)}"></div>
               <div class="lane-body" data-lane-body="${escapeHtml(lane.id)}">
-                ${items.length === 0 ? (lane.id === "done" ? doneEmptyHintHtml(hiddenCount) : `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">${isCust ? "Drag issues here" : "No issues"}</div>`) : items.map((card) => `
+                ${items.length === 0 ? (done ? doneEmptyHintHtml(done.hiddenCount) : `<div style="color:var(--muted);font-size:11.5px;padding:6px 2px">${isCust ? "Drag issues here" : "No issues"}</div>`) : done?.activity ? items.map(prActivityHtml).join("") : items.map((card) => `
                   <article class="card ${cardAccentClass(card)} ${card.id === selectedCardId ? "selected" : ""} ${card.id === focusedCardId ? "focused" : ""}" role="button" tabindex="0" draggable="true" data-card-id="${escapeHtml(card.id)}" data-card-lane="${escapeHtml(lane.id)}">
                     <div class="card-title">${escapeHtml(card.title)}</div>
                     <div class="card-meta">${cardSubtitle(card)}</div>
@@ -2585,15 +2581,11 @@
           ex.status === "running" ||
           ex.status === "stopping" ||
           ex.status === "orphaned";
-        const showRevisePlan = ex.status === "plan_ready" && !(card.artifactCount > 0);
-        const showDismiss =
-          ex.status === "stopped" ||
-          ex.status === "failed" ||
-          ex.status === "plan_ready" ||
-          ex.status === "needs_you";
+        const showRevisePlan = card.lane !== "done" && ex.status === "plan_ready" && !(card.artifactCount > 0);
+        const showDismiss = card.lane !== "done" && ["stopped", "failed", "plan_ready", "needs_you"].includes(ex.status);
         const showInlineReply =
           Boolean(ex.activeThreadId) && (ex.status === "needs_you" || ex.status === "running");
-        const showNewRun =
+        const showNewRun = card.lane !== "done" &&
           Boolean(ex.activeThreadId) && (ex.status === "stopped" || ex.status === "failed");
         const newRunPrAttrs =
           ex.mode === "fix" && (ex.targetPrId || ex.targetPrNumber)
@@ -2601,7 +2593,7 @@
             : "";
 
         const customParkLanes = (state.lanes || []).filter((l) => l.kind === "custom" && l.onDrop === "park");
-        const showColumnPicker = customParkLanes.length > 0 && canParkCard(card);
+        const showColumnPicker = customParkLanes.length > 0 && card.canPark;
         const curDisplay = cardDisplayLane(card);
 
         pane.innerHTML = `
@@ -2652,13 +2644,14 @@
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap">
                       <a href="${escapeHtml(pr.url)}" target="_blank" rel="noreferrer">#${pr.number} ${escapeHtml(pr.title)}</a>
                       <div style="display:flex;gap:4px;align-items:center">
+                        <span class="chip">${pr.relationship} · ${pr.state}</span>
                         ${pr.state === "open" && pr.isDraft ? `<span class="chip draft">draft</span>` : ""}
                         ${pr.isFork ? `<span class="chip" title="Branch lives in a fork; Fix PR is not available">fork</span>` : ""}
                         <span class="chip ${pr.checksState === "failing" ? "red" : pr.checksState === "passing" ? "green" : ""}">${pr.checksState}</span>
                         ${pr.reviewState === "approved" ? `<span class="chip green">approved</span>` : pr.reviewState === "changes_requested" ? `<span class="chip amber">changes</span>` : ""}
                         ${pr.mergeable === "conflicting" ? `<span class="chip red">conflicts</span>` : ""}
-                        ${pr.state === "open" && pr.isDraft && !isBusyOrOrphaned ? `<button class="sm" data-action="mark-pr-ready" data-pr-id="${escapeHtml(pr.id)}" data-id="${escapeHtml(card.id)}">Mark ready</button>` : ""}
-                        ${pr.state === "open" && !pr.isFork && !isBusyOrOrphaned ? `<button class="sm" data-action="dispatch" data-mode="fix" data-pr-id="${escapeHtml(pr.id)}" data-pr="${pr.number}" data-id="${escapeHtml(card.id)}">Fix</button>` : ""}
+                        ${card.lane !== "done" && pr.state === "open" && pr.isDraft && !isBusyOrOrphaned ? `<button class="sm" data-action="mark-pr-ready" data-pr-id="${escapeHtml(pr.id)}" data-id="${escapeHtml(card.id)}">Mark ready</button>` : ""}
+                        ${card.lane !== "done" && pr.state === "open" && !pr.isFork && !isBusyOrOrphaned ? `<button class="sm" data-action="dispatch" data-mode="fix" data-pr-id="${escapeHtml(pr.id)}" data-pr="${pr.number}" data-id="${escapeHtml(card.id)}">Fix</button>` : ""}
                       </div>
                     </div>
                   `).join("")}

@@ -3,7 +3,7 @@ import { join, relative } from "node:path";
 import { artifactLabel, isArtifactStale, planSend, stageLaneRefs, stageSnapshots, } from "../domain/artifacts.js";
 import { isGitWorkTree, materializeArtifacts, resolveArtifactPath, slugify } from "./artifactFiles.js";
 import { dropConsequence, planStageRefusal } from "../domain/dropConsequence.js";
-import { buildOrderedBoardLanes, canParkCardInCustomLane, deriveAttentionBucket, deriveCardLane, interpolateInstruction, resolveDisplayLane, selectPrimaryOpenPr, } from "../domain/stages.js";
+import { buildOrderedBoardLanes, canParkCardInCustomLane, deriveAttentionBucket, deriveCardLane, hasWorkflowPr, interpolateInstruction, openWorkflowPrs, pendingPrUrl, prRelationship, resolveDisplayLane, selectPrimaryOpenPr, } from "../domain/stages.js";
 import { normalizeFsPath, T3LaunchTimeoutError } from "../t3/T3Bridge.js";
 import { sha256Hex } from "./RuntimeStore.js";
 /** Statuses in which a run in the artifact's own column refuses its approval (F2). */
@@ -172,7 +172,7 @@ export class MissionControl {
                 const isDoneOnTracker = issue !== null &&
                     (issue.state === "closed" ||
                         issue.pullRequests.some((pr) => pr.state === "merged" && pr.isClosingPr));
-                const openPr = issue ? selectPrimaryOpenPr(issue.pullRequests) : undefined;
+                const openPr = issue ? selectPrimaryOpenPr(openWorkflowPrs(issue, exec)) : undefined;
                 if (isDoneOnTracker) {
                     if (this.runtime.reconcileThreadStatus(item.cardId, item.stepId, "idle", "Reconciled automatically: issue closed or closing PR merged on GitHub.")) {
                         changed = true;
@@ -444,7 +444,7 @@ export class MissionControl {
         const card = this.resolveCard(issue, ctx);
         const sent = planSend(ctx.stageRefs.slice(0, idx), card.artifacts);
         const hasWorktreeOrPrOrClosed = card.execution.worktreePath !== null ||
-            issue.pullRequests.some((pr) => pr.state === "open") ||
+            hasWorkflowPr(issue, card.execution) ||
             card.systemLane === "done";
         const claimed = this.runtime.claimReviseStep({
             scope: this.tracker.scope,
@@ -621,7 +621,8 @@ export class MissionControl {
         const issue = await this.tracker.getIssue(cardIdOrKey);
         if (!issue)
             throw new Error(`Issue not found: ${cardIdOrKey}`);
-        const openDrafts = issue.pullRequests.filter((p) => p.state === "open" && p.isDraft);
+        const candidates = prId ? issue.pullRequests : openWorkflowPrs(issue, this.runtime.getExecution(issue.id));
+        const openDrafts = candidates.filter((p) => p.state === "open" && p.isDraft);
         const target = prId
             ? openDrafts.find((p) => p.id === prId)
             : (openDrafts.find((p) => p.isClosingPr) ?? openDrafts[0]);
@@ -646,7 +647,7 @@ export class MissionControl {
             throw new Error(`Issue not found: ${cardIdOrKey}`);
         const exec = this.runtime.getExecution(issue.id);
         if (exec.worktreePath !== null ||
-            issue.pullRequests.some((pr) => pr.state === "open") ||
+            hasWorkflowPr(issue, exec) ||
             deriveCardLane(issue, exec) === "done") {
             throw new Error("Already building · revise in its T3 thread");
         }
@@ -706,7 +707,9 @@ export class MissionControl {
         let fixContext = null;
         let targetPr;
         if (mode === "fix") {
-            const openPrs = issue.pullRequests.filter((p) => p.state === "open");
+            const openPrs = options?.targetPrId || options?.targetPrNumber !== undefined
+                ? issue.pullRequests.filter((p) => p.state === "open")
+                : openWorkflowPrs(issue, this.runtime.getExecution(issue.id));
             if (options?.targetPrId) {
                 targetPr = openPrs.find((p) => p.id === options.targetPrId);
             }
@@ -1462,7 +1465,7 @@ export class MissionControl {
             lane: card.systemLane,
             status: exec.status,
             hasWorktree: exec.worktreePath !== null,
-            hasOpenPr: issue.pullRequests.some((pr) => pr.state === "open"),
+            hasOpenPr: hasWorkflowPr(issue, exec),
             blockedBy: ignoreBlocked ? [] : issue.dependencies.filter((d) => !d.met).map((d) => d.key),
             hasLegacyPlan: Boolean(exec.planMarkdown) && exec.planRevision >= 1,
             artifacts: card.artifacts,
@@ -1509,6 +1512,10 @@ export class MissionControl {
         }
         return {
             ...issue,
+            pullRequests: issue.pullRequests.map((pr) => ({ ...pr, relationship: prRelationship(pr, execution) })),
+            canPark: canParkCardInCustomLane(systemLane, issue, execution),
+            primaryOpenPrId: selectPrimaryOpenPr(openWorkflowPrs(issue, execution))?.id ?? null,
+            pendingPrUrl: systemLane === "done" ? null : pendingPrUrl(issue, execution),
             lane: systemLane,
             displayLane,
             attention: deriveAttentionBucket(issue, execution, attentionStage?.state),
