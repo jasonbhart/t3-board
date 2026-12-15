@@ -909,12 +909,13 @@
         if (ex.status === "stopping" || ex.status === "stopped" || ex.status === "failed" || ex.status === "orphaned") return null;
         const name = st.kind === "design" ? "Spec" : "Plan";
         const ver = st.latestRevision != null ? `${name} v${st.latestRevision}` : name;
-        if (st.state === "stale") return `<span class="chip amber">⚠ ${escapeHtml(ver)} stale</span>`;
-        if (st.state === "approved") return `<span class="chip green">✓ ${escapeHtml(ver)}</span>`;
+        // A live agent (a Revise on an approved or stale artifact) shows first; stale and approved beat ready and draft.
         if (ex.status === "starting" || ex.status === "running") {
           return `<span class="chip blue">${st.kind === "design" ? "Designing…" : "Planning…"}</span>`;
         }
         if (ex.status === "needs_you") return `<span class="chip amber">? Agent asked</span>`;
+        if (st.state === "stale") return `<span class="chip amber">⚠ ${escapeHtml(ver)} stale</span>`;
+        if (st.state === "approved") return `<span class="chip green">✓ ${escapeHtml(ver)}</span>`;
         if (st.state === "unviewed" || st.state === "viewed") {
           if (ex.status === "plan_ready") return `<span class="chip amber">${escapeHtml(ver)} ready</span>`;
           if (ex.status === "idle") return `<span class="chip">${escapeHtml(ver)} draft</span>`;
