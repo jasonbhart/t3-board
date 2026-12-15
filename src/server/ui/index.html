@@ -1892,7 +1892,7 @@
             if (action === "focus-reply") {
               focusedCardId = id;
               openDetail(id);
-              requestAnimationFrame(() => document.getElementById("replyInput")?.focus());
+              requestAnimationFrame(focusReplyInput);
               return;
             }
             // ONLY read the detail-pane note when the button is INSIDE #detailPane (never leak across cards!)
@@ -2520,6 +2520,11 @@
         localStorage.setItem(STAGE_HINT_KEY, "1");
         updateStageHint();
       };
+
+      /** The answer box of whichever pane `openDetail` showed: the review drawer's for a stage card, else today's. */
+      function focusReplyInput() {
+        (document.getElementById("drawerReplyInput") || document.getElementById("replyInput"))?.focus();
+      }
 
       function openDetail(cardId) {
         if (wantsReviewDrawer(state.cards.find((c) => c.id === cardId))) return openReviewDrawer(cardId);

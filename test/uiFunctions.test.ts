@@ -67,3 +67,20 @@ describe("moveMenuTarget (the m key)", () => {
     assert.equal(make("I_7", doc)(button), null, "a focused button keeps its own keys");
   });
 });
+
+describe("focusReplyInput (the card-face Reply button)", () => {
+  const run = (ids: readonly string[]) => {
+    const focused: string[] = [];
+    const doc = {
+      getElementById: (id: string) => (ids.includes(id) ? { focus: () => focused.push(id) } : null),
+    };
+    new Function("document", `${grab("focusReplyInput")}\nreturn focusReplyInput;`)(doc)();
+    return focused;
+  };
+
+  it("focuses the review drawer's answer box for a stage card, else today's reply input (AG11)", () => {
+    assert.deepEqual(run(["drawerReplyInput"]), ["drawerReplyInput"]);
+    assert.deepEqual(run(["replyInput"]), ["replyInput"]);
+    assert.deepEqual(run([]), []);
+  });
+});
