@@ -930,6 +930,27 @@ describe("stage prompts and artifact chaining", () => {
     }
   });
 
+  it("a build dispatch sends the artifacts as they are after the dependency check, not before (AG8)", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "B", body: "" });
+      const spec = addArtifact(ctx, issue.id, ctx.design!, "SPEC-BODY", { approve: true });
+      const plan = addArtifact(ctx, issue.id, ctx.plan!, "PLAN-BODY", { upstream: spec.id });
+      // The plan is approved while dispatch awaits the dependency check.
+      const verify = ctx.tracker.verifyDependencies.bind(ctx.tracker);
+      ctx.tracker.verifyDependencies = async (id: string) => {
+        ctx.runtime.setArtifactApproved(plan.id, plan.revision);
+        return verify(id);
+      };
+      await ctx.control.dispatch(issue.id, "build");
+      const prompt = ctx.bridge.launchedThreads.at(-1)!.prompt;
+      assert.ok(prompt.includes("SPEC-BODY"));
+      assert.ok(prompt.includes("PLAN-BODY"), "the plan approved during the await is sent");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
   it("refuses a bare plan dispatch for a card with artifacts or displayed in a stage (C8)", async () => {
     const ctx = setup();
     try {

@@ -895,7 +895,7 @@ export class MissionControl {
     if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
 
     // Stage context (C3/C4/C8). Boards without stage columns and cards without artifacts keep today's path (K2).
-    const cardArtifacts = this.runtime.listArtifacts(issue.id);
+    let cardArtifacts = this.runtime.listArtifacts(issue.id);
     const stageRefs = stageLaneRefs(buildOrderedBoardLanes(this.runtime.listCustomLanes(this.tracker.scope)));
     let stageLane: StageLaneRef | null = null;
     let upstreamArtifacts: readonly CardArtifact[] = [];
@@ -1007,6 +1007,7 @@ export class MissionControl {
         throw new ConfirmRequiredError(fresh);
       }
       upstreamArtifacts = fresh.send.send;
+      cardArtifacts = this.runtime.listArtifacts(issue.id);
       if (fresh.kind === "launch_stage") stageUpstreamArtifactId = fresh.send.headId;
       if (fresh.approves !== null) {
         const art = this.runtime.getArtifact(fresh.approves);
@@ -1023,8 +1024,12 @@ export class MissionControl {
         }
       }
     } else if (mode === "build") {
-      const card = this.resolveCard(issue, this.boardContext(false));
-      if (card.artifacts.length > 0 || stageIds.has(card.displayLane)) {
+      // Re-read after the awaits above: what is sent is what the guard below just checked (C10).
+      const ctx = this.boardContext(false);
+      const card = this.resolveCard(issue, ctx);
+      cardArtifacts = card.artifacts;
+      upstreamArtifacts = cardArtifacts.length > 0 ? planSend(ctx.stageRefs, cardArtifacts).send : [];
+      if (card.artifacts.length > 0 || ctx.stageRefs.some((r) => r.id === card.displayLane)) {
         const guard = this.consequenceFor(issue, "in_progress", ignoreBlocked);
         if (guard.kind === "refused" || guard.kind === "review") throw new Error(guard.label);
         if ("approves" in guard && guard.approves !== null) throw new Error(guard.label);
