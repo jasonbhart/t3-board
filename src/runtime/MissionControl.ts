@@ -1884,6 +1884,7 @@ export class MissionControl {
       blockedBy: ignoreBlocked ? [] : issue.dependencies.filter((d) => !d.met).map((d) => d.key),
       hasLegacyPlan: Boolean(exec.planMarkdown) && exec.planRevision >= 1,
       artifacts: card.artifacts,
+      stageLaneId: exec.stageLaneId,
     };
   }
 

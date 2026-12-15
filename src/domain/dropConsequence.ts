@@ -21,6 +21,8 @@ export interface DropCard {
   /** planMarkdown present and planRevision >= 1. */
   readonly hasLegacyPlan: boolean;
   readonly artifacts: readonly CardArtifact[];
+  /** `exec.stageLaneId`: the last step ran in this stage (kept while the card is parked, C9). */
+  readonly stageLaneId?: CustomLaneId | null;
 }
 
 export type DropConsequence =
@@ -149,8 +151,11 @@ export function dropConsequence(card: DropCard, target: AnyLaneId, lanes: readon
   const buildTarget = targetClass === "in_progress" || targetClass === "build_column";
   if (buildTarget && source === null) {
     if (!hasArtifacts) return { kind: "legacy", rule: 3 };
-    // C2: a card that left the stage flow is delegated to the legacy path.
-    if (card.lane !== "queue") return { kind: "legacy", rule: 8 };
+    // C2: a card that left the stage flow is delegated to the legacy path. A parked stage step (C9)
+    // has not left it: it keeps rule 8, so an unsent draft is named and confirmed.
+    const parkedStage =
+      (card.stageLaneId ?? null) !== null && !card.hasWorktree && !card.hasOpenPr && card.lane !== "done";
+    if (card.lane !== "queue" && !parkedStage) return { kind: "legacy", rule: 8 };
   }
 
   // Rule 2

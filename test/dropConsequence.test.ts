@@ -254,6 +254,23 @@ describe("dropConsequence table", () => {
     const c = card({ lane: "in_progress", displayLane: PARK, status: "stopped", artifacts: [D(2, { approved: true })] });
     expectKind(run(c, "in_progress"), "legacy", 8);
   });
+  it("ab2: parked stage card (C9) to a build target names the unsent draft and confirms (AG3)", () => {
+    const c = card({
+      lane: "in_progress",
+      displayLane: PARK,
+      status: "plan_ready",
+      stageLaneId: PLAN,
+      artifacts: [D(1, { approved: true }), P(1, { up: D(1).id })],
+    });
+    for (const target of ["in_progress", BUILD] as const) {
+      const r = expectKind(run(c, target), "build", 8, "Build with spec v1 · plan v1 draft not sent");
+      assert.equal(r.confirm, true);
+      assert.equal(r.approves, null);
+    }
+    // A parked stage card with a worktree, an open PR, or a closed issue stays legacy (C2).
+    expectKind(run({ ...c, hasWorktree: true }, BUILD), "legacy", 8);
+    expectKind(run({ ...c, hasOpenPr: true }, BUILD), "legacy", 8);
+  });
   it("ac: plan column without stage is refused for staged cards", () => {
     const c = card({ displayLane: DESIGN, artifacts: [D(1, { approved: true })] });
     expectKind(run(c, PLAN_NS), "refused", 3, "Use the Plan stage");

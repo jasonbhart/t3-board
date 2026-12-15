@@ -727,6 +727,24 @@ describe("stage columns display", () => {
     }
   });
 
+  it("a parked plan_ready stage card never builds silently past its unviewed plan (AG3)", async () => {
+    const ctx = setup();
+    try {
+      const park = ctx.control.createCustomLane({ label: "Parked" });
+      const build = ctx.control.createCustomLane({ label: "Ship", onDrop: "build" });
+      const issue = await ctx.tracker.createIssue({ title: "P", body: "" });
+      await planReady(ctx, issue.id);
+      await ctx.control.placeCardInCustomLane(issue.id, park.id);
+      const card = (await ctx.control.getCard(issue.id))!;
+      assert.match((card.drops[build.id] as { label?: string } | undefined)?.label ?? "", /plan v1 draft not sent/);
+      await assert.rejects(() => ctx.control.placeCardInCustomLane(issue.id, build.id), { name: "ConfirmRequiredError" });
+      await assert.rejects(() => ctx.control.dispatch(issue.id, "build"), { name: "ConfirmRequiredError" });
+      assert.equal((await ctx.control.getCard(issue.id))!.execution.status, "plan_ready");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
   it("returns an idle-reset card to the queue via placeCardInCustomLane(null)", async () => {
     const ctx = setup();
     try {
