@@ -303,3 +303,72 @@ describe("dropConsequence totality", () => {
     assert.equal(count, 9 * 5 * 3 * LANES.length);
   });
 });
+
+describe("dropConsequence after stage columns are deleted (F4)", () => {
+  const NO_STAGES: readonly BoardLaneView[] = LANES.filter((l) => l.id !== DESIGN && l.id !== PLAN);
+  const DESIGN_ONLY: readonly BoardLaneView[] = LANES.filter((l) => l.id !== PLAN);
+  const PLAN_ONLY: readonly BoardLaneView[] = LANES.filter((l) => l.id !== DESIGN);
+
+  it("names an approved artifact of a deleted column in a build label", () => {
+    const c = card({ artifacts: [D(1, { approved: true })] });
+    const r = expectKind(run(c, "in_progress", NO_STAGES), "build", 8, "Build · spec v1 (column deleted) not sent");
+    assert.deepEqual(r.send.send, []);
+    const b = expectKind(run(c, BUILD, NO_STAGES), "build", 8);
+    assert.equal(b.label, "Build · spec v1 (column deleted) not sent");
+  });
+
+  it("names a deleted Plan column's plan next to the live spec", () => {
+    const d1 = D(1, { approved: true });
+    const c = card({ displayLane: DESIGN, artifacts: [d1, P(1, { approved: true, up: d1.id })] });
+    expectKind(run(c, "in_progress", DESIGN_ONLY), "build", 8, "Build with spec v1 · plan v1 (column deleted) not sent");
+  });
+
+  it("names a deleted Design column's spec when a plan stage launches", () => {
+    const c = card({ artifacts: [D(1, { approved: true })] });
+    expectKind(
+      run(c, PLAN, PLAN_ONLY),
+      "launch_stage",
+      7,
+      "Start planning · spec v1 (column deleted) not sent · agent, no worktree",
+    );
+  });
+
+  it("does not name an unapproved artifact of a deleted column", () => {
+    const c = card({ artifacts: [D(1, { viewed: true })] });
+    expectKind(run(c, "in_progress", NO_STAGES), "build", 8, "Build · creates worktree");
+  });
+
+  it("rule 3 points at a Plan stage only when one exists", () => {
+    const c = card({ artifacts: [D(1, { approved: true })] });
+    expectKind(run(c, PLAN_NS, NO_STAGES), "refused", 3, "Add a Plan stage column");
+    const inDesign = card({ displayLane: DESIGN, artifacts: [D(1, { approved: true })] });
+    expectKind(run(inDesign, PLAN_NS, DESIGN_ONLY), "refused", 3, "Add a Plan stage column");
+    expectKind(run(inDesign, PLAN_NS, LANES), "refused", 3, "Use the Plan stage");
+  });
+
+  it("K2: a board that never had stage columns keeps every drop legacy", () => {
+    const statuses: readonly ExecutionStatus[] = [
+      "idle", "starting", "running", "stopping", "plan_ready", "needs_you", "failed", "stopped", "orphaned",
+    ];
+    for (const status of statuses) {
+      for (const [lane, displayLane] of [
+        ["queue", "queue"],
+        ["in_progress", "in_progress"],
+        ["in_progress", PARK],
+        ["in_review", "in_review"],
+        ["done", "done"],
+      ] as const) {
+        const c = card({ status, lane, displayLane, hasLegacyPlan: true, hasWorktree: lane !== "queue" });
+        for (const target of NO_STAGES) {
+          const r = run(c, target.id, NO_STAGES);
+          if (target.id === displayLane) {
+            assert.equal(r.kind, "reorder");
+            continue;
+          }
+          assert.equal(r.kind, "legacy", `${status}/${displayLane}->${target.id}`);
+          assert.equal((r as { label?: string }).label, undefined, `${status}/${displayLane}->${target.id}`);
+        }
+      }
+    }
+  });
+});

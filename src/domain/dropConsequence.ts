@@ -65,6 +65,33 @@ export type DropConsequence =
 const label = (a: CardArtifact): string => artifactLabel(a.stageKind, a.revision);
 const labels = (xs: readonly CardArtifact[]): string => xs.map(label).join(", ");
 
+/** "Add a Plan stage column" when the board has no Plan stage to point at (F4). */
+export function planStageRefusal(lanes: readonly BoardLaneView[]): string {
+  return stageLaneRefs(lanes).some((r) => r.stageKind === "plan") ? "Use the Plan stage" : "Add a Plan stage column";
+}
+
+/**
+ * The latest approved artifact of each deleted column that `send` does not carry (C3 never walks a
+ * deleted column). Shown as "spec v1 (column deleted) not sent", so it never vanishes silently.
+ */
+function deletedNotSent(
+  all: readonly CardArtifact[],
+  lanes: readonly BoardLaneView[],
+  send: SendPlan,
+  kinds: ReadonlySet<string>,
+): readonly CardArtifact[] {
+  const live = new Set<string>(lanes.map((l) => l.id));
+  const sent = new Set<string>(send.send.map((a) => a.id));
+  const byLane = new Map<string, CardArtifact>();
+  for (const a of all) {
+    if (live.has(a.laneId) || a.approvedAt === null || !kinds.has(a.stageKind)) continue;
+    const cur = byLane.get(a.laneId);
+    if (!cur || a.revision > cur.revision) byLane.set(a.laneId, a);
+  }
+  return [...byLane.values()].filter((a) => !sent.has(a.id));
+}
+const deletedPart = (a: CardArtifact): string => `${label(a)} (column deleted) not sent`;
+
 const BUSY_LABEL: Partial<Record<ExecutionStatus, string>> = {
   starting: "Busy",
   running: "Busy",
@@ -108,7 +135,7 @@ export function dropConsequence(card: DropCard, target: AnyLaneId, lanes: readon
 
   // Rule 3
   if (targetClass === "plan_column" && (hasArtifacts || source !== null)) {
-    return { kind: "refused", rule: 3, label: "Use the Plan stage" };
+    return { kind: "refused", rule: 3, label: planStageRefusal(lanes) };
   }
   if (
     targetClass === "park" ||
@@ -220,12 +247,15 @@ export function dropConsequence(card: DropCard, target: AnyLaneId, lanes: readon
     const send = planSend(left, all);
     const betweenIds = new Set<string>(between(pos(targetRef.id)).map((r) => r.id));
     const omitted = send.notSent.filter((n) => n.why !== "unlinked" && betweenIds.has(n.artifact.laneId));
+    const deleted =
+      targetRef.stageKind === "plan" ? deletedNotSent(all, lanes, send, new Set(["design"])) : [];
     const parts: string[] = [];
     if (send.send.length > 0) parts.push(`uses ${labels(send.send)}`);
-    else if (targetRef.stageKind === "plan" && omitted.length === 0) parts.push("no spec");
+    else if (targetRef.stageKind === "plan" && omitted.length === 0 && deleted.length === 0) parts.push("no spec");
     for (const n of omitted) {
       parts.push(`${label(n.artifact)} ${n.why === "draft" ? "draft not sent" : "stale, not sent"}`);
     }
+    for (const a of deleted) parts.push(deletedPart(a));
     parts.push("agent, no worktree");
     const verb = targetRef.stageKind === "design" ? "designing" : "planning";
     return {
@@ -255,7 +285,9 @@ export function dropConsequence(card: DropCard, target: AnyLaneId, lanes: readon
     else if (n.why === "stale") parts.push(`${label(n.artifact)} stale, not sent`);
     else parts.push(`${label(n.artifact)} not used by ${headLabel}`);
   }
-  if (skips.length === 0 && send.notSent.length === 0) parts.push("creates worktree");
+  const deleted = deletedNotSent(all, lanes, send, new Set(["design", "plan"]));
+  for (const a of deleted) parts.push(deletedPart(a));
+  if (skips.length === 0 && send.notSent.length === 0 && deleted.length === 0) parts.push("creates worktree");
   const omitted = send.notSent.some((n) => n.why !== "unlinked" && betweenIds.has(n.artifact.laneId));
   return {
     kind: "build",
