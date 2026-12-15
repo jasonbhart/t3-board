@@ -332,27 +332,53 @@
         min-height: 0;
       }
       .detail-pane.open { display: flex; }
-      /* Overlay detail pane between 760px and 1360px so Board never collapses into Now on click */
-      @media (max-width: 1360px) and (min-width: 760px) {
+      /* Drawer width (spec §3.4): min(680px, 55vw) at 1000px and up; docked above 1360px, overlaid below so Board never collapses into Now on click */
+      @media (min-width: 1000px) {
+        .detail-pane { width: min(680px, 55vw); }
+      }
+      @media (max-width: 1360px) and (min-width: 1000px) {
         .detail-pane.open {
           position: absolute;
           top: 0;
           right: 0;
           bottom: 0;
-          width: min(420px, 52vw);
           z-index: 20;
           box-shadow: -8px 0 28px rgba(0,0,0,.35);
         }
       }
-      @media (max-width: 759px) {
+      @media (max-width: 999px) {
         .detail-pane.open {
-          position: absolute;
+          position: fixed;
           inset: 0;
           width: 100%;
           border-left: none;
           z-index: 20;
         }
       }
+      .detail-pane.open.drawer-full {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        border-left: none;
+        z-index: 30;
+      }
+      .drawer-head { position: sticky; top: 0; }
+      .drawer-revs { display: flex; gap: 2px; align-items: center; flex-wrap: wrap; font-size: 12px; }
+      .drawer-revs button.rev { padding: 1px 6px; font-size: 12px; background: none; border-color: transparent; color: var(--muted); }
+      .drawer-revs button.rev.current { color: var(--text); border-color: var(--border-hover); font-weight: 600; }
+      .drawer-revs .sep { color: var(--muted); }
+      .drawer-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+      .drawer-meta a, .drawer-meta .link { color: var(--blue); cursor: pointer; background: none; border: none; padding: 0; font-size: 12px; }
+      .drawer-warn { color: var(--amber); font-size: 12px; }
+      .drawer-notice { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--blue); }
+      .drawer-foot {
+        position: sticky; bottom: 0;
+        padding: 10px 15px; border-top: 1px solid var(--border); background: var(--surface);
+        display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+      }
+      .drawer-foot .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+      .drawer-foot textarea, .drawer-body textarea { min-height: 64px; resize: vertical; font-size: 12.5px; }
+      .drawer-foot .hint { font-size: 11px; color: var(--muted); }
       .detail-head {
         padding: 12px 15px;
         border-bottom: 1px solid var(--border);
@@ -1931,10 +1957,499 @@
         }
       }
 
-      /** Task 12 replaces this with the review drawer; until then show the card detail. */
-      function openReviewDrawer(cardId) {
-        openDetail(cardId);
+      /* ---------- Review drawer (spec §3.4): read a spec or plan, approve, revise, start the next stage ---------- */
+      // Null while the pane shows today's card detail.
+      let review = null;
+      const viewedPinged = new Set();
+
+      /** K2: cards with no artifacts outside a stage lane keep today's detail pane. */
+      function wantsReviewDrawer(card) {
+        return Boolean(card && (card.stage || (card.artifactCount > 0 && card.lane === "queue")));
       }
+
+      function artifactName(a) {
+        return `${a.stageKind === "design" ? "Spec" : "Plan"} v${a.revision}`;
+      }
+
+      function highestRevision(list) {
+        return list.reduce((best, a) => (!best || a.revision > best.revision ? a : best), null);
+      }
+
+      /** Mirrors the server's staleMessage: "built on spec v2; spec is now v3". */
+      function staleText(a, all) {
+        const up = all.find((x) => x.id === a.upstreamArtifactId);
+        if (!up) return "the revision it was built on is gone";
+        const sameLane = all.filter((x) => x.laneId === up.laneId);
+        const approved = sameLane.filter((x) => x.approvedAt !== null);
+        const current = highestRevision(approved.length ? approved : sameLane);
+        const noun = up.stageKind === "design" ? "spec" : "plan";
+        return `built on ${noun} v${up.revision}; ${noun} is now v${current.revision}`;
+      }
+
+      /** Next lane right of a stage: the next stage column or In Progress; non-stage custom columns are skipped. */
+      function defaultLaunchNext(laneId) {
+        const lanes = state.lanes || [];
+        const idx = lanes.findIndex((l) => l.id === laneId);
+        if (idx < 0) return "in_progress";
+        for (const l of lanes.slice(idx + 1)) {
+          if (l.stageKind) return l.id;
+          if (l.id === "in_progress") return "in_progress";
+        }
+        return "in_progress";
+      }
+
+      function approveStartLabel(target) {
+        const lane = findLaneDef(target);
+        if (lane?.stageKind) return `Approve & start ${lane.label}`;
+        if (target === "in_progress") return "Approve & build";
+        return `Approve & move to ${lane?.label ?? target}`;
+      }
+
+      function reviewCard() {
+        return review ? state.cards.find((c) => c.id === review.cardId) || null : null;
+      }
+
+      function reviewShown() {
+        return review?.artifacts?.find((a) => a.id === review.shownId) || null;
+      }
+
+      /** The stage lane the drawer is about: the shown artifact's, else the card's stage column. */
+      function reviewFocusLane(card) {
+        return reviewShown()?.laneId ?? card?.stage?.laneId ?? null;
+      }
+
+      function reviewTarget(card) {
+        const lane = reviewFocusLane(card);
+        if (review.launchNext && lane === review.initialLaneId) return review.launchNext;
+        return defaultLaunchNext(lane);
+      }
+
+      function openReviewDrawer(cardId, opts = {}) {
+        cancelViewTimer();
+        const pane = document.getElementById("detailPane");
+        review = {
+          cardId,
+          artifacts: null,
+          knownIds: new Set(),
+          shownId: null,
+          wantedId: opts.artifactId || null,
+          pendingId: null,
+          launchNext: opts.launchNext || null,
+          initialLaneId: null,
+          offerStart: Boolean(opts.offerStart),
+          fetchSeq: 0,
+          timer: null,
+          timerFor: null,
+          full: false,
+          busy: false,
+        };
+        selectedCardId = cardId;
+        localStorage.setItem("t3b.selected", cardId);
+        pane.classList.add("open");
+        lastDetailSignature = JSON.stringify(state.cards.find((c) => c.id === cardId) ?? null);
+        renderMain();
+        renderReviewDrawer(true);
+        void refreshReviewArtifacts(true);
+      }
+
+      /** Always fetch: the drawer can open right after a board reload that was not awaited. */
+      async function refreshReviewArtifacts(initial = false) {
+        const r = review;
+        if (!r) return;
+        const seq = ++r.fetchSeq;
+        let list;
+        try {
+          list = (await api(`/api/cards/${encodeURIComponent(r.cardId)}/artifacts`)).artifacts || [];
+        } catch {
+          return;
+        }
+        if (review !== r || seq !== r.fetchSeq) return;
+        const card = reviewCard();
+        const prevIds = r.knownIds;
+        r.artifacts = list;
+        r.knownIds = new Set(list.map((a) => a.id));
+        const live = list.filter((a) => a.laneLabel !== null);
+        if (initial) {
+          // Opening the drawer is the user opening a revision: show it (or the latest of the focus stage).
+          let shown = r.wantedId ? list.find((a) => a.id === r.wantedId) : null;
+          if (!shown) {
+            const lane =
+              card?.stage?.laneId ??
+              [...live].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0]?.laneId ??
+              null;
+            shown = highestRevision(live.filter((a) => a.laneId === lane));
+          }
+          r.shownId = shown?.id ?? null;
+          r.initialLaneId = shown?.laneId ?? card?.stage?.laneId ?? null;
+        } else {
+          if (r.shownId && !r.knownIds.has(r.shownId)) r.shownId = null;
+          // An automatic refresh never switches the revision on screen: a new one only raises a notice.
+          const shown = reviewShown();
+          const lane = shown?.laneId ?? card?.stage?.laneId ?? null;
+          const newest = highestRevision(live.filter((a) => a.laneId === lane && !prevIds.has(a.id)));
+          if (newest && (!shown || newest.revision > shown.revision)) r.pendingId = newest.id;
+        }
+        renderReviewDrawer();
+      }
+
+      function cancelViewTimer() {
+        if (review?.timer) clearTimeout(review.timer);
+        if (review) {
+          review.timer = null;
+          review.timerFor = null;
+        }
+      }
+
+      /** Viewed ping (spec §3.4): 2 s of the opened revision on screen, drawer open, tab visible; once per revision. */
+      function scheduleViewTimer() {
+        const r = review;
+        if (!r) return;
+        const a = reviewShown();
+        const open = document.getElementById("detailPane").classList.contains("open");
+        const eligible =
+          a && a.viewedAt === null && !viewedPinged.has(a.id) && open && document.visibilityState === "visible";
+        if (!eligible) return cancelViewTimer();
+        if (r.timer && r.timerFor === a.id) return;
+        cancelViewTimer();
+        r.timerFor = a.id;
+        r.timer = setTimeout(() => {
+          r.timer = null;
+          r.timerFor = null;
+          if (review !== r || r.shownId !== a.id || document.visibilityState !== "visible") return;
+          viewedPinged.add(a.id);
+          api(`/api/artifacts/${encodeURIComponent(a.id)}/viewed`, { method: "POST" })
+            .then(() => {
+              scheduleLoadBoard(true);
+              void refreshReviewArtifacts();
+            })
+            .catch(() => viewedPinged.delete(a.id));
+        }, 2000);
+      }
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") scheduleViewTimer();
+        else cancelViewTimer();
+      });
+
+      function showRevision(id) {
+        if (!review || !review.artifacts?.some((a) => a.id === id)) return;
+        const picked = review.artifacts.find((a) => a.id === id);
+        const pending = review.artifacts.find((a) => a.id === review.pendingId);
+        if (pending && (pending.laneId !== picked.laneId || picked.revision >= pending.revision)) review.pendingId = null;
+        cancelViewTimer();
+        review.shownId = id;
+        renderReviewDrawer(false, true);
+      }
+
+      function renderReviewDrawer(reset = false, scrollTop = false) {
+        const r = review;
+        if (!r) return;
+        const card = reviewCard();
+        if (!card) return closeDetail();
+        const pane = document.getElementById("detailPane");
+        const prevBody = pane.querySelector(".detail-body");
+        const savedScroll = reset || scrollTop ? 0 : (prevBody ? prevBody.scrollTop : 0);
+        const prevRevise = reset ? "" : (pane.querySelector("#reviseInput")?.value ?? "");
+        const prevReply = reset ? "" : (pane.querySelector("#drawerReplyInput")?.value ?? "");
+        const prevIssueOpen = !reset && Boolean(pane.querySelector("#drawerIssue")?.open);
+        const prevEarlierOpen = !reset && Boolean(pane.querySelector("#drawerEarlier")?.open);
+        const active = document.activeElement;
+        const focusId = !reset && active && pane.contains(active) && active.id ? active.id : null;
+        const sel = focusId && "selectionStart" in active ? [active.selectionStart, active.selectionEnd] : null;
+
+        const ex = card.execution;
+        const all = r.artifacts || [];
+        const shown = reviewShown();
+        const lane = reviewFocusLane(card);
+        const laneDef = findLaneDef(lane);
+        const laneName = shown?.laneLabel ?? laneDef?.label ?? "";
+        const revs = all.filter((a) => a.laneLabel !== null && a.laneId === lane).sort((a, b) => a.revision - b.revision);
+        const latestInLane = highestRevision(revs);
+        const earlier = all.filter((a) => a.laneLabel === null);
+        const upstream = shown?.upstreamArtifactId ? all.find((a) => a.id === shown.upstreamArtifactId) : null;
+        const pending = all.find((a) => a.id === r.pendingId) || null;
+        const threadUrl = [shown?.threadUrl, ex.activeThreadUrl].find((u) => typeof u === "string" && /^https?:\/\//i.test(u));
+        const busy = ex.status === "starting" || ex.status === "running" || ex.status === "stopping" || ex.status === "orphaned";
+        const needsYou = ex.status === "needs_you";
+        const canAct = card.lane !== "done" && Boolean(card.stage || card.lane === "queue");
+        const isLatest = Boolean(shown && latestInLane && shown.id === latestInLane.id);
+        const stageNoun = (laneDef?.stageKind ?? shown?.stageKind) === "design" ? "spec" : "plan";
+        const target = reviewTarget(card);
+        const id = escapeHtml(card.id);
+        const notInQueue = cardDisplayLane(card) !== "queue";
+        const returnBtn = notInQueue ? `<button class="sm" data-action="dismiss" data-id="${id}">Return to Queue</button>` : "";
+
+        const revSel = revs
+          .map((a) => `<button class="sm rev${a.id === r.shownId ? " current" : ""}" data-rev-id="${escapeHtml(a.id)}" title="${escapeHtml(artifactName(a))}">v${a.revision}</button>`)
+          .join(`<span class="sep">·</span>`);
+        const shownChip = !shown
+          ? ""
+          : shown.stale
+            ? `<span class="chip amber">⚠ stale</span>`
+            : shown.approvedAt
+              ? `<span class="chip green">✓ approved</span>`
+              : shown.viewedAt
+                ? `<span class="chip">viewed</span>`
+                : `<span class="chip amber">ready</span>`;
+
+        let bodyMain;
+        if (r.artifacts === null) {
+          bodyMain = `<div style="color:var(--muted);font-size:12px">Loading…</div>`;
+        } else if (shown) {
+          bodyMain = `
+            <div class="md" id="drawerArtifact">${renderMarkdown(shown.markdown || "_Empty._")}</div>
+            ${shown.feedback ? `<div class="kv">Revised after: ${escapeHtml(shown.feedback)}</div>` : ""}`;
+        } else if (busy) {
+          bodyMain = `<div style="color:var(--muted);font-size:12px">${stageNoun === "spec" ? "Designing…" : "Planning…"} The ${stageNoun} appears here when the agent reports it.</div>`;
+        } else {
+          bodyMain = `<div style="color:var(--muted);font-size:12px">No ${stageNoun} yet.</div>`;
+        }
+
+        const agentAsks = needsYou
+          ? `
+            <div>
+              <div class="section-label">Agent asks</div>
+              <div class="md">${renderMarkdown(ex.summary || "_The agent is waiting for your answer._")}</div>
+              ${ex.activeThreadId ? `<textarea id="drawerReplyInput" rows="3" placeholder="Answer the agent… (Cmd/Ctrl+Enter sends)" style="margin-top:8px">${escapeHtml(prevReply)}</textarea>` : ""}
+            </div>`
+          : "";
+
+        let foot = "";
+        if (!canAct) {
+          foot = "";
+        } else if (busy) {
+          foot = `<div class="row">${primaryActionHtml(card, true)}</div>`;
+        } else if (needsYou) {
+          foot = `<div class="row">
+            ${ex.activeThreadId ? `<button class="sm primary" id="drawerReplyBtn">Send reply</button>` : ""}
+            ${primaryActionHtml(card, true)}
+            ${returnBtn}
+          </div>`;
+        } else if (shown) {
+          const approveDisabled = shown.stale || !isLatest || r.busy ? "disabled" : "";
+          const reason = shown.stale
+            ? `<span class="drawer-warn">Revise first</span>`
+            : !isLatest
+              ? `<span class="hint">Older revision: approve v${latestInLane.revision}</span>`
+              : "";
+          foot = `
+            <div class="row">
+              <button class="sm primary" id="drawerApproveStartBtn" ${approveDisabled} title="Cmd/Ctrl+Enter">${escapeHtml(approveStartLabel(target))}</button>
+              <button class="sm" id="drawerApproveOnlyBtn" ${approveDisabled} title="Shift+Enter">Approve only</button>
+              <button class="sm" id="drawerReviseBtn" title="r">Revise</button>
+              ${returnBtn}
+              ${reason}
+            </div>
+            <textarea id="reviseInput" rows="2" placeholder="What should change in this ${stageNoun}? (Cmd/Ctrl+Enter sends the revision)">${escapeHtml(prevRevise)}</textarea>
+            <div class="row"><button class="sm" id="drawerSendReviseBtn">Send revision</button><span class="hint">Cmd/Ctrl+Enter approve &amp; start · Shift+Enter approve only · r revise · f full width · Esc close</span></div>`;
+        } else if (card.stage) {
+          const stageLane = findLaneDef(card.stage.laneId);
+          foot = `<div class="row">
+            <button class="sm${r.offerStart ? " primary" : ""}" id="drawerStartBtn" title="Cmd/Ctrl+Enter">Start ${escapeHtml(stageLane?.label ?? "stage")}</button>
+            ${returnBtn}
+          </div>`;
+        } else {
+          foot = returnBtn ? `<div class="row">${returnBtn}</div>` : "";
+        }
+
+        pane.innerHTML = `
+          <div class="detail-head drawer-head">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <span style="color:var(--muted);font-size:12px">${escapeHtml(card.key)}${card.url ? ` · <a href="${escapeHtml(card.url)}" target="_blank" rel="noreferrer" style="color:var(--blue)">Tracker ↗</a>` : ""}${laneName ? ` · ${escapeHtml(laneName)}` : ""}</span>
+              <div style="display:flex;align-items:center;gap:6px">
+                <button id="drawerFullBtn" class="sm" title="Toggle full width (f)">${r.full ? "⤡" : "⤢"}</button>
+                <button id="closeDetailBtn" class="sm">Close</button>
+              </div>
+            </div>
+            <div style="font-weight:600;font-size:15px;line-height:1.35">${escapeHtml(card.title)}</div>
+            ${revs.length ? `<div class="drawer-revs">${revSel}<span style="margin-left:6px">${shownChip}</span></div>` : ""}
+            ${upstream || threadUrl ? `<div class="drawer-meta">
+              ${upstream ? `<button class="link" data-rev-id="${escapeHtml(upstream.id)}">from ${escapeHtml(upstream.stageKind === "design" ? "spec" : "plan")} v${upstream.revision}</button>` : ""}
+              ${threadUrl ? `<a href="${escapeHtml(threadUrl)}" target="_blank" rel="noreferrer" title="Open the agent thread in T3 Code">T3 thread ↗</a>` : ""}
+            </div>` : ""}
+            ${shown?.stale ? `<div class="drawer-warn">⚠ ${escapeHtml(staleText(shown, all))}</div>` : ""}
+            ${pending ? `<div class="drawer-notice">v${pending.revision} arrived · <button class="sm" id="drawerShowPendingBtn">Show</button></div>` : ""}
+          </div>
+          <div class="detail-body drawer-body">
+            ${agentAsks}
+            ${bodyMain}
+            <details id="drawerIssue" ${prevIssueOpen ? "open" : ""}>
+              <summary>Issue and latest update</summary>
+              ${ex.summary && !needsYou ? `<div class="section-label" style="margin-top:8px">Latest update</div><div class="md">${renderMarkdown(ex.summary)}</div>` : ""}
+              <div class="section-label" style="margin-top:8px">Description</div>
+              <div class="md">${renderMarkdown(card.body || "_No description._")}</div>
+            </details>
+            ${earlier.length ? `
+              <details id="drawerEarlier" ${prevEarlierOpen ? "open" : ""}>
+                <summary>Earlier stages (${earlier.length})</summary>
+                ${earlier.map((a) => `<div class="section-label" style="margin-top:8px">${escapeHtml(artifactName(a))}${a.approvedAt ? " · approved" : ""}</div><div class="md">${renderMarkdown(a.markdown || "")}</div>`).join("")}
+              </details>` : ""}
+          </div>
+          ${foot ? `<div class="drawer-foot">${foot}</div>` : ""}
+        `;
+        pane.classList.toggle("drawer-full", r.full);
+        pane.querySelector(".detail-body").scrollTop = savedScroll;
+        if (focusId) {
+          const el = pane.querySelector(`#${CSS.escape(focusId)}`);
+          if (el) {
+            el.focus();
+            if (sel && "setSelectionRange" in el) el.setSelectionRange(sel[0], sel[1]);
+          }
+        }
+        pane.querySelector("#closeDetailBtn").onclick = closeDetail;
+        pane.querySelector("#drawerFullBtn").onclick = toggleDrawerFull;
+        for (const b of pane.querySelectorAll("[data-rev-id]")) b.onclick = () => showRevision(b.dataset.revId);
+        const bind = (sel, fn) => {
+          const el = pane.querySelector(sel);
+          if (el) el.onclick = fn;
+        };
+        bind("#drawerShowPendingBtn", () => showRevision(r.pendingId));
+        bind("#drawerApproveStartBtn", () => void reviewApprove(true));
+        bind("#drawerApproveOnlyBtn", () => void reviewApprove(false));
+        bind("#drawerReviseBtn", () => pane.querySelector("#reviseInput")?.focus());
+        bind("#drawerSendReviseBtn", () => void reviewRevise());
+        bind("#drawerStartBtn", () => void reviewStartStage());
+        bind("#drawerReplyBtn", () => void reviewReply());
+        bindActionButtons(pane);
+        if (reset && r.offerStart) pane.querySelector("#drawerStartBtn")?.focus();
+        scheduleViewTimer();
+      }
+
+      function toggleDrawerFull() {
+        if (!review) return;
+        review.full = !review.full;
+        document.getElementById("detailPane").classList.toggle("drawer-full", review.full);
+        const b = document.getElementById("drawerFullBtn");
+        if (b) b.textContent = review.full ? "⤡" : "⤢";
+      }
+
+      async function reviewRun(fn) {
+        const r = review;
+        if (!r || r.busy) return;
+        r.busy = true;
+        for (const b of document.querySelectorAll(".drawer-foot button")) b.disabled = true;
+        try {
+          await fn(r);
+        } catch {
+          // api() already toasted
+        } finally {
+          r.busy = false;
+          scheduleLoadBoard(true);
+          if (review === r) void refreshReviewArtifacts();
+        }
+      }
+
+      function reviewApprove(withLaunch) {
+        const a = reviewShown();
+        const card = reviewCard();
+        if (!a || !card || a.stale) return;
+        const launchNext = withLaunch ? reviewTarget(card) : null;
+        return reviewRun(async (r) => {
+          await api(`/api/artifacts/${encodeURIComponent(a.id)}/approve`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ expectedRevision: a.revision, launchNext }),
+          });
+          if (withLaunch && review === r) closeDetail();
+        });
+      }
+
+      function reviewRevise() {
+        const a = reviewShown();
+        const input = document.getElementById("reviseInput");
+        if (!a || !input) return;
+        const feedback = input.value.trim();
+        if (!feedback) {
+          showToast("Say what should change first.", true);
+          input.focus();
+          return;
+        }
+        return reviewRun(async () => {
+          await api(`/api/artifacts/${encodeURIComponent(a.id)}/revise`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ expectedRevision: a.revision, feedback }),
+          });
+          const el = document.getElementById("reviseInput");
+          if (el) el.value = "";
+        });
+      }
+
+      function reviewStartStage() {
+        const card = reviewCard();
+        if (!card?.stage) return;
+        maybeAskNotificationPermission();
+        return reviewRun(async (r) => {
+          await api(`/api/cards/${encodeURIComponent(card.id)}/dispatch`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode: "plan", stageLaneId: card.stage.laneId }),
+          });
+          r.offerStart = false;
+        });
+      }
+
+      function reviewReply() {
+        const card = reviewCard();
+        const input = document.getElementById("drawerReplyInput");
+        if (!card || !input) return;
+        const message = input.value.trim();
+        if (!message) {
+          showToast("Enter a reply message first.", true);
+          input.focus();
+          return;
+        }
+        return reviewRun(async () => {
+          await api(`/api/cards/${encodeURIComponent(card.id)}/reply`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message }),
+          });
+          const el = document.getElementById("drawerReplyInput");
+          if (el) el.value = "";
+        });
+      }
+
+      // Drawer keys (spec §6). Capture phase so they win over the board's global keys, but only while the drawer is open.
+      document.addEventListener(
+        "keydown",
+        (e) => {
+          if (!review) return;
+          const pane = document.getElementById("detailPane");
+          if (!pane.classList.contains("open")) return;
+          if ([confirmModalWrap, laneModalWrap, instructionsModalWrap, addProjectModalWrap, modalWrap].some((w) => w.classList.contains("open"))) return;
+          const active = document.activeElement;
+          const typing = Boolean(active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT" || active.isContentEditable));
+          if (typing && !pane.contains(active)) return;
+          const mod = e.ctrlKey || e.metaKey;
+          let handled = true;
+          if (e.key === "Enter" && mod) {
+            if (active?.id === "reviseInput") void reviewRevise();
+            else if (active?.id === "drawerReplyInput") void reviewReply();
+            else if (typing) handled = false;
+            else if (reviewShown()) {
+              if (!document.getElementById("drawerApproveStartBtn")?.disabled) void reviewApprove(true);
+            } else if (document.getElementById("drawerStartBtn")) void reviewStartStage();
+            else handled = false;
+          } else if (typing || mod || e.altKey) {
+            handled = false;
+          } else if (e.key === "Enter" && e.shiftKey) {
+            if (!document.getElementById("drawerApproveOnlyBtn")?.disabled && reviewShown()) void reviewApprove(false);
+          } else if (e.key === "r") {
+            const box = document.getElementById("drawerReplyInput") || document.getElementById("reviseInput");
+            if (box) box.focus();
+            else handled = false;
+          } else if (e.key === "f") {
+            toggleDrawerFull();
+          } else {
+            handled = false;
+          }
+          if (handled) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
+        },
+        true,
+      );
 
       const STAGE_HINT_KEY = "t3b.stageHintDismissed";
       function updateStageHint() {
@@ -1949,6 +2464,10 @@
       };
 
       function openDetail(cardId) {
+        if (wantsReviewDrawer(state.cards.find((c) => c.id === cardId))) return openReviewDrawer(cardId);
+        cancelViewTimer();
+        review = null;
+        document.getElementById("detailPane").classList.remove("drawer-full");
         const switchingCards = selectedCardId !== cardId;
         selectedCardId = cardId;
         localStorage.setItem("t3b.selected", cardId);
@@ -1959,6 +2478,9 @@
       }
 
       function closeDetail() {
+        cancelViewTimer();
+        review = null;
+        document.getElementById("detailPane").classList.remove("drawer-full");
         selectedCardId = null;
         localStorage.removeItem("t3b.selected");
         lastDetailSignature = "";
@@ -1969,11 +2491,21 @@
       function renderDetail(cardId, resetInput = false) {
         const card = state.cards.find((c) => c.id === cardId);
         if (!card) return closeDetail();
+        if (review && review.cardId !== cardId) {
+          cancelViewTimer();
+          review = null;
+        }
+        if (!review && wantsReviewDrawer(card)) return openReviewDrawer(cardId);
 
         // Full card signature ensures unblocked dependencies & PR changes always re-render
         const sig = JSON.stringify(card);
         if (sig === lastDetailSignature) return;
         lastDetailSignature = sig;
+        if (review) {
+          renderReviewDrawer();
+          void refreshReviewArtifacts();
+          return;
+        }
 
         const pane = document.getElementById("detailPane");
         const prevBody = pane.querySelector(".detail-body");
@@ -1990,7 +2522,7 @@
           ex.status === "running" ||
           ex.status === "stopping" ||
           ex.status === "orphaned";
-        const showRevisePlan = ex.status === "plan_ready";
+        const showRevisePlan = ex.status === "plan_ready" && !(card.artifactCount > 0);
         const showDismiss =
           ex.status === "stopped" ||
           ex.status === "failed" ||
@@ -2023,6 +2555,7 @@
               ${primaryActionHtml(card, true)}
               ${showNewRun ? `<button class="sm" data-action="dispatch" data-mode="${ex.mode || "build"}" ${newRunPrAttrs} data-id="${escapeHtml(card.id)}">New Run</button>` : ""}
               ${showRevisePlan ? `<button class="sm" data-action="dispatch" data-mode="plan" data-id="${escapeHtml(card.id)}">Revise Plan</button>` : ""}
+              ${card.artifactCount > 0 && ex.status !== "plan_ready" ? `<button class="sm" data-action="review" data-id="${escapeHtml(card.id)}">Specs &amp; plans (${card.artifactCount})</button>` : ""}
               ${canOverrideDeps && !isBusyOrOrphaned && card.lane !== "done" ? `<button class="sm warn" data-action="dispatch" data-mode="build" data-force="1" data-confirm="Confirm override?" data-id="${escapeHtml(card.id)}">Build anyway</button>` : ""}
               ${showDismiss && ex.status !== "stopped" ? `<button class="sm" data-action="dismiss" data-id="${escapeHtml(card.id)}">Return to Queue</button>` : ""}
               ${ex.worktreePath && !isBusyOrOrphaned && (ex.status === "stopped" || ex.status === "failed" || card.lane === "done") ? `<button class="sm danger" data-action="discard-worktree" data-confirm="Confirm delete?" data-id="${escapeHtml(card.id)}">Discard worktree</button>` : ""}
