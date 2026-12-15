@@ -1,6 +1,10 @@
 # T3 Board
 
-Zero-fork multi-project Kanban & agent Mission Control for **[T3 Code](https://t3.codes)** ([GitHub](https://github.com/pingdotgg/t3code)), backed read-first by **GitHub Issues & Pull Requests** with local-only SQLite execution state (`node:sqlite`, zero runtime npm dependencies).
+T3 Board puts GitHub issues, [T3 Code](https://t3.codes) agents, and pull requests on one board. Start work from an issue, answer an agent’s question, and see which pull requests need a fix. It runs alongside [stock T3 Code](https://github.com/pingdotgg/t3code) and keeps execution state in local SQLite (`node:sqlite`, zero runtime npm dependencies).
+
+![Trailhead Maps board with a blocked issue in Queue, an agent waiting for a reply, two running builds, a failing PR in review, and a merged PR in Done.](docs/images/board.png)
+
+In this fictional project, **Show download size** is blocked by the offline map feature. Issue #141 is still in Queue because the linked PR #153 in Done added caching but left the elevation profiles unfinished. [Switch to Now](#adaptive-views) to see who’s waiting for you.
 
 ## Why T3 Board?
 - **Zero fork required:** Runs alongside stock **T3 Code** (`v0.1.16+`) using its official Project Scripts, in-app Browser surface, OAuth + WebSocket orchestration protocol v2, and Streamable HTTP MCP.
@@ -92,9 +96,16 @@ T3 Board is deliberately opinionated so it works cleanly on GitHub without custo
 
 ## Using the Board
 
-### Adaptive Views (`Auto | Now | Board`)
+### Adaptive Views
+
+**Auto** switches between these views as the panel width changes.
+
 - **Now** (automatic below `940px`, ideal for T3 Code's narrow split panel): Attention-first vertical list grouped by **Needs You → Running → In Review → Queue → collapsed Done**.
 - **Board** (automatic at `≥ 940px`): 4 derived-state lanes (**Queue**, **In Progress**, **In Review**, **Done**) with a detail drawer (full screen below 1000px, overlay until the lanes fit beside it, then split) that preserves scroll position and Markdown formatting, a configurable **Done** filter (`Today` default, `PRs today`, `7 days`, `30 days`, `All`), and optional **per-project custom columns** (`+ Column`) plus **custom transition instructions** (`⋯` on **In Progress** or any custom column).
+
+**What needs a decision?** After the team adds a [Plan column](#plan-and-design-stages-optional), **Now** shows that the offline map plan is ready for review, another agent needs an answer about map radius, and a pull request failed CI. Two builds are still running below them.
+
+![Now groups Review, Reply, and Fix PR under Needs You, above two running builds.](docs/images/now.png)
 
 ### Agent Workflow
 | Action | What It Does |
@@ -133,10 +144,14 @@ The default board is unchanged. If you want a review step before building, add s
 **Dropping a card:** Drop a card on a stage column to start that stage. The drag label states the consequence first (for example `Start planning · uses spec v2 · agent, no worktree`). Stages are optional, so you can skip one or go straight to In Progress. Skipping an existing draft asks you to confirm. Moving backward, or back to **Queue**, never launches anything and keeps every artifact. Deleting a stage column does not carry its approved artifacts into Build: they stay readable in the drawer under "Earlier stages", and the drag label names them, for example `spec v1 (column deleted) not sent`. The card stays in its stage column while the agent works and while its spec or plan waits for you.
 
 **Review, Approve, Revise:** Open the card to read the spec or plan in the widened detail drawer. Approval is tied to the exact revision you viewed: approving records the view, and a revision that changed since you opened it is refused.
-- **Approve & start** (`Cmd/Ctrl+Enter`) approves it and launches the next stage or Build, with the approved artifacts in the prompt.
+- **Approve & start** (`Cmd/Ctrl+Enter`) approves the revision and launches the next stage with the approved artifacts. When Build is next, the button reads **Approve & build**.
 - **Approve only** (`Shift+Enter`) approves without launching.
-- **Revise:** `r` focuses the feedback box, and the **Revise** button sends your feedback to the agent, which produces a new revision for you to review.
+- **Revise:** `r` focuses the feedback box, and **Send revision** sends your feedback to the agent, which produces a new revision for you to review.
 - `f` toggles full width, `Esc` closes. On the board, `m` on a focused card opens a **Move to…** menu with the same labels and confirms as dragging.
+
+**Review a plan before building.** The second revision covers interrupted downloads. What happens to the old map while a new one downloads? Send that requirement back with **Send revision**, or choose **Approve & build** when the plan is ready.
+
+![Plan v2 for offline trail maps, with verification steps and a draft request to keep the previous map available until the download finishes.](docs/images/plan-review.png)
 
 **Save artifacts to the repo (off by default):** In a stage column's `⋯` settings, set an **artifact path** such as `docs/specs/{date}-{issue}-{slug}.md`. `{date}`, `{issue}` and `{slug}` (from the issue title) are filled in, and the approved file is written and committed as the **first commit of the Build worktree**. Absolute paths, paths outside the worktree, symlink escapes and anything inside `.git` are refused. Nothing is written to GitHub.
 
