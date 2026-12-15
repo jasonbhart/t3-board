@@ -43,6 +43,8 @@ export interface ClaimedStep {
   readonly stepId: string;
   readonly stepToken: string;
   readonly attempt: number;
+  /** The approval this claim wrote (absent when the artifact was already approved), for `revertClaimApproval`. */
+  readonly approved?: { readonly artifactId: string; readonly approvedAt: string };
 }
 
 export interface VerifiedStepToken {
@@ -1039,8 +1041,16 @@ export class RuntimeStore {
         );
       }
 
+      let approved: ClaimedStep["approved"];
       if (input.approveArtifactId !== undefined) {
+        const approvedAtOf = (id: string) =>
+          (this.db.prepare(`SELECT approved_at FROM card_artifacts WHERE id = ?`).get(id) as
+            | { approved_at: string | null }
+            | undefined)?.approved_at ?? null;
+        const prior = approvedAtOf(input.approveArtifactId);
         this.setArtifactApprovedTx(input.approveArtifactId, input.approveExpectedRevision ?? -1);
+        const written = approvedAtOf(input.approveArtifactId);
+        if (prior === null && written !== null) approved = { artifactId: input.approveArtifactId, approvedAt: written };
       }
 
       let stageKind: string | null = null;
@@ -1134,7 +1144,7 @@ export class RuntimeStore {
       }
       this.appendEventInTx(input.cardId, "dispatched", `Dispatched ${input.mode} (attempt #${nextAttempt})`);
       this.db.exec("COMMIT");
-      return { stepId, stepToken, attempt: nextAttempt };
+      return approved ? { stepId, stepToken, attempt: nextAttempt, approved } : { stepId, stepToken, attempt: nextAttempt };
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
@@ -1468,6 +1478,17 @@ export class RuntimeStore {
       this.db.exec("ROLLBACK");
       throw err;
     }
+  }
+
+  /**
+   * Take back the approval a claim wrote, once its launch failed before any thread received it (C10).
+   * Only that exact approval is cleared; the view it recorded stays. Returns whether it was cleared.
+   */
+  revertClaimApproval(approved: NonNullable<ClaimedStep["approved"]>): boolean {
+    const res = this.db
+      .prepare(`UPDATE card_artifacts SET approved_at = NULL WHERE id = ? AND approved_at = ?`)
+      .run(approved.artifactId, approved.approvedAt);
+    return Number(res.changes) > 0;
   }
 
   /** Returns false when the step is no longer `starting` (a Stop got there first): nothing was changed. */

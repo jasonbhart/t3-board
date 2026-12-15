@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 import { MissionControl } from "../src/runtime/MissionControl.ts";
 import { RuntimeStore } from "../src/runtime/RuntimeStore.ts";
 import { GitWorktreeProvisioner, MockWorktreeProvisioner } from "../src/runtime/WorktreeManager.ts";
-import { MockT3Bridge } from "../src/t3/T3Bridge.ts";
+import { MockT3Bridge, T3LaunchTimeoutError } from "../src/t3/T3Bridge.ts";
 import { MemoryTrackerAdapter } from "../src/tracker/MemoryTrackerAdapter.ts";
 
 describe("MissionControl v1 hardened lifecycle & invariants", () => {
@@ -1004,6 +1004,64 @@ describe("stage prompts and artifact chaining", () => {
       const plan = (await ctx.control.listCardArtifacts(issue.id)).find((a) => a.laneId === ctx.plan!.id)!;
       await ctx.control.approveArtifact(issue.id, plan.id, plan.revision);
       assert.equal(ctx.runtime.getExecution(issue.id).status, "idle");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("a failed launch takes back the approval its claim wrote (AG13, C10)", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "F", body: "" });
+      const first = await ctx.control.dispatch(issue.id, "plan", { stageLaneId: ctx.design!.id });
+      await ctx.control.reportStatusFromAgent({
+        stepToken: first.stepToken,
+        status: "plan_ready",
+        summary: "spec",
+        idempotencyKey: "f1",
+        planMarkdown: "SPEC",
+      });
+      const [spec] = await ctx.control.listCardArtifacts(issue.id);
+      ctx.control.markArtifactViewed(spec!.id);
+
+      // Design → Plan approves the viewed spec in the claim; the thread launch then fails.
+      ctx.bridge.failNextLaunchWith = "boom";
+      await assert.rejects(() => ctx.control.moveCard(issue.id, ctx.plan!.id, { confirmed: true }), /boom/);
+      assert.equal(ctx.runtime.getArtifact(spec!.id)!.approvedAt, null, "no approval left behind");
+      assert.ok(ctx.runtime.getArtifact(spec!.id)!.viewedAt, "the view stays");
+
+      // Drawer Approve & build: a failed build launch takes its approval back too.
+      ctx.runtime.resetAfterMove(issue.id);
+      ctx.bridge.failNextLaunchWith = "boom";
+      await assert.rejects(
+        () => ctx.control.approveArtifact(issue.id, spec!.id, spec!.revision, { launchNext: "in_progress" }),
+        /boom/,
+      );
+      assert.equal(ctx.runtime.getArtifact(spec!.id)!.approvedAt, null);
+
+      // An approval that existed before the claim is never taken back.
+      ctx.runtime.resetAfterMove(issue.id);
+      ctx.runtime.setArtifactApproved(spec!.id, spec!.revision);
+      const before = ctx.runtime.getArtifact(spec!.id)!.approvedAt;
+      ctx.bridge.failNextLaunchWith = "boom";
+      await assert.rejects(() => ctx.control.moveCard(issue.id, "in_progress", { confirmed: true }), /boom/);
+      assert.equal(ctx.runtime.getArtifact(spec!.id)!.approvedAt, before);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("a launch whose outcome is unknown keeps its approval: the thread may be running on it (AG13)", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "T", body: "" });
+      const spec = addArtifact(ctx, issue.id, ctx.design!, "SPEC");
+      ctx.runtime.setCardPlacement(ctx.tracker.scope, issue.id, ctx.design!.id);
+      ctx.control.markArtifactViewed(spec.id);
+      ctx.bridge.failNextLaunchWithError = new T3LaunchTimeoutError("timed out");
+      await assert.rejects(() => ctx.control.moveCard(issue.id, ctx.plan!.id, { confirmed: true }));
+      assert.equal(ctx.runtime.getExecution(issue.id).status, "orphaned");
+      assert.ok(ctx.runtime.getArtifact(spec.id)!.approvedAt);
     } finally {
       ctx.runtime.close();
     }

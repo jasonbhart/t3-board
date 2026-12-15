@@ -1194,6 +1194,16 @@ export class MissionControl {
       }
       // If Stop arrived mid-launch it left the step in `stopping`; settle it now that launch is over.
       this.runtime.finishStop(issue.id, claimed.stepId, "stopped", "Stopped during launch.");
+      // C10: a failed launch leaves no approval behind. Not when a thread may still run on it
+      // (an unknown outcome or a late thread that could not be stopped leaves the step orphaned).
+      const settled = this.runtime.getExecution(issue.id);
+      if (
+        claimed.approved &&
+        settled.stepId === claimed.stepId &&
+        (settled.status === "failed" || settled.status === "stopped")
+      ) {
+        this.runtime.revertClaimApproval(claimed.approved);
+      }
       this.emit(`Launch failed for ${issue.key}: ${msg}`, issue.id);
       throw new Error(msg);
     } finally {
