@@ -404,13 +404,33 @@ describe("RuntimeStore stage claims and reports", () => {
     const claim = store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan", stageLaneId: lane.id });
     store.attachLaunchedThread("I_1", claim.stepId, "thr_1", null);
     assert.throws(() => store.deleteCustomLane(SCOPE, lane.id), /Stop the agent in this column first/);
-    stop(store, "I_1", claim.stepId);
+    // An orphaned step keeps its stage lane through the deletion (F3 resets only ready, stopped and failed).
+    store.beginStop(SCOPE, "I_1");
+    store.finishStop("I_1", claim.stepId, "orphaned", "orphan");
     assert.equal(store.deleteCustomLane(SCOPE, lane.id).deleted, true);
+    assert.equal(store.getExecution("I_1").stageLaneId, lane.id);
+    stop(store, "I_1", claim.stepId);
     const resumed = store.claimResumeStep({ scope: SCOPE, cardId: "I_1" });
     report(store, "I_1", resumed.stepId, resumed.stepToken);
     const arts = store.listArtifacts("I_1");
     assert.equal(arts.length, 1);
     assert.equal(arts[0]!.stageKind, "plan");
+    store.close();
+  });
+
+  it("deleting a stage lane returns its stopped card to idle with no stage (F3)", () => {
+    const store = new RuntimeStore(":memory:");
+    const lane = store.createCustomLane(SCOPE, { label: "P", stageKind: "plan" });
+    const claim = store.claimStep({ scope: SCOPE, cardId: "I_1", mode: "plan", stageLaneId: lane.id });
+    store.attachLaunchedThread("I_1", claim.stepId, "thr_1", null);
+    stop(store, "I_1", claim.stepId);
+    assert.equal(store.deleteCustomLane(SCOPE, lane.id).deleted, true);
+    const ex = store.getExecution("I_1");
+    assert.equal(ex.status, "idle");
+    assert.equal(ex.stageLaneId, null);
+    assert.equal(ex.stageKind, null);
+    assert.equal(ex.summary, null);
+    assert.equal(store.getCardPlacement(SCOPE, "I_1"), null);
     store.close();
   });
 });
