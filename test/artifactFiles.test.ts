@@ -170,6 +170,42 @@ describe("materializeArtifacts", () => {
     }
   });
 
+  it("reports a gitignored path as ignored, written but not committed, and still commits the others", () => {
+    const { tmp, repo, git } = makeRepo();
+    try {
+      writeFileSync(join(repo, ".gitignore"), "docs/\n", "utf8");
+      git("add", ".gitignore");
+      git("commit", "-m", "ignore docs");
+      const ignoredPath = resolveArtifactPath("docs/{slug}.md", VARS, repo);
+      const only = materializeArtifacts({
+        worktreePath: repo,
+        files: [{ path: ignoredPath, markdown: "# Spec\n" }],
+        message: "Add spec for #42",
+      });
+      assert.equal(only.committed, false);
+      assert.deepEqual(only.ignored, [ignoredPath]);
+      assert.deepEqual(only.uncommitted, []);
+      assert.equal(only.error, undefined);
+      assert.equal(existsSync(ignoredPath), true);
+      assert.equal(git("rev-list", "--count", "HEAD"), "2");
+
+      const planPath = resolveArtifactPath("plans/{slug}.md", VARS, repo);
+      const both = materializeArtifacts({
+        worktreePath: repo,
+        files: [
+          { path: ignoredPath, markdown: "# Spec\n" },
+          { path: planPath, markdown: "# Plan\n" },
+        ],
+        message: "Add spec and plan for #42",
+      });
+      assert.equal(both.committed, true, both.error);
+      assert.deepEqual(both.ignored, [ignoredPath]);
+      assert.deepEqual(git("show", "--name-only", "--format=", "HEAD").split("\n"), ["plans/fix-it.md"]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("returns committed false and leaves the files written when a pre-commit hook fails", () => {
     const { tmp, repo, git } = makeRepo();
     try {
