@@ -75,9 +75,35 @@ describe("resolveArtifactPath", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+  it("rejects a symlinked directory that leads into .git (F-AG1)", () => {
+    const { tmp, repo } = makeRepo();
+    try {
+      mkdirSync(join(repo, "docs"));
+      symlinkSync(join("..", ".git", "hooks"), join(repo, "docs", "specs"), "dir");
+      assert.throws(() => resolveArtifactPath("docs/specs/{slug}.md", VARS, repo), /outside the worktree/);
+      assert.throws(() => resolveArtifactPath("docs/specs/sub/{slug}.md", VARS, repo), /outside the worktree/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("materializeArtifacts", () => {
+  it("commits through a symlinked worktree root (F-AG2)", () => {
+    const { tmp, repo, git } = makeRepo();
+    try {
+      const link = join(tmp, "link");
+      symlinkSync(repo, link, "dir");
+      const path = resolveArtifactPath("docs/{slug}.md", VARS, link);
+      const res = materializeArtifacts({ worktreePath: link, files: [{ path, markdown: "# Spec\n" }], message: "Add spec for #42" });
+      assert.equal(res.error, undefined);
+      assert.equal(res.committed, true);
+      assert.deepEqual(git("show", "--name-only", "--format=", "HEAD").split("\n"), ["docs/fix-it.md"]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("creates one commit containing both files, and skips identical files on a second call", () => {
     const { tmp, repo, git } = makeRepo();
     try {

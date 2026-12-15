@@ -49,7 +49,8 @@ function assertInsideWorktree(target: string, worktreePath: string, label: strin
   const root = resolve(worktreePath);
   if (!isInside(root, target)) throw outside(label);
   // Never write into git's own directory (hooks, config): refuse any `.git` segment.
-  if (relative(root, target).split(sep).some((seg) => seg.toLowerCase() === ".git")) throw outside(label);
+  const hasGitSegment = (rel: string) => rel.split(sep).some((seg) => seg.toLowerCase() === ".git");
+  if (hasGitSegment(relative(root, target))) throw outside(label);
   // A symlinked directory on the way could point anywhere: compare real paths with real paths.
   const realRoot = realpathSync(root);
   let parent = dirname(target);
@@ -60,6 +61,8 @@ function assertInsideWorktree(target: string, worktreePath: string, label: strin
   }
   const realParent = realpathSync(parent);
   if (realParent !== realRoot && !isInside(realRoot, realParent)) throw outside(label);
+  // A symlink inside the worktree can still lead into `.git`: check the real path as well.
+  if (hasGitSegment(relative(realRoot, realParent))) throw outside(label);
   if (isSymlink(target)) throw outside(label);
 }
 
