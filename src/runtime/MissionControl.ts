@@ -672,7 +672,10 @@ export class MissionControl {
     });
     const label = artifactLabel(artifact.stageKind, artifact.revision);
     const fallback = async (reason: string): Promise<BoardCardView> => {
-      this.runtime.markLaunchFailed(issue.id, claimed.stepId, reason);
+      // The step is no longer `starting` when Stop came first: the user's Stop wins, no new thread.
+      if (!this.runtime.markLaunchFailed(issue.id, claimed.stepId, reason)) {
+        throw new Error(`Revise for ${issue.key} was cancelled before continuing.`);
+      }
       const res = await this.launch(issue.id, "plan", {
         stageLaneId: stageLane.id,
         stageFeedback: trimmed,
@@ -1387,11 +1390,13 @@ export class MissionControl {
       },
     });
     if (outcome === "not_found" && stageLane) {
-      this.runtime.markLaunchFailed(
+      const failed = this.runtime.markLaunchFailed(
         issue.id,
         claimed.stepId,
         `T3 thread ${claimed.threadId} no longer exists; starting a new thread.`,
       );
+      // A Stop during the thread check wins: no new thread.
+      if (!failed) throw new Error(`Resume for ${issue.key} was cancelled before continuing.`);
       return stageFallback(stageLane, issue.id);
     }
 

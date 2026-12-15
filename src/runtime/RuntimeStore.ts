@@ -1470,7 +1470,8 @@ export class RuntimeStore {
     }
   }
 
-  markLaunchFailed(cardId: string, stepId: string, sanitizedMessage: string): void {
+  /** Returns false when the step is no longer `starting` (a Stop got there first): nothing was changed. */
+  markLaunchFailed(cardId: string, stepId: string, sanitizedMessage: string): boolean {
     const now = new Date().toISOString();
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1481,10 +1482,12 @@ export class RuntimeStore {
            WHERE card_id = ? AND step_id = ? AND status = 'starting'`,
         )
         .run(sanitizedMessage, now, cardId, stepId);
-      if (Number(res.changes) > 0) {
+      const changed = Number(res.changes) > 0;
+      if (changed) {
         this.appendEventInTx(cardId, "error", `Launch failed: ${sanitizedMessage}`);
       }
       this.db.exec("COMMIT");
+      return changed;
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;

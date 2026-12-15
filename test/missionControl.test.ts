@@ -951,6 +951,37 @@ describe("stage prompts and artifact chaining", () => {
     }
   });
 
+  it("a Stop during the thread check cancels the Revise and Resume fallbacks (AG9)", async () => {
+    const ctx = setup();
+    try {
+      const issue = await ctx.tracker.createIssue({ title: "S", body: "" });
+      const first = await ctx.control.dispatch(issue.id, "plan", { stageLaneId: ctx.design!.id });
+      await ctx.control.reportStatusFromAgent({
+        stepToken: first.stepToken,
+        status: "plan_ready",
+        summary: "spec",
+        idempotencyKey: "s1",
+        planMarkdown: "SPEC",
+      });
+      const [spec] = await ctx.control.listCardArtifacts(issue.id);
+      const launches = ctx.bridge.launchedThreads.length;
+      // The user presses Stop while the board asks T3 Code whether the thread still exists; it is gone.
+      ctx.bridge.getThreadStatus = async () => {
+        await ctx.control.stop(issue.id);
+        return "not_found";
+      };
+      await assert.rejects(() => ctx.control.reviseArtifact(issue.id, spec!.id, spec!.revision, "more"), /cancelled/);
+      assert.equal(ctx.bridge.launchedThreads.length, launches, "no new thread after Stop");
+      assert.equal(ctx.runtime.getExecution(issue.id).status, "stopped");
+
+      await assert.rejects(() => ctx.control.resume(issue.id), /cancelled/);
+      assert.equal(ctx.bridge.launchedThreads.length, launches, "no new thread after Stop");
+      assert.equal(ctx.runtime.getExecution(issue.id).status, "stopped");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
   it("refuses a bare plan dispatch for a card with artifacts or displayed in a stage (C8)", async () => {
     const ctx = setup();
     try {
