@@ -206,6 +206,17 @@
         grid-auto-flow: column;
         grid-auto-columns: minmax(230px, 280px);
       }
+      @media (max-width: 1099px) {
+        .board-grid.has-custom { grid-auto-columns: minmax(185px, 1fr); }
+      }
+      .stage-hint {
+        display: none; align-items: center; gap: 8px;
+        padding: 5px 14px; font-size: 12px; color: var(--muted);
+        border-bottom: 1px solid var(--border);
+      }
+      .stage-hint.show { display: flex; }
+      .stage-hint button { margin-left: auto; }
+      .preset-row { display: flex; gap: 8px; flex-wrap: wrap; }
       .lane-menu-btn {
         opacity: 0;
         padding: 1px 6px;
@@ -294,6 +305,12 @@
       .card.drop-after { box-shadow: 0 3px 0 0 var(--primary); }
       .card:hover, .card.focused, .card:focus-visible { border-color: var(--border-hover); box-shadow: 0 0 0 1px var(--border-hover); }
       .card.selected { border-color: var(--primary); }
+      .move-menu { position: fixed; z-index: 60; min-width: 240px; max-width: 340px; background: var(--panel, var(--bg)); color: inherit; border: 1px solid var(--border-hover); border-radius: 8px; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.35); outline: none; font-size: 12.5px; }
+      .move-menu-title { padding: 5px 8px 4px; font-size: 11px; color: var(--muted); }
+      .move-menu [role="option"] { display: flex; flex-direction: column; gap: 1px; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
+      .move-menu [role="option"].active { background: var(--border-hover); }
+      .move-menu [role="option"][aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+      .move-menu .mm-hint { font-size: 11px; color: var(--muted); }
       .card.attn-needs { border-left-color: var(--amber); }
       .card.attn-failed { border-left-color: var(--red); }
       .card.attn-running { border-left-color: var(--blue); }
@@ -321,27 +338,53 @@
         min-height: 0;
       }
       .detail-pane.open { display: flex; }
-      /* Overlay detail pane between 760px and 1360px so Board never collapses into Now on click */
-      @media (max-width: 1360px) and (min-width: 760px) {
+      /* Drawer width (spec §3.4): min(680px, 55vw) at 1000px and up; docked above 1360px, overlaid below so Board never collapses into Now on click */
+      @media (min-width: 1000px) {
+        .detail-pane { width: min(680px, 55vw); }
+      }
+      @media (max-width: 1360px) and (min-width: 1000px) {
         .detail-pane.open {
           position: absolute;
           top: 0;
           right: 0;
           bottom: 0;
-          width: min(420px, 52vw);
           z-index: 20;
           box-shadow: -8px 0 28px rgba(0,0,0,.35);
         }
       }
-      @media (max-width: 759px) {
+      @media (max-width: 999px) {
         .detail-pane.open {
-          position: absolute;
+          position: fixed;
           inset: 0;
           width: 100%;
           border-left: none;
           z-index: 20;
         }
       }
+      .detail-pane.open.drawer-full {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        border-left: none;
+        z-index: 30;
+      }
+      .drawer-head { position: sticky; top: 0; }
+      .drawer-revs { display: flex; gap: 2px; align-items: center; flex-wrap: wrap; font-size: 12px; }
+      .drawer-revs button.rev { padding: 1px 6px; font-size: 12px; background: none; border-color: transparent; color: var(--muted); }
+      .drawer-revs button.rev.current { color: var(--text); border-color: var(--border-hover); font-weight: 600; }
+      .drawer-revs .sep { color: var(--muted); }
+      .drawer-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+      .drawer-meta a, .drawer-meta .link { color: var(--blue); cursor: pointer; background: none; border: none; padding: 0; font-size: 12px; }
+      .drawer-warn { color: var(--amber); font-size: 12px; }
+      .drawer-notice { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--blue); }
+      .drawer-foot {
+        position: sticky; bottom: 0;
+        padding: 10px 15px; border-top: 1px solid var(--border); background: var(--surface);
+        display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+      }
+      .drawer-foot .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+      .drawer-foot textarea, .drawer-body textarea { min-height: 64px; resize: vertical; font-size: 12.5px; }
+      .drawer-foot .hint { font-size: 11px; color: var(--muted); }
       .detail-head {
         padding: 12px 15px;
         border-bottom: 1px solid var(--border);
@@ -437,6 +480,11 @@
     <div id="connBanner" class="banner"></div>
     <div id="syncBanner" class="banner"></div>
 
+    <div id="stageHint" class="stage-hint" role="note">
+      <span>Want a plan before building? Add a Plan column from the column menu</span>
+      <button id="stageHintDismissBtn" class="sm" title="Dismiss" aria-label="Dismiss hint">✕</button>
+    </div>
+
     <div id="workspace" class="workspace">
       <div id="mainPane" class="main-pane">
         <div style="text-align:center;color:var(--muted);padding:32px 12px">Loading issues…</div>
@@ -500,6 +548,10 @@
           <strong id="laneModalTitle">Add Column</strong>
           <button id="closeLaneModalBtn" class="sm">Esc</button>
         </div>
+        <div id="lanePresetRow" class="preset-row">
+          <button id="presetPlanBtn" type="button">+ Plan column</button>
+          <button id="presetDesignPlanBtn" type="button">+ Design → Plan</button>
+        </div>
         <input id="laneNameInput" type="text" maxlength="40" placeholder="Column name (e.g. Backlog, Waiting on Client, Draft Proposal)" />
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
           <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
@@ -522,6 +574,10 @@
         <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
           Optional Custom Instruction (injected when running an agent from/into this column)
           <textarea id="laneInstructionInput" rows="3" placeholder="e.g. Draft client proposal in proposals/{{issue.key}}.md using templates/proposal.md"></textarea>
+        </label>
+        <label id="laneArtifactPathRow" style="display:none;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
+          Optional repo file (the approved document is committed here as the Build's first commit; <code>{date}</code> <code>{issue}</code> <code>{slug}</code>)
+          <input id="laneArtifactPathInput" type="text" maxlength="200" placeholder="docs/specs/{date}-{slug}.md" />
         </label>
         <div style="font-size:11px;color:var(--muted)">Placeholders: <code>{{issue.key}}</code> <code>{{issue.title}}</code> <code>{{repo}}</code> <code>{{lane}}</code> <code>{{branch}}</code></div>
         <div id="laneModalError" class="field-error"></div>
@@ -635,7 +691,8 @@
       }
 
       async function api(path, opts = {}) {
-        const res = await fetch(withProjectParam(path), { credentials: "same-origin", ...opts });
+        const { quiet409, ...fetchOpts } = opts;
+        const res = await fetch(withProjectParam(path), { credentials: "same-origin", ...fetchOpts });
         if (res.status === 401) {
           setBanner("connBanner", "Session expired — reload to unlock T3 Board.", true, `<button class="sm" onclick="location.reload()">Reload</button>`);
           throw new Error("Session expired");
@@ -643,8 +700,11 @@
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           const errMsg = data.error || `Request failed (${res.status})`;
-          showToast(errMsg, true);
-          throw new Error(errMsg);
+          if (!quiet409 || res.status !== 409) showToast(errMsg, true);
+          const err = new Error(errMsg);
+          err.status = res.status;
+          err.data = data;
+          throw err;
         }
         return data;
       }
@@ -841,10 +901,34 @@
         return Boolean(pr && pr.isDraft && card.execution.status === "idle");
       }
 
+      /** Badge for a card shown in a stage column (spec §3.2); null means "use today's badge". */
+      function stageBadgeHtml(card) {
+        const st = card.stage;
+        if (!st) return null;
+        const ex = card.execution;
+        if (ex.status === "stopping" || ex.status === "stopped" || ex.status === "failed" || ex.status === "orphaned") return null;
+        const name = st.kind === "design" ? "Spec" : "Plan";
+        const ver = st.latestRevision != null ? `${name} v${st.latestRevision}` : name;
+        if (st.state === "stale") return `<span class="chip amber">⚠ ${escapeHtml(ver)} stale</span>`;
+        if (st.state === "approved") return `<span class="chip green">✓ ${escapeHtml(ver)}</span>`;
+        if (ex.status === "starting" || ex.status === "running") {
+          return `<span class="chip blue">${st.kind === "design" ? "Designing…" : "Planning…"}</span>`;
+        }
+        if (ex.status === "needs_you") return `<span class="chip amber">? Agent asked</span>`;
+        if (st.state === "unviewed" || st.state === "viewed") {
+          if (ex.status === "plan_ready") return `<span class="chip amber">${escapeHtml(ver)} ready</span>`;
+          if (ex.status === "idle") return `<span class="chip">${escapeHtml(ver)} draft</span>`;
+        }
+        return null;
+      }
+
       function cardSubtitle(card) {
         const bits = [`<span>${card.key}</span>`];
         const ex = card.execution;
-        if (ex.status === "starting" || ex.status === "running") {
+        const stageBadge = stageBadgeHtml(card);
+        if (stageBadge) {
+          bits.push(stageBadge);
+        } else if (ex.status === "starting" || ex.status === "running") {
           const elapsed = ex.startedAt ? ` · ${relativeTime(ex.startedAt).replace(" ago", "")}` : "";
           bits.push(`<span class="chip blue" data-elapsed-since="${escapeHtml(ex.startedAt || "")}">${ex.mode || "agent"} running${elapsed}</span>`);
         } else if (ex.status === "stopping") {
@@ -909,6 +993,9 @@
           return `${replyBtn}<button class="sm danger" data-action="stop" data-id="${escapeHtml(card.id)}">Stop</button>`;
         }
         if (ex.status === "plan_ready") {
+          if (card.artifactCount > 0) {
+            return `<button class="sm primary" data-action="review" data-id="${escapeHtml(card.id)}">Review</button>`;
+          }
           return `<button class="sm primary" data-action="approve-plan" data-plan-rev="${ex.planRevision}" data-id="${escapeHtml(card.id)}">Approve &amp; Build</button>`;
         }
         if (ex.status === "failed") {
@@ -942,9 +1029,16 @@
         if (ex.reportedPrUrl) {
           return `<a class="btn sm" href="${escapeHtml(ex.reportedPrUrl)}" target="_blank" rel="noreferrer" data-stop-prop>Open PR ↗</a>`;
         }
-        if (card.lane === "queue") {
+        if (card.lane === "queue" && !findLaneDef(cardDisplayLane(card))?.stageKind) {
           const blocked = unmetDeps.length > 0;
-          return `<button class="sm" data-action="dispatch" data-mode="plan" data-id="${escapeHtml(card.id)}">Plan</button><button class="sm" data-action="dispatch" data-mode="build" data-id="${escapeHtml(card.id)}" ${blocked ? "disabled" : ""}>Build</button>`;
+          const hasArtifacts = card.artifactCount > 0;
+          const planBtn = hasArtifacts
+            ? ""
+            : `<button class="sm" data-action="dispatch" data-mode="plan" data-id="${escapeHtml(card.id)}">Plan</button>`;
+          const buildBtn = hasArtifacts
+            ? `<button class="sm" data-action="build-drop" data-id="${escapeHtml(card.id)}" ${blocked ? "disabled" : ""}>Build</button>`
+            : `<button class="sm" data-action="dispatch" data-mode="build" data-id="${escapeHtml(card.id)}" ${blocked ? "disabled" : ""}>Build</button>`;
+          return `${planBtn}${buildBtn}`;
         }
         return "";
       }
@@ -952,7 +1046,11 @@
       function renderMain() {
         const root = document.getElementById("mainPane");
         if (!hasLoadedOnce) return;
+        updateStageHint();
 
+        // The Move-to menu is built from card state, so a re-render closes it (focus goes back to the card below).
+        const moveMenuCardId = moveMenu?.cardId;
+        closeMoveMenu(false);
         const savedScrollTop = root.scrollTop;
         const savedScrollLeft = root.scrollLeft;
         const savedLaneScrolls = new Map();
@@ -967,6 +1065,7 @@
           renderBoardView(root, cards);
         }
         bindMainEvents(root);
+        if (moveMenuCardId) root.querySelector(`[data-card-id="${CSS.escape(moveMenuCardId)}"]`)?.focus();
 
         root.scrollTop = savedScrollTop;
         root.scrollLeft = savedScrollLeft;
@@ -1068,8 +1167,23 @@
       function canParkCard(card) {
         const ex = card.execution;
         if (card.lane === "queue" && ex.status === "idle") return true;
-        if (ex.status === "stopped" && !card.pullRequests.some((p) => p.state === "open")) return true;
+        const openPr = card.pullRequests.some((p) => p.state === "open");
+        if (ex.status === "stopped" && !openPr) return true;
+        // C9: a finished stage step (no worktree, no PR) may be parked.
+        if (
+          (ex.status === "plan_ready" || ex.status === "failed") &&
+          ex.stageLaneId &&
+          !ex.worktreePath &&
+          !openPr &&
+          card.lane !== "done"
+        ) return true;
         return false;
+      }
+
+      /** Server-computed drop for this card and lane; legacy and reorder mean "use the existing client rules". */
+      function stageDropFor(card, laneId) {
+        const drop = card?.drops?.[laneId];
+        return drop && drop.kind !== "legacy" && drop.kind !== "reorder" ? drop : null;
       }
 
       function renderNowView(root, cards) {
@@ -1083,13 +1197,18 @@
         const html = [`<div class="now-list">`];
         let renderedAny = false;
 
-        const renderRow = (card) => {
+        const stageGlyph = (def) => (def?.stageKind === "design" ? "✎ " : def?.stageKind === "plan" ? "☰ " : "");
+        const renderRow = (card, withStageTag = false) => {
+          const stageDef = withStageTag ? findLaneDef(cardDisplayLane(card)) : null;
+          const stageTag = stageDef?.stageKind
+            ? `<span class="chip" title="Stage column">${stageGlyph(stageDef)}${escapeHtml(stageDef.label)}</span>`
+            : "";
           const cls = `${cardAccentClass(card)} ${isIdleDraftCard(card) ? "draft-row" : ""} ${card.id === selectedCardId ? "selected" : ""} ${card.id === focusedCardId ? "focused" : ""}`;
           return `
             <div class="row-card ${cls}" role="button" tabindex="0" data-card-id="${escapeHtml(card.id)}">
               <div class="row-main">
                 <div class="row-title-line"><span class="row-title">${escapeHtml(card.title)}</span></div>
-                <div class="row-sub">${cardSubtitle(card)}</div>
+                <div class="row-sub">${cardSubtitle(card)}${stageTag}</div>
               </div>
               <div class="row-actions">${primaryActionHtml(card)}</div>
             </div>
@@ -1111,7 +1230,7 @@
           renderedAny = true;
           html.push(`<section>`);
           html.push(`<div class="group-head"><span>${g.title} (${items.length})</span></div>`);
-          html.push(`<div class="group-items">${items.map(renderRow).join("")}</div>`);
+          html.push(`<div class="group-items">${items.map((c) => renderRow(c, true)).join("")}</div>`);
           html.push(`</section>`);
         }
 
@@ -1119,17 +1238,17 @@
         for (const cl of customLanes) {
           const items = sortLaneCards(
             cl.id,
-            cards.filter((c) => cardDisplayLane(c) === cl.id && c.attention !== "done" && c.attention !== "needs_you" && c.attention !== "running"),
+            cards.filter((c) => cardDisplayLane(c) === cl.id && c.attention !== "done" && c.attention !== "needs_you" && c.attention !== "running" && !(cl.stageKind && c.attention === "in_review")),
           );
           if (items.length === 0) continue;
           renderedAny = true;
           const expanded = expandedCustomLanes.has(cl.id);
           html.push(`<section>`);
           html.push(
-            `<div class="group-head"><button class="group-head" style="width:auto;margin:0" data-toggle-custom="${escapeHtml(cl.id)}"><span>${expanded ? "▾ " : "▸ "}${escapeHtml(cl.label)} (${items.length})</span></button></div>`,
+            `<div class="group-head"><button class="group-head" style="width:auto;margin:0" data-toggle-custom="${escapeHtml(cl.id)}"><span>${expanded ? "▾ " : "▸ "}${stageGlyph(cl)}${escapeHtml(cl.label)} (${items.length})</span></button></div>`,
           );
           if (expanded) {
-            html.push(`<div class="group-items">${items.map(renderRow).join("")}</div>`);
+            html.push(`<div class="group-items">${items.map((c) => renderRow(c)).join("")}</div>`);
           }
           html.push(`</section>`);
         }
@@ -1171,6 +1290,9 @@
         const isRunning = st === "starting" || st === "running" || st === "stopping";
         const curDisplay = cardDisplayLane(draggedCard);
         if (curDisplay === laneId) return "Drop to reorder";
+
+        const serverDrop = draggedCard.drops?.[laneId];
+        if (serverDrop && serverDrop.kind !== "reorder" && serverDrop.label) return serverDrop.label;
 
         if (isCustomLane(laneId)) {
           const laneDef = findLaneDef(laneId);
@@ -1222,6 +1344,10 @@
         const isBusy = st === "starting" || st === "running" || st === "stopping" || st === "orphaned";
         const curDisplay = cardDisplayLane(draggedCard);
         if (curDisplay === laneId) return true;
+
+        const serverDrop = draggedCard.drops?.[laneId];
+        if (serverDrop && serverDrop.kind === "refused") return false;
+        if (serverDrop && serverDrop.kind !== "legacy" && serverDrop.kind !== "reorder") return true;
 
         if (isCustomLane(laneId)) {
           const laneDef = findLaneDef(laneId);
@@ -1280,7 +1406,7 @@
           html.push(`
             <section class="lane" data-lane="${escapeHtml(lane.id)}">
               <div class="lane-head">
-                <span style="display:inline-flex;align-items:center;gap:5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(lane.label)}${dropBadge}</span>
+                <span style="display:inline-flex;align-items:center;gap:5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${lane.stageKind === "design" ? "✎ " : lane.stageKind === "plan" ? "☰ " : ""}${escapeHtml(lane.label)}${dropBadge}</span>
                 <div class="lane-head-right">
                   ${headMenuBtn}
                   ${lane.id === "done" ? doneFilterSelectHtml() : ""}
@@ -1307,6 +1433,62 @@
         }
         html.push(`</div>`);
         root.innerHTML = html.join("");
+      }
+
+      /** Drops the server resolved to a stage action: confirm if asked, POST /move, then open the drawer when told to. */
+      async function handleStageDrop(card, targetLane, drop) {
+        if (drop.kind === "refused") {
+          showToast(drop.label, true);
+          return;
+        }
+        const path = `/api/cards/${encodeURIComponent(card.id)}/move`;
+        const post = (confirmed, quiet) =>
+          api(path, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ laneId: targetLane, confirmed }),
+            quiet409: quiet,
+          });
+        const ask = (d) =>
+          confirmDialog({
+            title: d.label,
+            message: d.label,
+            confirmLabel: d.approves ? "Approve & continue" : "Continue",
+          });
+        let confirmed = false;
+        if (drop.confirm) {
+          if (!(await ask(drop))) return;
+          confirmed = true;
+        }
+        let result;
+        try {
+          result = await post(confirmed, true);
+        } catch (err) {
+          const fresh = err.status === 409 ? err.data?.consequence : null;
+          if (!fresh || !fresh.confirm || confirmed) {
+            if (err.status === 409) showToast(err.message, true);
+            scheduleLoadBoard(true);
+            throw err;
+          }
+          // Stale cache: re-prompt once with the server's current label.
+          if (!(await ask(fresh))) {
+            scheduleLoadBoard(true);
+            return;
+          }
+          try {
+            result = await post(true, false);
+          } catch (retryErr) {
+            scheduleLoadBoard(true);
+            throw retryErr;
+          }
+        }
+        scheduleLoadBoard(true);
+        const c = result.consequence;
+        if (c?.kind === "review") {
+          openReviewDrawer(card.id, { artifactId: c.artifactId, launchNext: c.target });
+        } else if (c?.kind === "move" && c.offerStart) {
+          openReviewDrawer(card.id, { offerStart: true, launchNext: targetLane });
+        }
       }
 
       async function handleLaneDrop(cardId, targetLane, beforeCardId = null) {
@@ -1342,6 +1524,12 @@
             body: JSON.stringify({ orderedCardIds: filtered, lane: targetLane }),
           });
           scheduleLoadBoard(true);
+          return;
+        }
+
+        const stageDrop = stageDropFor(card, targetLane);
+        if (stageDrop) {
+          await handleStageDrop(card, targetLane, stageDrop);
           return;
         }
 
@@ -1696,6 +1884,10 @@
 
             const id = btn.dataset.id;
             const action = btn.dataset.action;
+            if (action === "review") {
+              openReviewDrawer(id);
+              return;
+            }
             if (action === "focus-reply") {
               focusedCardId = id;
               openDetail(id);
@@ -1759,6 +1951,8 @@
                   body: JSON.stringify(payload),
                 });
                 if (noteInput) noteInput.value = "";
+              } else if (action === "build-drop") {
+                await handleLaneDrop(id, "in_progress");
               } else if (action === "stop") {
                 await api(`/api/cards/${encodeURIComponent(id)}/stop`, { method: "POST" });
               } else if (action === "dismiss") {
@@ -1782,7 +1976,555 @@
         }
       }
 
+      /* ---------- Review drawer (spec §3.4): read a spec or plan, approve, revise, start the next stage ---------- */
+      // Null while the pane shows today's card detail.
+      let review = null;
+      const viewedPinged = new Set();
+
+      /** K2: cards with no artifacts outside a stage lane keep today's detail pane. */
+      function wantsReviewDrawer(card) {
+        return Boolean(card && (card.stage || (card.artifactCount > 0 && card.lane === "queue")));
+      }
+
+      function artifactName(a) {
+        return `${a.stageKind === "design" ? "Spec" : "Plan"} v${a.revision}`;
+      }
+
+      function highestRevision(list) {
+        return list.reduce((best, a) => (!best || a.revision > best.revision ? a : best), null);
+      }
+
+      /** Mirrors the server's staleMessage: "built on spec v2; spec is now v3". */
+      function staleText(a, all) {
+        const up = all.find((x) => x.id === a.upstreamArtifactId);
+        if (!up) return "the revision it was built on is gone";
+        const sameLane = all.filter((x) => x.laneId === up.laneId);
+        const approved = sameLane.filter((x) => x.approvedAt !== null);
+        const current = highestRevision(approved.length ? approved : sameLane);
+        const noun = up.stageKind === "design" ? "spec" : "plan";
+        return `built on ${noun} v${up.revision}; ${noun} is now v${current.revision}`;
+      }
+
+      /** Next lane right of a stage: the next stage column or In Progress; non-stage custom columns are skipped. */
+      function defaultLaunchNext(laneId) {
+        const lanes = state.lanes || [];
+        const idx = lanes.findIndex((l) => l.id === laneId);
+        if (idx < 0) return "in_progress";
+        for (const l of lanes.slice(idx + 1)) {
+          if (l.stageKind) return l.id;
+          if (l.id === "in_progress") return "in_progress";
+        }
+        return "in_progress";
+      }
+
+      function approveStartLabel(target) {
+        const lane = findLaneDef(target);
+        if (lane?.stageKind) return `Approve & start ${lane.label}`;
+        if (target === "in_progress") return "Approve & build";
+        return `Approve & move to ${lane?.label ?? target}`;
+      }
+
+      function reviewCard() {
+        return review ? state.cards.find((c) => c.id === review.cardId) || null : null;
+      }
+
+      function reviewShown() {
+        return review?.artifacts?.find((a) => a.id === review.shownId) || null;
+      }
+
+      /** The stage lane the drawer is about: the shown artifact's, else the card's stage column. */
+      function reviewFocusLane(card) {
+        return reviewShown()?.laneId ?? card?.stage?.laneId ?? null;
+      }
+
+      /** The stage the drawer acts on: the card's stage column, or the lane it opened on for a Queue card. */
+      function reviewHomeLane(card) {
+        return card?.stage?.laneId ?? review?.initialLaneId ?? null;
+      }
+
+      /** Which footer the drawer shows; keyboard shortcuts and actions follow the same answer. */
+      function reviewFooterMode(card) {
+        if (!review || !card || review.artifacts === null) return "loading";
+        const ex = card.execution;
+        if (card.lane === "done" || !(card.stage || card.lane === "queue")) return "readonly";
+        if (ex.status === "starting" || ex.status === "running" || ex.status === "stopping" || ex.status === "orphaned") return "busy";
+        if (ex.status === "needs_you") return "needs_you";
+        const shown = reviewShown();
+        if (shown) return shown.laneLabel === null || shown.laneId !== reviewHomeLane(card) ? "earlier" : "review";
+        return card.stage ? "start" : "return";
+      }
+
+      function reviewLatestInLane(laneId) {
+        return highestRevision((review?.artifacts || []).filter((a) => a.laneId === laneId));
+      }
+
+      function reviewCanApprove(card) {
+        const shown = reviewShown();
+        if (!shown || review.busy || shown.stale || reviewFooterMode(card) !== "review") return false;
+        return reviewLatestInLane(shown.laneId)?.id === shown.id;
+      }
+
+      function reviewTarget(card) {
+        const lane = reviewFocusLane(card);
+        if (review.launchNext && lane === review.initialLaneId) return review.launchNext;
+        return defaultLaunchNext(lane);
+      }
+
+      function openReviewDrawer(cardId, opts = {}) {
+        cancelViewTimer();
+        const pane = document.getElementById("detailPane");
+        review = {
+          cardId,
+          artifacts: null,
+          knownIds: new Set(),
+          shownId: null,
+          wantedId: opts.artifactId || null,
+          pendingId: null,
+          launchNext: opts.launchNext || null,
+          initialLaneId: null,
+          offerStart: Boolean(opts.offerStart),
+          fetchSeq: 0,
+          timer: null,
+          timerFor: null,
+          full: false,
+          busy: false,
+        };
+        selectedCardId = cardId;
+        localStorage.setItem("t3b.selected", cardId);
+        pane.classList.add("open");
+        lastDetailSignature = JSON.stringify(state.cards.find((c) => c.id === cardId) ?? null);
+        renderMain();
+        renderReviewDrawer(true);
+        void refreshReviewArtifacts();
+      }
+
+      /** Always fetch: the drawer can open right after a board reload that was not awaited. */
+      async function refreshReviewArtifacts() {
+        const r = review;
+        if (!r) return;
+        const seq = ++r.fetchSeq;
+        let list;
+        try {
+          list = (await api(`/api/cards/${encodeURIComponent(r.cardId)}/artifacts`)).artifacts || [];
+        } catch {
+          return;
+        }
+        if (review !== r || seq !== r.fetchSeq) return;
+        const card = reviewCard();
+        // Initial until a fetch has landed: a refresh racing the first fetch must not drop the opened revision.
+        const initial = r.artifacts === null;
+        const prevIds = r.knownIds;
+        r.artifacts = list;
+        r.knownIds = new Set(list.map((a) => a.id));
+        const live = list.filter((a) => a.laneLabel !== null);
+        if (initial) {
+          // Opening the drawer is the user opening a revision: show it (or the latest of the focus stage).
+          let shown = r.wantedId ? list.find((a) => a.id === r.wantedId) : null;
+          if (!shown) {
+            const lane =
+              card?.stage?.laneId ??
+              [...live].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0]?.laneId ??
+              null;
+            shown = highestRevision(live.filter((a) => a.laneId === lane));
+          }
+          r.shownId = shown?.id ?? null;
+          r.initialLaneId = shown?.laneId ?? card?.stage?.laneId ?? null;
+        } else {
+          if (r.shownId && !r.knownIds.has(r.shownId)) r.shownId = null;
+          // An automatic refresh never switches the revision on screen: a new one only raises a notice.
+          const shown = reviewShown();
+          const lane = shown?.laneId ?? card?.stage?.laneId ?? null;
+          const newest = highestRevision(live.filter((a) => a.laneId === lane && !prevIds.has(a.id)));
+          if (newest && (!shown || newest.revision > shown.revision)) r.pendingId = newest.id;
+        }
+        renderReviewDrawer();
+      }
+
+      function cancelViewTimer() {
+        if (review?.timer) clearTimeout(review.timer);
+        if (review) {
+          review.timer = null;
+          review.timerFor = null;
+        }
+      }
+
+      /** Viewed ping (spec §3.4): 2 s of the opened revision on screen, drawer open, tab visible; once per revision. */
+      function scheduleViewTimer() {
+        const r = review;
+        if (!r) return;
+        const a = reviewShown();
+        const open = document.getElementById("detailPane").classList.contains("open");
+        const eligible =
+          a && a.viewedAt === null && !viewedPinged.has(a.id) && open && document.visibilityState === "visible";
+        if (!eligible) return cancelViewTimer();
+        if (r.timer && r.timerFor === a.id) return;
+        cancelViewTimer();
+        r.timerFor = a.id;
+        r.timer = setTimeout(() => {
+          r.timer = null;
+          r.timerFor = null;
+          if (review !== r || r.shownId !== a.id || document.visibilityState !== "visible") return;
+          viewedPinged.add(a.id);
+          api(`/api/artifacts/${encodeURIComponent(a.id)}/viewed`, { method: "POST" })
+            .then(() => {
+              scheduleLoadBoard(true);
+              void refreshReviewArtifacts();
+            })
+            .catch(() => viewedPinged.delete(a.id));
+        }, 2000);
+      }
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") scheduleViewTimer();
+        else cancelViewTimer();
+      });
+
+      function showRevision(id) {
+        if (!review || !review.artifacts?.some((a) => a.id === id)) return;
+        const picked = review.artifacts.find((a) => a.id === id);
+        const pending = review.artifacts.find((a) => a.id === review.pendingId);
+        if (pending && (pending.laneId !== picked.laneId || picked.revision >= pending.revision)) review.pendingId = null;
+        cancelViewTimer();
+        review.shownId = id;
+        renderReviewDrawer(false, true);
+      }
+
+      function renderReviewDrawer(reset = false, scrollTop = false) {
+        const r = review;
+        if (!r) return;
+        const card = reviewCard();
+        if (!card) return closeDetail();
+        const pane = document.getElementById("detailPane");
+        const prevBody = pane.querySelector(".detail-body");
+        const savedScroll = reset || scrollTop ? 0 : (prevBody ? prevBody.scrollTop : 0);
+        const prevRevise = reset ? "" : (pane.querySelector("#reviseInput")?.value ?? "");
+        const prevReply = reset ? "" : (pane.querySelector("#drawerReplyInput")?.value ?? "");
+        const prevIssueOpen = !reset && Boolean(pane.querySelector("#drawerIssue")?.open);
+        const prevEarlierOpen = !reset && Boolean(pane.querySelector("#drawerEarlier")?.open);
+        const active = document.activeElement;
+        const focusId = !reset && active && pane.contains(active) && active.id ? active.id : null;
+        const sel = focusId && "selectionStart" in active ? [active.selectionStart, active.selectionEnd] : null;
+
+        const ex = card.execution;
+        const all = r.artifacts || [];
+        const shown = reviewShown();
+        const lane = reviewFocusLane(card);
+        const laneDef = findLaneDef(lane);
+        const laneName = shown?.laneLabel ?? laneDef?.label ?? "";
+        const revs = all.filter((a) => a.laneLabel !== null && a.laneId === lane).sort((a, b) => a.revision - b.revision);
+        const earlier = all.filter((a) => a.laneLabel === null);
+        const upstream = shown?.upstreamArtifactId ? all.find((a) => a.id === shown.upstreamArtifactId) : null;
+        const pending = all.find((a) => a.id === r.pendingId) || null;
+        const threadUrl = [shown?.threadUrl, ex.activeThreadUrl].find((u) => typeof u === "string" && /^https?:\/\//i.test(u));
+        const busy = ex.status === "starting" || ex.status === "running" || ex.status === "stopping" || ex.status === "orphaned";
+        const needsYou = ex.status === "needs_you";
+        const mode = reviewFooterMode(card);
+        const stageNoun = (laneDef?.stageKind ?? shown?.stageKind) === "design" ? "spec" : "plan";
+        const target = reviewTarget(card);
+        const id = escapeHtml(card.id);
+        const notInQueue = cardDisplayLane(card) !== "queue";
+        const returnBtn = notInQueue ? `<button class="sm" data-action="dismiss" data-id="${id}">Return to Queue</button>` : "";
+
+        const revSel = revs
+          .map((a) => `<button class="sm rev${a.id === r.shownId ? " current" : ""}" data-rev-id="${escapeHtml(a.id)}" title="${escapeHtml(artifactName(a))}">v${a.revision}</button>`)
+          .join(`<span class="sep">·</span>`);
+        const shownChip = !shown
+          ? ""
+          : shown.stale
+            ? `<span class="chip amber">⚠ stale</span>`
+            : shown.approvedAt
+              ? `<span class="chip green">✓ approved</span>`
+              : shown.viewedAt
+                ? `<span class="chip">viewed</span>`
+                : `<span class="chip amber">ready</span>`;
+
+        let bodyMain;
+        if (r.artifacts === null) {
+          bodyMain = `<div style="color:var(--muted);font-size:12px">Loading…</div>`;
+        } else if (shown) {
+          bodyMain = `
+            <div class="md" id="drawerArtifact">${renderMarkdown(shown.markdown || "_Empty._")}</div>
+            ${shown.feedback ? `<div class="kv">Revised after: ${escapeHtml(shown.feedback)}</div>` : ""}`;
+        } else if (busy) {
+          bodyMain = `<div style="color:var(--muted);font-size:12px">${stageNoun === "spec" ? "Designing…" : "Planning…"} The ${stageNoun} appears here when the agent reports it.</div>`;
+        } else {
+          bodyMain = `<div style="color:var(--muted);font-size:12px">No ${stageNoun} yet.</div>`;
+        }
+
+        const agentAsks = needsYou
+          ? `
+            <div>
+              <div class="section-label">Agent asks</div>
+              <div class="md">${renderMarkdown(ex.summary || "_The agent is waiting for your answer._")}</div>
+              ${ex.activeThreadId ? `<textarea id="drawerReplyInput" rows="3" placeholder="Answer the agent… (Cmd/Ctrl+Enter sends)" style="margin-top:8px">${escapeHtml(prevReply)}</textarea>` : ""}
+            </div>`
+          : "";
+
+        let foot = "";
+        if (mode === "loading" || mode === "readonly") {
+          foot = "";
+        } else if (mode === "busy") {
+          foot = `<div class="row">${primaryActionHtml(card, true)}</div>`;
+        } else if (mode === "needs_you") {
+          foot = `<div class="row">
+            ${ex.activeThreadId ? `<button class="sm primary" id="drawerReplyBtn">Send reply</button>` : ""}
+            ${primaryActionHtml(card, true)}
+            ${returnBtn}
+          </div>`;
+        } else if (mode === "earlier") {
+          const home = reviewLatestInLane(reviewHomeLane(card));
+          foot = `<div class="row">
+            <span class="hint">Viewing an earlier stage</span>
+            ${home ? `<button class="sm" data-rev-id="${escapeHtml(home.id)}">Back to ${escapeHtml(artifactName(home))}</button>` : ""}
+          </div>`;
+        } else if (mode === "review") {
+          const latest = reviewLatestInLane(shown.laneId);
+          const approveDisabled = reviewCanApprove(card) ? "" : "disabled";
+          const reason = shown.stale
+            ? `<span class="drawer-warn">Revise first</span>`
+            : latest && latest.id !== shown.id
+              ? `<span class="hint">Older revision: approve v${latest.revision}</span>`
+              : "";
+          foot = `
+            <div class="row">
+              <button class="sm primary" id="drawerApproveStartBtn" ${approveDisabled} title="Cmd/Ctrl+Enter">${escapeHtml(approveStartLabel(target))}</button>
+              <button class="sm" id="drawerApproveOnlyBtn" ${approveDisabled} title="Shift+Enter">Approve only</button>
+              <button class="sm" id="drawerReviseBtn" title="r">Revise</button>
+              ${returnBtn}
+              ${reason}
+            </div>
+            <textarea id="reviseInput" rows="2" placeholder="What should change in this ${stageNoun}? (Cmd/Ctrl+Enter sends the revision)">${escapeHtml(prevRevise)}</textarea>
+            <div class="row"><button class="sm" id="drawerSendReviseBtn">Send revision</button><span class="hint">Cmd/Ctrl+Enter approve &amp; start · Shift+Enter approve only · r revise · f full width · Esc close</span></div>`;
+        } else if (mode === "start") {
+          const stageLane = findLaneDef(card.stage.laneId);
+          foot = `<div class="row">
+            <button class="sm${r.offerStart ? " primary" : ""}" id="drawerStartBtn" title="Cmd/Ctrl+Enter">Start ${escapeHtml(stageLane?.label ?? "stage")}</button>
+            ${returnBtn}
+          </div>`;
+        } else {
+          foot = returnBtn ? `<div class="row">${returnBtn}</div>` : "";
+        }
+
+        pane.innerHTML = `
+          <div class="detail-head drawer-head">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <span style="color:var(--muted);font-size:12px">${escapeHtml(card.key)}${card.url && /^https?:\/\//i.test(card.url) ? ` · <a href="${escapeHtml(card.url)}" target="_blank" rel="noreferrer" style="color:var(--blue)">Tracker ↗</a>` : ""}${laneName ? ` · ${escapeHtml(laneName)}` : ""}</span>
+              <div style="display:flex;align-items:center;gap:6px">
+                <button id="drawerFullBtn" class="sm" title="Toggle full width (f)">${r.full ? "⤡" : "⤢"}</button>
+                <button id="closeDetailBtn" class="sm">Close</button>
+              </div>
+            </div>
+            <div style="font-weight:600;font-size:15px;line-height:1.35">${escapeHtml(card.title)}</div>
+            ${revs.length ? `<div class="drawer-revs">${revSel}<span style="margin-left:6px">${shownChip}</span></div>` : ""}
+            ${upstream || threadUrl ? `<div class="drawer-meta">
+              ${upstream ? `<button class="link" data-rev-id="${escapeHtml(upstream.id)}">from ${escapeHtml(upstream.stageKind === "design" ? "spec" : "plan")} v${upstream.revision}</button>` : ""}
+              ${threadUrl ? `<a href="${escapeHtml(threadUrl)}" target="_blank" rel="noreferrer" title="Open the agent thread in T3 Code">T3 thread ↗</a>` : ""}
+            </div>` : ""}
+            ${shown?.stale ? `<div class="drawer-warn">⚠ ${escapeHtml(staleText(shown, all))}</div>` : ""}
+            ${pending ? `<div class="drawer-notice">v${pending.revision} arrived · <button class="sm" id="drawerShowPendingBtn">Show</button></div>` : ""}
+          </div>
+          <div class="detail-body drawer-body">
+            ${agentAsks}
+            ${bodyMain}
+            <details id="drawerIssue" ${prevIssueOpen ? "open" : ""}>
+              <summary>Issue and latest update</summary>
+              ${ex.summary && !needsYou ? `<div class="section-label" style="margin-top:8px">Latest update</div><div class="md">${renderMarkdown(ex.summary)}</div>` : ""}
+              <div class="section-label" style="margin-top:8px">Description</div>
+              <div class="md">${renderMarkdown(card.body || "_No description._")}</div>
+            </details>
+            ${earlier.length ? `
+              <details id="drawerEarlier" ${prevEarlierOpen ? "open" : ""}>
+                <summary>Earlier stages (${earlier.length})</summary>
+                ${earlier.map((a) => `<div class="section-label" style="margin-top:8px">${escapeHtml(artifactName(a))}${a.approvedAt ? " · approved" : ""}</div><div class="md">${renderMarkdown(a.markdown || "")}</div>`).join("")}
+              </details>` : ""}
+          </div>
+          ${foot ? `<div class="drawer-foot">${foot}</div>` : ""}
+        `;
+        pane.classList.toggle("drawer-full", r.full);
+        if (r.busy) for (const b of pane.querySelectorAll(".drawer-foot button")) b.disabled = true;
+        pane.querySelector(".detail-body").scrollTop = savedScroll;
+        if (focusId) {
+          const el = pane.querySelector(`#${CSS.escape(focusId)}`);
+          if (el) {
+            el.focus();
+            if (sel && "setSelectionRange" in el) el.setSelectionRange(sel[0], sel[1]);
+          }
+        }
+        pane.querySelector("#closeDetailBtn").onclick = closeDetail;
+        pane.querySelector("#drawerFullBtn").onclick = toggleDrawerFull;
+        for (const b of pane.querySelectorAll("[data-rev-id]")) b.onclick = () => showRevision(b.dataset.revId);
+        const bind = (sel, fn) => {
+          const el = pane.querySelector(sel);
+          if (el) el.onclick = fn;
+        };
+        bind("#drawerShowPendingBtn", () => showRevision(r.pendingId));
+        bind("#drawerApproveStartBtn", () => void reviewApprove(true));
+        bind("#drawerApproveOnlyBtn", () => void reviewApprove(false));
+        bind("#drawerReviseBtn", () => pane.querySelector("#reviseInput")?.focus());
+        bind("#drawerSendReviseBtn", () => void reviewRevise());
+        bind("#drawerStartBtn", () => void reviewStartStage());
+        bind("#drawerReplyBtn", () => void reviewReply());
+        bindActionButtons(pane);
+        if (reset && r.offerStart) pane.querySelector("#drawerStartBtn")?.focus();
+        scheduleViewTimer();
+      }
+
+      function toggleDrawerFull() {
+        if (!review) return;
+        review.full = !review.full;
+        document.getElementById("detailPane").classList.toggle("drawer-full", review.full);
+        const b = document.getElementById("drawerFullBtn");
+        if (b) b.textContent = review.full ? "⤡" : "⤢";
+      }
+
+      async function reviewRun(fn) {
+        const r = review;
+        if (!r || r.busy) return;
+        r.busy = true;
+        for (const b of document.querySelectorAll(".drawer-foot button")) b.disabled = true;
+        try {
+          await fn(r);
+        } catch {
+          // api() already toasted
+        } finally {
+          r.busy = false;
+          scheduleLoadBoard(true);
+          if (review === r) void refreshReviewArtifacts();
+        }
+      }
+
+      function reviewApprove(withLaunch) {
+        const a = reviewShown();
+        const card = reviewCard();
+        if (!a || !card || !reviewCanApprove(card)) return;
+        const launchNext = withLaunch ? reviewTarget(card) : null;
+        return reviewRun(async (r) => {
+          await api(`/api/artifacts/${encodeURIComponent(a.id)}/approve`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ expectedRevision: a.revision, launchNext }),
+          });
+          if (withLaunch && review === r) closeDetail();
+        });
+      }
+
+      function reviewRevise() {
+        const a = reviewShown();
+        const input = document.getElementById("reviseInput");
+        if (!a || !input || reviewFooterMode(reviewCard()) !== "review") return;
+        const feedback = input.value.trim();
+        if (!feedback) {
+          showToast("Say what should change first.", true);
+          input.focus();
+          return;
+        }
+        return reviewRun(async () => {
+          await api(`/api/artifacts/${encodeURIComponent(a.id)}/revise`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ expectedRevision: a.revision, feedback }),
+          });
+          const el = document.getElementById("reviseInput");
+          if (el) el.value = "";
+        });
+      }
+
+      function reviewStartStage() {
+        const card = reviewCard();
+        if (!card?.stage || reviewFooterMode(card) !== "start") return;
+        maybeAskNotificationPermission();
+        return reviewRun(async (r) => {
+          await api(`/api/cards/${encodeURIComponent(card.id)}/dispatch`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode: "plan", stageLaneId: card.stage.laneId }),
+          });
+          r.offerStart = false;
+        });
+      }
+
+      function reviewReply() {
+        const card = reviewCard();
+        const input = document.getElementById("drawerReplyInput");
+        if (!card || !input) return;
+        const message = input.value.trim();
+        if (!message) {
+          showToast("Enter a reply message first.", true);
+          input.focus();
+          return;
+        }
+        return reviewRun(async () => {
+          await api(`/api/cards/${encodeURIComponent(card.id)}/reply`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message }),
+          });
+          const el = document.getElementById("drawerReplyInput");
+          if (el) el.value = "";
+        });
+      }
+
+      // Drawer keys (spec §6). Capture phase so they win over the board's global keys, but only while the drawer is open.
+      document.addEventListener(
+        "keydown",
+        (e) => {
+          if (!review) return;
+          const pane = document.getElementById("detailPane");
+          if (!pane.classList.contains("open")) return;
+          if ([confirmModalWrap, laneModalWrap, instructionsModalWrap, addProjectModalWrap, modalWrap].some((w) => w.classList.contains("open"))) return;
+          const active = document.activeElement;
+          const typing = Boolean(active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT" || active.isContentEditable));
+          if (typing && !pane.contains(active)) return;
+          const mod = e.ctrlKey || e.metaKey;
+          let handled = true;
+          if (e.key === "Enter" && mod) {
+            if (active?.id === "reviseInput") void reviewRevise();
+            else if (active?.id === "drawerReplyInput") void reviewReply();
+            else if (typing) handled = false;
+            else {
+              const approveBtn = document.getElementById("drawerApproveStartBtn");
+              const startBtn = document.getElementById("drawerStartBtn");
+              if (approveBtn && !approveBtn.disabled) void reviewApprove(true);
+              else if (startBtn && !startBtn.disabled) void reviewStartStage();
+            }
+          } else if (typing || mod || e.altKey) {
+            handled = false;
+          } else if (e.key === "Enter" && e.shiftKey) {
+            const onlyBtn = document.getElementById("drawerApproveOnlyBtn");
+            if (onlyBtn && !onlyBtn.disabled) void reviewApprove(false);
+          } else if (e.key === "r") {
+            const box = document.getElementById("drawerReplyInput") || document.getElementById("reviseInput");
+            if (box) box.focus();
+            else handled = false;
+          } else if (e.key === "f") {
+            toggleDrawerFull();
+          } else {
+            handled = false;
+          }
+          if (handled) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
+        },
+        true,
+      );
+
+      const STAGE_HINT_KEY = "t3b.stageHintDismissed";
+      function updateStageHint() {
+        const el = document.getElementById("stageHint");
+        if (!el) return;
+        const hasStage = (state.lanes || []).some((l) => l.kind === "custom" && l.stageKind);
+        el.classList.toggle("show", !hasStage && currentViewMode() === "board" && localStorage.getItem(STAGE_HINT_KEY) !== "1");
+      }
+      document.getElementById("stageHintDismissBtn").onclick = () => {
+        localStorage.setItem(STAGE_HINT_KEY, "1");
+        updateStageHint();
+      };
+
       function openDetail(cardId) {
+        if (wantsReviewDrawer(state.cards.find((c) => c.id === cardId))) return openReviewDrawer(cardId);
+        cancelViewTimer();
+        review = null;
+        document.getElementById("detailPane").classList.remove("drawer-full");
         const switchingCards = selectedCardId !== cardId;
         selectedCardId = cardId;
         localStorage.setItem("t3b.selected", cardId);
@@ -1793,6 +2535,9 @@
       }
 
       function closeDetail() {
+        cancelViewTimer();
+        review = null;
+        document.getElementById("detailPane").classList.remove("drawer-full");
         selectedCardId = null;
         localStorage.removeItem("t3b.selected");
         lastDetailSignature = "";
@@ -1803,11 +2548,21 @@
       function renderDetail(cardId, resetInput = false) {
         const card = state.cards.find((c) => c.id === cardId);
         if (!card) return closeDetail();
+        if (review && review.cardId !== cardId) {
+          cancelViewTimer();
+          review = null;
+        }
+        if (!review && wantsReviewDrawer(card)) return openReviewDrawer(cardId);
 
         // Full card signature ensures unblocked dependencies & PR changes always re-render
         const sig = JSON.stringify(card);
         if (sig === lastDetailSignature) return;
         lastDetailSignature = sig;
+        if (review) {
+          renderReviewDrawer();
+          void refreshReviewArtifacts();
+          return;
+        }
 
         const pane = document.getElementById("detailPane");
         const prevBody = pane.querySelector(".detail-body");
@@ -1824,7 +2579,7 @@
           ex.status === "running" ||
           ex.status === "stopping" ||
           ex.status === "orphaned";
-        const showRevisePlan = ex.status === "plan_ready";
+        const showRevisePlan = ex.status === "plan_ready" && !(card.artifactCount > 0);
         const showDismiss =
           ex.status === "stopped" ||
           ex.status === "failed" ||
@@ -1857,6 +2612,7 @@
               ${primaryActionHtml(card, true)}
               ${showNewRun ? `<button class="sm" data-action="dispatch" data-mode="${ex.mode || "build"}" ${newRunPrAttrs} data-id="${escapeHtml(card.id)}">New Run</button>` : ""}
               ${showRevisePlan ? `<button class="sm" data-action="dispatch" data-mode="plan" data-id="${escapeHtml(card.id)}">Revise Plan</button>` : ""}
+              ${card.artifactCount > 0 && ex.status !== "plan_ready" ? `<button class="sm" data-action="review" data-id="${escapeHtml(card.id)}">Specs &amp; plans (${card.artifactCount})</button>` : ""}
               ${canOverrideDeps && !isBusyOrOrphaned && card.lane !== "done" ? `<button class="sm warn" data-action="dispatch" data-mode="build" data-force="1" data-confirm="Confirm override?" data-id="${escapeHtml(card.id)}">Build anyway</button>` : ""}
               ${showDismiss && ex.status !== "stopped" ? `<button class="sm" data-action="dismiss" data-id="${escapeHtml(card.id)}">Return to Queue</button>` : ""}
               ${ex.worktreePath && !isBusyOrOrphaned && (ex.status === "stopped" || ex.status === "failed" || card.lane === "done") ? `<button class="sm danger" data-action="discard-worktree" data-confirm="Confirm delete?" data-id="${escapeHtml(card.id)}">Discard worktree</button>` : ""}
@@ -2281,7 +3037,19 @@
         document.getElementById("laneAnchorSelect").value = existing?.anchor || "after_queue";
         document.getElementById("laneOnDropSelect").value = existing?.onDrop || "park";
         document.getElementById("laneInstructionInput").value = existing?.instruction || "";
+        // A repo file path is kept only for a stage column.
+        document.getElementById("laneArtifactPathRow").style.display = existing?.stageKind ? "flex" : "none";
+        document.getElementById("laneArtifactPathInput").value = existing?.artifactPath || "";
         document.getElementById("laneModalError").textContent = "";
+        const presetRow = document.getElementById("lanePresetRow");
+        presetRow.style.display = existing ? "none" : "flex";
+        const freeSlots = 6 - (state.lanes || []).filter((l) => l.kind === "custom").length;
+        const planPresetBtn = document.getElementById("presetPlanBtn");
+        const dpPresetBtn = document.getElementById("presetDesignPlanBtn");
+        planPresetBtn.disabled = freeSlots < 1;
+        planPresetBtn.title = freeSlots < 1 ? "No free custom column slots (max 6)" : "Add a Plan column";
+        dpPresetBtn.disabled = freeSlots < 2;
+        dpPresetBtn.title = freeSlots < 2 ? "Needs 2 free custom column slots (max 6)" : "Add a Design column followed by a Plan column";
         const delBtn = document.getElementById("deleteLaneBtn");
         delBtn.style.display = existing ? "inline-flex" : "none";
         delete delBtn.dataset.armed;
@@ -2297,11 +3065,34 @@
       document.getElementById("closeLaneModalBtn").onclick = closeLaneModal;
       document.getElementById("cancelLaneModalBtn").onclick = closeLaneModal;
       laneModalWrap.onclick = (e) => { if (e.target === laneModalWrap) closeLaneModal(); };
+      for (const [btnId, preset] of [["presetPlanBtn", "plan"], ["presetDesignPlanBtn", "design_plan"]]) {
+        document.getElementById(btnId).onclick = async () => {
+          const errEl = document.getElementById("laneModalError");
+          errEl.textContent = "";
+          const btn = document.getElementById(btnId);
+          btn.disabled = true;
+          try {
+            await api("/api/lanes/preset", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ preset }),
+            });
+            closeLaneModal();
+            scheduleLoadBoard(true);
+          } catch (err) {
+            errEl.textContent = err instanceof Error ? err.message : "Could not add preset.";
+          } finally {
+            btn.disabled = false;
+          }
+        };
+      }
       document.getElementById("saveLaneModalBtn").onclick = async () => {
         const label = document.getElementById("laneNameInput").value.trim();
         const anchor = document.getElementById("laneAnchorSelect").value;
         const onDrop = document.getElementById("laneOnDropSelect").value;
         const instruction = document.getElementById("laneInstructionInput").value.trim();
+        const editingStage = editingLaneId ? Boolean(findLaneDef(editingLaneId)?.stageKind) : false;
+        const artifactPath = document.getElementById("laneArtifactPathInput").value.trim() || null;
         const errEl = document.getElementById("laneModalError");
         if (!label) { errEl.textContent = "Column name is required."; return; }
         errEl.textContent = "";
@@ -2312,7 +3103,7 @@
             await api(`/api/lanes/${encodeURIComponent(editingLaneId)}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ label, anchor, onDrop, instruction }),
+              body: JSON.stringify({ label, anchor, onDrop, instruction, ...(editingStage ? { artifactPath } : {}) }),
             });
           } else {
             await api("/api/lanes", {
@@ -2385,6 +3176,102 @@
         }
       };
 
+      // `m` "Move to…" menu: keyboard equivalent of every drag-and-drop move. Enter runs handleLaneDrop, so confirms are identical.
+      let moveMenu = null;
+      function closeMoveMenu(restoreFocus = true) {
+        if (!moveMenu) return;
+        const { el, cardId } = moveMenu;
+        moveMenu = null;
+        el.remove();
+        if (restoreFocus) document.querySelector(`#mainPane [data-card-id="${CSS.escape(cardId)}"]`)?.focus();
+      }
+      function openMoveMenu(cardEl) {
+        const card = state.cards.find((c) => c.id === cardEl.dataset.cardId);
+        if (!card) return;
+        closeMoveMenu(false);
+        const own = cardDisplayLane(card);
+        const lanes = (state.lanes || []).filter((l) => l.id !== own);
+        const rows = lanes.map((l, i) => ({ lane: l, enabled: canDropOnLane(l.id, card), hint: laneDropHint(l.id, card), id: `moveOpt${i}` }));
+        const el = document.createElement("div");
+        el.className = "move-menu";
+        el.setAttribute("role", "listbox");
+        el.setAttribute("aria-label", "Move to");
+        el.tabIndex = -1;
+        el.innerHTML =
+          `<div class="move-menu-title" aria-hidden="true">Move to…</div>` +
+          rows
+            .map(
+              (r) =>
+                `<div id="${r.id}" role="option" aria-selected="false"${r.enabled ? "" : ' aria-disabled="true"'} data-move-lane="${escapeHtml(r.lane.id)}"><span>${r.lane.stageKind === "design" ? "✎ " : r.lane.stageKind === "plan" ? "☰ " : ""}${escapeHtml(r.lane.label)}</span>${r.hint ? `<span class="mm-hint">${escapeHtml(r.hint)}</span>` : ""}</div>`,
+            )
+            .join("");
+        document.body.appendChild(el);
+        const rect = cardEl.getBoundingClientRect();
+        const mh = el.offsetHeight;
+        el.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - el.offsetWidth - 8))}px`;
+        el.style.top = `${Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - mh - 8))}px`;
+        moveMenu = { el, cardId: card.id };
+        const optEls = [...el.querySelectorAll('[role="option"]')];
+        let active = -1;
+        const setActive = (i) => {
+          active = i;
+          optEls.forEach((o, j) => {
+            o.classList.toggle("active", j === i);
+            o.setAttribute("aria-selected", j === i ? "true" : "false");
+          });
+          if (i >= 0) {
+            el.setAttribute("aria-activedescendant", optEls[i].id);
+            optEls[i].scrollIntoView({ block: "nearest" });
+          } else el.removeAttribute("aria-activedescendant");
+        };
+        const step = (dir, from) => {
+          for (let n = 1; n <= optEls.length; n++) {
+            const i = (((from + dir * n) % optEls.length) + optEls.length) % optEls.length;
+            if (rows[i].enabled) return i;
+          }
+          return -1;
+        };
+        const choose = (i) => {
+          if (i < 0 || !rows[i].enabled) return;
+          const laneId = rows[i].lane.id;
+          closeMoveMenu();
+          void handleLaneDrop(card.id, laneId);
+        };
+        setActive(step(1, -1));
+        el.addEventListener("keydown", (e) => {
+          if (e.ctrlKey || e.metaKey || e.altKey) return;
+          e.stopPropagation();
+          if (e.key === "Escape") {
+            e.preventDefault();
+            closeMoveMenu();
+          } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            setActive(step(e.key === "ArrowDown" ? 1 : -1, active));
+          } else if (e.key === "Home" || e.key === "End") {
+            e.preventDefault();
+            setActive(e.key === "Home" ? step(1, -1) : step(-1, 0));
+          } else if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            choose(active);
+          } else if (e.key === "Tab") {
+            e.preventDefault();
+            closeMoveMenu();
+          }
+        });
+        el.addEventListener("click", (e) => {
+          const i = optEls.indexOf(e.target.closest('[role="option"]'));
+          if (i >= 0) choose(i);
+        });
+        el.addEventListener("mousemove", (e) => {
+          const i = optEls.indexOf(e.target.closest('[role="option"]'));
+          if (i >= 0 && rows[i].enabled && i !== active) setActive(i);
+        });
+        el.addEventListener("focusout", (e) => {
+          if (!el.contains(e.relatedTarget)) closeMoveMenu(false);
+        });
+        el.focus();
+      }
+
       // Keyboard nav: never hijacks buttons/links or modal controls!
       document.addEventListener("keydown", (e) => {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -2414,6 +3301,11 @@
         if (e.key === "n") {
           e.preventDefault();
           openModal();
+          return;
+        }
+        if (e.key === "m" && !review && active?.matches?.("#mainPane [data-card-id]")) {
+          e.preventDefault();
+          openMoveMenu(active);
           return;
         }
         const visibleEls = [...document.querySelectorAll("#mainPane [data-card-id]")];
