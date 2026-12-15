@@ -655,7 +655,8 @@
       }
 
       async function api(path, opts = {}) {
-        const res = await fetch(withProjectParam(path), { credentials: "same-origin", ...opts });
+        const { quiet409, ...fetchOpts } = opts;
+        const res = await fetch(withProjectParam(path), { credentials: "same-origin", ...fetchOpts });
         if (res.status === 401) {
           setBanner("connBanner", "Session expired — reload to unlock T3 Board.", true, `<button class="sm" onclick="location.reload()">Reload</button>`);
           throw new Error("Session expired");
@@ -663,8 +664,11 @@
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           const errMsg = data.error || `Request failed (${res.status})`;
-          showToast(errMsg, true);
-          throw new Error(errMsg);
+          if (!quiet409 || res.status !== 409) showToast(errMsg, true);
+          const err = new Error(errMsg);
+          err.status = res.status;
+          err.data = data;
+          throw err;
         }
         return data;
       }
@@ -1123,8 +1127,23 @@
       function canParkCard(card) {
         const ex = card.execution;
         if (card.lane === "queue" && ex.status === "idle") return true;
-        if (ex.status === "stopped" && !card.pullRequests.some((p) => p.state === "open")) return true;
+        const openPr = card.pullRequests.some((p) => p.state === "open");
+        if (ex.status === "stopped" && !openPr) return true;
+        // C9: a finished stage step (no worktree, no PR) may be parked.
+        if (
+          (ex.status === "plan_ready" || ex.status === "failed") &&
+          ex.stageLaneId &&
+          !ex.worktreePath &&
+          !openPr &&
+          card.lane !== "done"
+        ) return true;
         return false;
+      }
+
+      /** Server-computed drop for this card and lane; legacy and reorder mean "use the existing client rules". */
+      function stageDropFor(card, laneId) {
+        const drop = card?.drops?.[laneId];
+        return drop && drop.kind !== "legacy" && drop.kind !== "reorder" ? drop : null;
       }
 
       function renderNowView(root, cards) {
@@ -1227,6 +1246,9 @@
         const curDisplay = cardDisplayLane(draggedCard);
         if (curDisplay === laneId) return "Drop to reorder";
 
+        const serverDrop = draggedCard.drops?.[laneId];
+        if (serverDrop && serverDrop.kind !== "reorder" && serverDrop.label) return serverDrop.label;
+
         if (isCustomLane(laneId)) {
           const laneDef = findLaneDef(laneId);
           const label = laneDef?.label || "column";
@@ -1277,6 +1299,10 @@
         const isBusy = st === "starting" || st === "running" || st === "stopping" || st === "orphaned";
         const curDisplay = cardDisplayLane(draggedCard);
         if (curDisplay === laneId) return true;
+
+        const serverDrop = draggedCard.drops?.[laneId];
+        if (serverDrop && serverDrop.kind === "refused") return false;
+        if (serverDrop && serverDrop.kind !== "legacy" && serverDrop.kind !== "reorder") return true;
 
         if (isCustomLane(laneId)) {
           const laneDef = findLaneDef(laneId);
@@ -1364,6 +1390,57 @@
         root.innerHTML = html.join("");
       }
 
+      /** Drops the server resolved to a stage action: confirm if asked, POST /move, then open the drawer when told to. */
+      async function handleStageDrop(card, targetLane, drop) {
+        if (drop.kind === "refused") {
+          showToast(drop.label, true);
+          return;
+        }
+        const path = `/api/cards/${encodeURIComponent(card.id)}/move`;
+        const post = (confirmed) =>
+          api(path, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ laneId: targetLane, confirmed }),
+            quiet409: true,
+          });
+        const ask = (d) =>
+          confirmDialog({
+            title: d.label,
+            message: d.label,
+            confirmLabel: d.approves ? "Approve & continue" : "Continue",
+          });
+        let confirmed = false;
+        if (drop.confirm) {
+          if (!(await ask(drop))) return;
+          confirmed = true;
+        }
+        let result;
+        try {
+          result = await post(confirmed);
+        } catch (err) {
+          const fresh = err.status === 409 ? err.data?.consequence : null;
+          if (!fresh || !fresh.confirm || confirmed) {
+            if (err.status === 409) showToast(err.message, true);
+            scheduleLoadBoard(true);
+            throw err;
+          }
+          // Stale cache: re-prompt once with the server's current label.
+          if (!(await ask(fresh))) {
+            scheduleLoadBoard(true);
+            return;
+          }
+          result = await post(true);
+        }
+        scheduleLoadBoard(true);
+        const c = result.consequence;
+        if (c?.kind === "review") {
+          openReviewDrawer(card.id, { artifactId: c.artifactId, launchNext: c.target });
+        } else if (c?.kind === "move" && c.offerStart) {
+          openReviewDrawer(card.id, { offerStart: true, launchNext: targetLane });
+        }
+      }
+
       async function handleLaneDrop(cardId, targetLane, beforeCardId = null) {
         const card = state.cards.find((c) => c.id === cardId);
         if (!card) return;
@@ -1397,6 +1474,12 @@
             body: JSON.stringify({ orderedCardIds: filtered, lane: targetLane }),
           });
           scheduleLoadBoard(true);
+          return;
+        }
+
+        const stageDrop = stageDropFor(card, targetLane);
+        if (stageDrop) {
+          await handleStageDrop(card, targetLane, stageDrop);
           return;
         }
 
