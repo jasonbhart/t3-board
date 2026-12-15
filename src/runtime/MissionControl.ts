@@ -9,7 +9,7 @@ import {
   type StageLaneRef,
 } from "../domain/artifacts.ts";
 import { isGitWorkTree, materializeArtifacts, resolveArtifactPath, slugify } from "./artifactFiles.ts";
-import { dropConsequence, type DropCard, type DropConsequence } from "../domain/dropConsequence.ts";
+import { dropConsequence, planStageRefusal, type DropCard, type DropConsequence } from "../domain/dropConsequence.ts";
 import {
   buildOrderedBoardLanes,
   canParkCardInCustomLane,
@@ -32,6 +32,7 @@ import type {
   CustomLaneRecord,
   DropView,
   ExecutionMode,
+  ExecutionStatus,
   IssuePullRequest,
   PrFixContext,
   StageKind,
@@ -70,8 +71,24 @@ export interface DispatchOptions {
 
 /** Internal: `moveCard` hands `dispatch` the consequence it resolved, so `dispatch` can re-check it (C10). */
 interface InternalDispatchOptions extends DispatchOptions {
-  readonly resolved?: { readonly consequence: DropConsequence };
+  /**
+   * The consequence the caller resolved. `assumeApproved` (Approve & launch, F2) is an artifact that was
+   * resolved as approved: the recompute uses the same simulation, and `claimStep` writes the approval (C10).
+   */
+  readonly resolved?: {
+    readonly consequence: DropConsequence;
+    readonly assumeApproved?: { readonly id: string; readonly revision: number };
+  };
 }
+
+/** Statuses in which a run in the artifact's own column refuses its approval (F2). */
+const APPROVE_BUSY: ReadonlySet<ExecutionStatus> = new Set<ExecutionStatus>([
+  "starting",
+  "running",
+  "stopping",
+  "needs_you",
+  "orphaned",
+]);
 
 /**
  * The drop needs the user's confirmation, or it changed since it was resolved. `consequence` is the
@@ -483,35 +500,8 @@ export class MissionControl {
     switch (consequence.kind) {
       case "review":
         return { card: this.toCardView(issue), consequence };
-      case "move": {
-        const laneId = target as CustomLaneId;
-        const exec = this.runtime.getExecution(issue.id);
-        // One synchronous section: approve, import, place, re-base.
-        if (consequence.approves !== null) {
-          const art = this.runtime.getArtifact(consequence.approves);
-          if (!art) throw new Error(`Artifact ${consequence.approves} not found.`);
-          this.runtime.setArtifactApproved(art.id, art.revision);
-        }
-        if (consequence.importLegacyPlan && exec.planMarkdown) {
-          this.runtime.insertArtifact({
-            scope: this.tracker.scope,
-            cardId: issue.id,
-            laneId,
-            stageKind: "plan",
-            markdown: exec.planMarkdown,
-            source: "legacy",
-            feedback: null,
-            threadId: exec.activeThreadId,
-            threadUrl: exec.activeThreadUrl,
-            upstreamArtifactId: null,
-          });
-        }
-        this.runtime.setCardPlacement(this.tracker.scope, issue.id, laneId);
-        this.runtime.resetAfterMove(issue.id);
-        const lane = this.runtime.getCustomLane(this.tracker.scope, laneId);
-        this.emit(`Moved ${issue.key} to "${lane?.label ?? laneId}"`, issue.id);
-        return { card: this.toCardView(issue), consequence };
-      }
+      case "move":
+        return { card: this.applyMove(issue, target as CustomLaneId, consequence), consequence };
       case "launch_stage": {
         const res = await this.launch(issue.id, "plan", {
           stageLaneId: consequence.laneId,
@@ -532,9 +522,44 @@ export class MissionControl {
     }
   }
 
+  /** A resolved `move` consequence: approve, import, place and re-base in one synchronous section. */
+  private applyMove(
+    issue: TrackerIssue,
+    laneId: CustomLaneId,
+    consequence: Extract<DropConsequence, { kind: "move" }>,
+  ): BoardCardView {
+    const exec = this.runtime.getExecution(issue.id);
+    if (consequence.approves !== null) {
+      const art = this.runtime.getArtifact(consequence.approves);
+      if (!art) throw new Error(`Artifact ${consequence.approves} not found.`);
+      this.runtime.setArtifactApproved(art.id, art.revision);
+    }
+    if (consequence.importLegacyPlan && exec.planMarkdown) {
+      this.runtime.insertArtifact({
+        scope: this.tracker.scope,
+        cardId: issue.id,
+        laneId,
+        stageKind: "plan",
+        markdown: exec.planMarkdown,
+        source: "legacy",
+        feedback: null,
+        threadId: exec.activeThreadId,
+        threadUrl: exec.activeThreadUrl,
+        upstreamArtifactId: null,
+      });
+    }
+    this.runtime.setCardPlacement(this.tracker.scope, issue.id, laneId);
+    this.runtime.resetAfterMove(issue.id);
+    const lane = this.runtime.getCustomLane(this.tracker.scope, laneId);
+    this.emit(`Moved ${issue.key} to "${lane?.label ?? laneId}"`, issue.id);
+    return this.toCardView(issue);
+  }
+
   /**
-   * Approve an artifact revision (stale ones are refused). A `plan_ready` card becomes `idle`.
-   * With `launchNext`, the card then moves there; the approval is already done, so rule 6 passes.
+   * Approve an artifact revision (stale ones are refused) and record a view. A `plan_ready` card becomes `idle`.
+   * With `launchNext`, the move is resolved first with the artifact treated as approved (rule 6's simulation):
+   * a refused or review move throws before anything is written; a launch approves inside its claim (C10);
+   * a plain move approves and moves in one synchronous section.
    */
   async approveArtifact(
     cardIdOrKey: string,
@@ -550,15 +575,59 @@ export class MissionControl {
     }
     const all = this.runtime.listArtifacts(issue.id);
     if (isArtifactStale(artifact, all)) throw new Error(staleMessage(artifact, all));
-    this.runtime.setArtifactApproved(artifact.id, expectedRevision);
-    if (this.runtime.getExecution(issue.id).status === "plan_ready") {
-      this.runtime.resetAfterMove(issue.id);
+    // A run in this artifact's own column is about to write its next revision. A run in another
+    // column (Plan running on this spec) does not block a re-approval (spec §3.6).
+    const exec = this.runtime.getExecution(issue.id);
+    if (APPROVE_BUSY.has(exec.status) && exec.stageLaneId === artifact.laneId) {
+      throw new Error(
+        `Stop the agent in this column before approving ${artifactLabel(artifact.stageKind, artifact.revision)}`,
+      );
     }
-    this.emit(`Approved ${artifactLabel(artifact.stageKind, artifact.revision)} for ${issue.key}`, issue.id);
-    if (opts.launchNext) {
-      return (await this.moveCard(issue.id, opts.launchNext, { confirmed: true })).card;
+    const approvedLabel = `Approved ${artifactLabel(artifact.stageKind, artifact.revision)} for ${issue.key}`;
+    const assume = { id: artifact.id, revision: expectedRevision };
+
+    const target = opts.launchNext ?? null;
+    const consequence = target === null ? null : this.consequenceFor(issue, target, false, assume.id);
+    if (consequence === null || consequence.kind === "reorder") {
+      this.runtime.setArtifactApproved(artifact.id, expectedRevision);
+      if (this.runtime.getExecution(issue.id).status === "plan_ready") {
+        this.runtime.resetAfterMove(issue.id);
+      }
+      this.emit(approvedLabel, issue.id);
+      return this.toCardView(issue);
     }
-    return this.toCardView(issue);
+    switch (consequence.kind) {
+      case "refused":
+      case "review":
+        throw new Error(consequence.label);
+      case "legacy":
+        throw new Error("Use the standard move for this drop");
+      case "move": {
+        // One synchronous section: approve, then the move's own writes.
+        this.runtime.setArtifactApproved(artifact.id, expectedRevision);
+        this.emit(approvedLabel, issue.id);
+        return this.applyMove(issue, target as CustomLaneId, consequence);
+      }
+      case "launch_stage": {
+        const res = await this.launch(issue.id, "plan", {
+          stageLaneId: consequence.laneId,
+          resolved: { consequence, assumeApproved: assume },
+        });
+        this.emit(approvedLabel, issue.id);
+        return res.card;
+      }
+      case "build": {
+        const buildColumn =
+          consequence.target.startsWith("custom:") &&
+          this.runtime.getCustomLane(this.tracker.scope, consequence.target)?.onDrop === "build";
+        const res = await this.launch(issue.id, "build", {
+          ...(buildColumn ? { sourceLaneId: consequence.target as CustomLaneId } : {}),
+          resolved: { consequence, assumeApproved: assume },
+        });
+        this.emit(approvedLabel, issue.id);
+        return res.card;
+      }
+    }
   }
 
   /**
@@ -604,7 +673,7 @@ export class MissionControl {
     const label = artifactLabel(artifact.stageKind, artifact.revision);
     const fallback = async (reason: string): Promise<BoardCardView> => {
       this.runtime.markLaunchFailed(issue.id, claimed.stepId, reason);
-      const res = await this.dispatch(issue.id, "plan", {
+      const res = await this.launch(issue.id, "plan", {
         stageLaneId: stageLane.id,
         stageFeedback: trimmed,
         extraInstruction: revisionRequestLines(artifact, trimmed).join("\n"),
@@ -790,7 +859,31 @@ export class MissionControl {
     options?: DispatchOptions,
   ): Promise<{ readonly card: BoardCardView; readonly stepId: string; readonly stepToken: string }> {
     // `resolved` is internal to `moveCard`; a public caller never skips the handoff guard with it.
+    if (mode === "plan" && options?.stageLaneId !== undefined) {
+      await this.assertFreshStageLaunch(cardIdOrKey, options.stageLaneId);
+    }
     return this.launch(cardIdOrKey, mode, options ? { ...options, resolved: undefined } : undefined);
+  }
+
+  /** A public stage launch (Start {stage}) is for an empty stage of a card that is not building (F6). */
+  private async assertFreshStageLaunch(cardIdOrKey: string, laneId: CustomLaneId): Promise<void> {
+    const issue = await this.tracker.getIssue(cardIdOrKey);
+    if (!issue) throw new Error(`Issue not found: ${cardIdOrKey}`);
+    const exec = this.runtime.getExecution(issue.id);
+    if (
+      exec.worktreePath !== null ||
+      issue.pullRequests.some((pr) => pr.state === "open") ||
+      deriveCardLane(issue, exec) === "done"
+    ) {
+      throw new Error("Already building · revise in its T3 thread");
+    }
+    const existing = this.runtime.listArtifacts(issue.id).filter((a) => a.laneId === laneId);
+    if (existing.length > 0) {
+      const latest = existing.reduce((b, a) => (a.revision > b.revision ? a : b));
+      throw new Error(
+        `This column already has ${artifactLabel(latest.stageKind, latest.revision)}; use Revise instead`,
+      );
+    }
   }
 
   private async launch(
@@ -817,9 +910,10 @@ export class MissionControl {
       upstreamArtifacts = sent.send;
       stageUpstreamArtifactId = sent.headId;
     } else if (mode === "plan") {
-      const displayLane = this.resolveCard(issue, this.boardContext(false)).displayLane;
+      const ctx = this.boardContext(false);
+      const displayLane = this.resolveCard(issue, ctx).displayLane;
       if (cardArtifacts.length > 0 || stageIds.has(displayLane)) {
-        throw new Error("Use the Plan stage");
+        throw new Error(planStageRefusal(ctx.lanes));
       }
     } else if (mode === "build" && cardArtifacts.length > 0) {
       upstreamArtifacts = planSend(stageRefs, cardArtifacts).send;
@@ -903,7 +997,9 @@ export class MissionControl {
       const expected = options.resolved.consequence;
       const target: AnyLaneId | null =
         expected.kind === "launch_stage" ? expected.laneId : expected.kind === "build" ? expected.target : null;
-      const fresh = target === null ? expected : this.consequenceFor(issue, target, ignoreBlocked);
+      const assumed = options.resolved.assumeApproved;
+      const fresh =
+        target === null ? expected : this.consequenceFor(issue, target, ignoreBlocked, assumed?.id);
       if (
         (fresh.kind !== "launch_stage" && fresh.kind !== "build") ||
         resolutionKey(fresh) !== resolutionKey(expected)
@@ -916,6 +1012,15 @@ export class MissionControl {
         const art = this.runtime.getArtifact(fresh.approves);
         if (!art) throw new Error(`Artifact ${fresh.approves} not found.`);
         approve = { id: art.id, revision: art.revision };
+      }
+      if (assumed) {
+        // `claimStep` writes one approval. A second one is only needed when the assumed artifact is not
+        // yet approved and the drop also approves its source: refuse rather than approve half.
+        const assumedApproved = this.runtime.getArtifact(assumed.id)?.approvedAt != null;
+        if (approve === null || approve.id === assumed.id) approve = assumed;
+        else if (!assumedApproved) {
+          throw new Error("Approve one revision at a time: review the card's current stage first");
+        }
       }
     } else if (mode === "build") {
       const card = this.resolveCard(issue, this.boardContext(false));
@@ -1180,10 +1285,20 @@ export class MissionControl {
       if (!stageLane) throw new Error(DELETED_STAGE_MESSAGE);
     }
     const stageFallback = (lane: StageLaneRef, cardId: string) => {
-      const extra = [options?.extraInstruction?.trim(), stageFeedbackInstruction(exec.stageFeedback)]
-        .filter(Boolean)
-        .join("\n\n");
-      return this.dispatch(cardId, "plan", {
+      // A stopped Revise: the fresh thread gets the current revision and the feedback, as Revise's own fallback does.
+      const current = exec.stageFeedback
+        ? this.runtime
+            .listArtifacts(cardId)
+            .filter((a) => a.laneId === lane.id)
+            .reduce<CardArtifact | null>((b, a) => (b === null || a.revision > b.revision ? a : b), null)
+        : null;
+      const feedbackText =
+        current && exec.stageFeedback
+          ? revisionRequestLines(current, exec.stageFeedback).join("\n")
+          : stageFeedbackInstruction(exec.stageFeedback);
+      const extra = [options?.extraInstruction?.trim(), feedbackText].filter(Boolean).join("\n\n");
+      // Internal: the lane may already hold this card's artifacts, which the public stage dispatch refuses (F6).
+      return this.launch(cardId, "plan", {
         stageLaneId: lane.id,
         ...(exec.stageFeedback ? { stageFeedback: exec.stageFeedback } : {}),
         ...(extra ? { extraInstruction: extra } : {}),
@@ -1564,6 +1679,19 @@ export class MissionControl {
       files,
       message: `Add ${kinds.join(" and ")} for #${issue.number || issue.key}`,
     });
+    // The user's gitignore wins: an ignored path is written but never force-added (F5).
+    const ignoredNote =
+      result.ignored.length > 0
+        ? [
+            "### Artifact Files Skipped",
+            fenceUntrusted(
+              "git-output",
+              result.ignored
+                .map((p) => `${relative(worktreePath, p)} is gitignored; written but not committed`)
+                .join("\n"),
+            ),
+          ]
+        : [];
     if (!result.committed && result.uncommitted.length > 0) {
       return [
         "### Uncommitted Artifacts",
@@ -1571,6 +1699,7 @@ export class MissionControl {
         ...result.uncommitted.map((p) => `- \`${relative(worktreePath, p)}\``),
         ...(result.error ? [gitOutputFence(result.error)] : []),
         "Review and commit these files first, before any other change.",
+        ...(ignoredNote.length > 0 ? ["", ...ignoredNote] : []),
       ];
     }
     if (!result.committed && result.error) {
@@ -1580,7 +1709,7 @@ export class MissionControl {
         gitOutputFence(result.error),
       ];
     }
-    return [];
+    return ignoredNote;
   }
 
   private buildPrompt(input: {
@@ -1759,9 +1888,27 @@ export class MissionControl {
   }
 
   /** Recompute, from fresh state, what dropping the card on `target` does (C6: decided on the server). */
-  private consequenceFor(issue: TrackerIssue, target: AnyLaneId, ignoreBlocked = false): DropConsequence {
+  private consequenceFor(
+    issue: TrackerIssue,
+    target: AnyLaneId,
+    ignoreBlocked = false,
+    assumeApprovedId?: string,
+  ): DropConsequence {
     const ctx = this.boardContext(false);
-    return dropConsequence(this.dropCardOf(issue, this.resolveCard(issue, ctx), ignoreBlocked), target, ctx.lanes);
+    const card = this.dropCardOf(issue, this.resolveCard(issue, ctx), ignoreBlocked);
+    // Rule 6's simulation: the artifact reads as viewed and approved.
+    const simulated: DropCard =
+      assumeApprovedId === undefined
+        ? card
+        : {
+            ...card,
+            artifacts: card.artifacts.map((a) =>
+              a.id === assumeApprovedId
+                ? { ...a, viewedAt: a.viewedAt ?? "approved", approvedAt: a.approvedAt ?? a.viewedAt ?? "approved" }
+                : a,
+            ),
+          };
+    return dropConsequence(simulated, target, ctx.lanes);
   }
 
   private toCardView(issue: TrackerIssue, ctx: BoardContext = this.boardContext(false)): BoardCardView {

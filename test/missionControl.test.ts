@@ -1809,9 +1809,12 @@ describe("stage revise and stage resume", () => {
     const ctx = setup();
     try {
       const issue = await ctx.tracker.createIssue({ title: "D", body: "" });
-      await ctx.control.dispatch(issue.id, "plan", { stageLaneId: ctx.design.id });
-      await ctx.control.stop(issue.id);
+      const run = await ctx.control.dispatch(issue.id, "plan", { stageLaneId: ctx.design.id });
+      // Only an orphaned step keeps a deleted stage lane (F3 resets stopped ones); confirming the stop leaves it stopped.
+      ctx.runtime.beginStop(ctx.tracker.scope, issue.id);
+      ctx.runtime.finishStop(issue.id, run.stepId, "orphaned", "orphan");
       ctx.control.deleteCustomLane(ctx.design.id);
+      await ctx.control.stop(issue.id);
       const sentBefore = ctx.bridge.sentMessages.length;
       await assert.rejects(
         () => ctx.control.resume(issue.id),
@@ -1970,6 +1973,242 @@ describe("artifact files at Build", () => {
       assert.ok(!ctx.bridge.launchedThreads.at(-1)!.prompt.includes("### Uncommitted Artifacts"));
     } finally {
       ctx.cleanup();
+    }
+  });
+
+  it("names a gitignored artifact path in the Build prompt instead of committing it (F5)", async () => {
+    const ctx = setup();
+    try {
+      writeFileSync(join(ctx.repoDir, ".gitignore"), "docs/\n", "utf8");
+      ctx.git(ctx.repoDir, "add", ".gitignore");
+      ctx.git(ctx.repoDir, "commit", "-m", "ignore docs");
+      ctx.control.updateCustomLane(ctx.design.id, { artifactPath: "docs/{slug}.md" });
+      const issue = await ctx.tracker.createIssue({ title: "Ignored", body: "" });
+      ctx.addApproved(issue.id, ctx.design, "# Spec\n");
+      await ctx.control.dispatch(issue.id, "build");
+      const wt = ctx.runtime.getExecution(issue.id).worktreePath!;
+      assert.equal(existsSync(join(wt, "docs", "ignored.md")), true);
+      assert.equal(ctx.git(wt, "log", "-1", "--format=%s"), "ignore docs");
+      const prompt = ctx.bridge.launchedThreads.at(-1)!.prompt;
+      assert.match(prompt, /### Artifact Files Skipped\n/);
+      assert.ok(prompt.includes("docs/ignored.md is gitignored; written but not committed"));
+      assert.ok(!prompt.includes("### Uncommitted Artifacts"));
+    } finally {
+      ctx.cleanup();
+    }
+  });
+});
+
+describe("final review fixes", () => {
+  function setup() {
+    const tracker = new MemoryTrackerAdapter({ seed: false });
+    const runtime = new RuntimeStore(":memory:");
+    const bridge = new MockT3Bridge();
+    const worktrees = new MockWorktreeProvisioner();
+    const control = new MissionControl({ tracker, runtime, bridge, worktrees, projectDir: process.cwd() });
+    const created = control.createStagePreset("design_plan").created;
+    const design = created.find((l) => l.stageKind === "design")!;
+    const plan = created.find((l) => l.stageKind === "plan")!;
+    return { tracker, runtime, bridge, worktrees, control, design, plan };
+  }
+  type Ctx = ReturnType<typeof setup>;
+
+  const tokenOf = (text: string) => /stepToken: "([^"]+)"/.exec(text)![1]!;
+  let keySeq = 0;
+  async function reportPlanReady(ctx: Ctx, stepToken: string, markdown: string) {
+    await ctx.control.reportStatusFromAgent({
+      stepToken,
+      status: "plan_ready",
+      summary: "done",
+      idempotencyKey: `fix-${keySeq++}`,
+      planMarkdown: markdown,
+    });
+  }
+
+  /** Design runs on T1 and reports spec v1 (plan_ready, unviewed). */
+  async function specOnT1(ctx: Ctx, title = "F") {
+    const issue = await ctx.tracker.createIssue({ title, body: "" });
+    const run = await ctx.control.dispatch(issue.id, "plan", { stageLaneId: ctx.design.id });
+    const t1 = run.card.execution.activeThreadId!;
+    await reportPlanReady(ctx, run.stepToken, "SPEC V1 BODY");
+    const spec = ctx.runtime.listArtifacts(issue.id).find((a) => a.laneId === ctx.design.id)!;
+    return { issue, t1, spec };
+  }
+
+  it("F1: Resume of a stopped revise on a lost thread seeds the new thread with the spec and the feedback", async () => {
+    const ctx = setup();
+    try {
+      const { issue, t1, spec } = await specOnT1(ctx);
+      await ctx.control.reviseArtifact(issue.id, spec.id, 1, "MAKE-IT-BLUE");
+      await ctx.control.stop(issue.id);
+      ctx.bridge.threadStatuses.set(t1, "not_found");
+      const launchedBefore = ctx.bridge.launchedThreads.length;
+
+      const resumed = await ctx.control.resume(issue.id);
+      assert.equal(ctx.bridge.launchedThreads.length, launchedBefore + 1);
+      const prompt = ctx.bridge.launchedThreads.at(-1)!.prompt;
+      assert.ok(prompt.includes("SPEC V1 BODY"), "the fresh thread gets spec v1");
+      assert.ok(prompt.includes("MAKE-IT-BLUE"), "the fresh thread gets the feedback");
+      assert.ok(prompt.includes("Revise spec v1"));
+      assert.equal(resumed.card.displayLane, ctx.design.id);
+      assert.equal(ctx.runtime.getExecution(issue.id).stageFeedback, "MAKE-IT-BLUE");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("F2: Approve & build on a blocked card throws and leaves the spec unapproved", async () => {
+    const ctx = setup();
+    try {
+      const blocker = await ctx.tracker.createIssue({ title: "Blocker", body: "" });
+      const { issue, spec } = await specOnT1(ctx);
+      ctx.tracker.addDependency(issue.id, blocker.id);
+      await assert.rejects(
+        () => ctx.control.approveArtifact(issue.id, spec.id, 1, { launchNext: "in_progress" }),
+        /Blocked by/,
+      );
+      const after = ctx.runtime.getArtifact(spec.id)!;
+      assert.equal(after.approvedAt, null);
+      assert.equal(after.viewedAt, null);
+      assert.equal(ctx.worktrees.provisioned.length, 0);
+      assert.equal(ctx.runtime.getExecution(issue.id).status, "plan_ready");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("F2: Approve & plan approves inside the launch claim", async () => {
+    const ctx = setup();
+    try {
+      const { issue, spec } = await specOnT1(ctx);
+      const card = await ctx.control.approveArtifact(issue.id, spec.id, 1, { launchNext: ctx.plan.id });
+      assert.ok(ctx.runtime.getArtifact(spec.id)!.approvedAt);
+      assert.equal(card.displayLane, ctx.plan.id);
+      assert.equal(ctx.bridge.launchedThreads.length, 2);
+      assert.ok(ctx.bridge.launchedThreads.at(-1)!.prompt.includes("SPEC V1 BODY"));
+      assert.equal(ctx.runtime.getExecution(issue.id).stageUpstreamArtifactId, spec.id);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("F2: Approve & move approves and moves in one step", async () => {
+    const ctx = setup();
+    try {
+      const { issue, spec } = await specOnT1(ctx);
+      await ctx.control.approveArtifact(issue.id, spec.id, 1);
+      await ctx.control.moveCard(issue.id, ctx.plan.id, {});
+      await reportPlanReady(ctx, tokenOf(ctx.bridge.launchedThreads.at(-1)!.prompt), "PLAN V1");
+      const plan1 = ctx.runtime.listArtifacts(issue.id).find((a) => a.laneId === ctx.plan.id)!;
+      await ctx.control.approveArtifact(issue.id, plan1.id, 1);
+      await ctx.control.moveCard(issue.id, ctx.design.id, {});
+      const spec2 = ctx.runtime.insertArtifact({
+        scope: ctx.tracker.scope, cardId: issue.id, laneId: ctx.design.id, stageKind: "design",
+        markdown: "SPEC V2", source: "agent", feedback: null, threadId: null, threadUrl: null,
+        upstreamArtifactId: null,
+      });
+      const launchedBefore = ctx.bridge.launchedThreads.length;
+      const card = await ctx.control.approveArtifact(issue.id, spec2.id, 2, { launchNext: ctx.plan.id });
+      assert.ok(ctx.runtime.getArtifact(spec2.id)!.approvedAt);
+      assert.equal(card.displayLane, ctx.plan.id);
+      assert.equal(ctx.bridge.launchedThreads.length, launchedBefore);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("F2: refuses to approve while a revise of the same column runs", async () => {
+    const ctx = setup();
+    try {
+      const { issue, spec } = await specOnT1(ctx);
+      await ctx.control.reviseArtifact(issue.id, spec.id, 1, "tighten scope");
+      assert.equal(ctx.runtime.getExecution(issue.id).status, "running");
+      await assert.rejects(() => ctx.control.approveArtifact(issue.id, spec.id, 1), /Stop/);
+      assert.equal(ctx.runtime.getArtifact(spec.id)!.approvedAt, null);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("F2: allows re-approving the spec while Plan runs", async () => {
+    const ctx = setup();
+    try {
+      const { issue, spec } = await specOnT1(ctx);
+      await ctx.control.approveArtifact(issue.id, spec.id, 1);
+      await ctx.control.moveCard(issue.id, ctx.plan.id, {});
+      assert.equal(ctx.runtime.getExecution(issue.id).status, "running");
+      assert.equal(ctx.runtime.getExecution(issue.id).stageLaneId, ctx.plan.id);
+      await ctx.control.approveArtifact(issue.id, spec.id, 1);
+      assert.ok(ctx.runtime.getArtifact(spec.id)!.approvedAt);
+      assert.equal(ctx.runtime.getExecution(issue.id).status, "running");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("F2: an approval records a view", async () => {
+    const ctx = setup();
+    try {
+      const { issue, spec } = await specOnT1(ctx);
+      assert.equal(spec.viewedAt, null);
+      await ctx.control.approveArtifact(issue.id, spec.id, 1);
+      const after = ctx.runtime.getArtifact(spec.id)!;
+      assert.ok(after.approvedAt);
+      assert.ok(after.viewedAt);
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("F3: deleting a stage column resets a plan_ready card in it", async () => {
+    const ctx = setup();
+    try {
+      const { issue } = await specOnT1(ctx);
+      assert.equal((await ctx.control.getCard(issue.id))!.attention, "needs_you");
+      ctx.control.deleteCustomLane(ctx.design.id);
+      const card = (await ctx.control.getCard(issue.id))!;
+      assert.notEqual(card.attention, "needs_you");
+      const exec = ctx.runtime.getExecution(issue.id);
+      assert.equal(exec.status, "idle");
+      assert.equal(exec.stageLaneId, null);
+      assert.equal(exec.stageKind, null);
+      assert.equal(exec.stageUpstreamArtifactId, null);
+      assert.equal(exec.stageFeedback, null);
+      assert.equal(ctx.runtime.getCardPlacement(ctx.tracker.scope, issue.id), null);
+      assert.equal(card.displayLane, "queue");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("F4: a plan dispatch after the Plan stage is deleted asks for a Plan stage column", async () => {
+    const ctx = setup();
+    try {
+      const { issue, spec } = await specOnT1(ctx);
+      await ctx.control.approveArtifact(issue.id, spec.id, 1);
+      ctx.control.deleteCustomLane(ctx.design.id);
+      ctx.control.deleteCustomLane(ctx.plan.id);
+      await assert.rejects(() => ctx.control.dispatch(issue.id, "plan"), /Add a Plan stage column/);
+      const card = (await ctx.control.getCard(issue.id))!;
+      assert.equal((card.drops["in_progress"] as { label?: string } | undefined)?.label, "Build · spec v1 (column deleted) not sent");
+    } finally {
+      ctx.runtime.close();
+    }
+  });
+
+  it("F6: a stage dispatch refuses a column that already holds this card's artifact", async () => {
+    const ctx = setup();
+    try {
+      const { issue } = await specOnT1(ctx);
+      const launchedBefore = ctx.bridge.launchedThreads.length;
+      await assert.rejects(
+        () => ctx.control.dispatch(issue.id, "plan", { stageLaneId: ctx.design.id }),
+        /Revise/,
+      );
+      assert.equal(ctx.bridge.launchedThreads.length, launchedBefore);
+      assert.equal(ctx.runtime.getExecution(issue.id).status, "plan_ready");
+    } finally {
+      ctx.runtime.close();
     }
   });
 });
