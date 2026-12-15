@@ -128,12 +128,12 @@ The default board is unchanged. If you want a review step before building, add s
 - **`+ Plan column`:** Queue → **Plan** → In Progress.
 - **`+ Design → Plan`:** Queue → **Design** → **Plan** → In Progress. Design ends in a spec, Plan turns the approved spec into a task-by-task plan, and Build implements it. (Needs two free slots of the 6-column cap.)
 
-**Dropping a card:** Drop a card on a stage column to start that stage. The drag label states the consequence first (for example `Start planning · uses spec v2 · agent, no worktree`). Stages are optional, so you can skip one or go straight to In Progress. Skipping an existing draft asks you to confirm. Moving backward, or back to **Queue**, never launches anything and keeps every artifact. The card stays in its stage column while the agent works and while its spec or plan waits for you.
+**Dropping a card:** Drop a card on a stage column to start that stage. The drag label states the consequence first (for example `Start planning · uses spec v2 · agent, no worktree`). Stages are optional, so you can skip one or go straight to In Progress. Skipping an existing draft asks you to confirm. Moving backward, or back to **Queue**, never launches anything and keeps every artifact. Deleting a stage column does not carry its approved artifacts into Build: they stay readable in the drawer under "Earlier stages", and the drag label names them, for example `spec v1 (column deleted) not sent`. The card stays in its stage column while the agent works and while its spec or plan waits for you.
 
-**Review, Approve, Revise:** Open the card to read the spec or plan in the widened detail drawer. Approval is tied to the exact revision you viewed.
+**Review, Approve, Revise:** Open the card to read the spec or plan in the widened detail drawer. Approval is tied to the exact revision you viewed: approving records the view, and a revision that changed since you opened it is refused.
 - **Approve & start** (`Cmd/Ctrl+Enter`) approves it and launches the next stage or Build, with the approved artifacts in the prompt.
 - **Approve only** (`Shift+Enter`) approves without launching.
-- **Revise** (`r`) sends feedback to the agent and produces a new revision for you to review.
+- **Revise:** `r` focuses the feedback box, and the **Revise** button sends your feedback to the agent, which produces a new revision for you to review.
 - `f` toggles full width, `Esc` closes. On the board, `m` on a focused card opens a **Move to…** menu with the same labels and confirms as dragging.
 
 **Save artifacts to the repo (off by default):** In a stage column's `⋯` settings, set an **artifact path** such as `docs/specs/{date}-{issue}-{slug}.md`. `{date}`, `{issue}` and `{slug}` (from the issue title) are filled in, and the approved file is written and committed as the **first commit of the Build worktree**. Absolute paths, paths outside the worktree, symlink escapes and anything inside `.git` are refused. Nothing is written to GitHub.
