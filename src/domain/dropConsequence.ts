@@ -127,11 +127,15 @@ export function dropConsequence(card: DropCard, target: AnyLaneId, lanes: readon
 
   // Rule 1
   if (targetClass === "queue") {
+    // Orphaned (refused) and Done (reopens the issue) keep today's hints, which say so.
+    if (card.status === "orphaned" || card.lane === "done") return { kind: "legacy", rule: 1 };
     const kept = refs
       .map((r) => stageSnapshots([r], card.artifacts).get(r.id)?.latest ?? null)
       .filter((a): a is CardArtifact => a !== null);
+    // A live agent is stopped and the card stays where it is (plan: "Not adopted from round 6"): say so.
+    const live = card.status === "starting" || card.status === "running" || card.status === "stopping";
     return kept.length > 0
-      ? { kind: "legacy", rule: 1, label: `Return to Queue · keeps ${labels(kept)}` }
+      ? { kind: "legacy", rule: 1, label: `${live ? "Stop agent" : "Return to Queue"} · keeps ${labels(kept)}` }
       : { kind: "legacy", rule: 1 };
   }
 

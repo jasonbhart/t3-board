@@ -97,6 +97,17 @@ describe("dropConsequence table", () => {
     const r = expectKind(run(card({ displayLane: "in_progress", lane: "in_progress" }), "queue"), "legacy", 1);
     assert.equal(r.label, undefined);
   });
+  it("b3: to queue keeps today's hints for orphaned and Done cards, and says Stop for a live agent (AG7)", () => {
+    const arts = [D(2, { approved: true })];
+    const orphaned = expectKind(run(card({ displayLane: DESIGN, status: "orphaned", artifacts: arts }), "queue"), "legacy", 1);
+    assert.equal(orphaned.label, undefined);
+    const done = expectKind(run(card({ lane: "done", displayLane: "done", artifacts: arts }), "queue"), "legacy", 1);
+    assert.equal(done.label, undefined);
+    for (const status of ["starting", "running", "stopping"] as const) {
+      expectKind(run(card({ displayLane: DESIGN, status, artifacts: arts }), "queue"), "legacy", 1, "Stop agent · keeps spec v2");
+    }
+    expectKind(run(card({ displayLane: DESIGN, status: "plan_ready", artifacts: arts }), "queue"), "legacy", 1, "Return to Queue · keeps spec v2");
+  });
   it("c: running in plan to in_review is legacy 3", () => {
     expectKind(run(card({ displayLane: PLAN, status: "running", artifacts: [P(1)] }), "in_review"), "legacy", 3);
   });
