@@ -349,3 +349,19 @@ describe("drawer refresh", () => {
     assert.deepEqual(calls, [{ preventScroll: true }, [2, 7, "backward"]]);
   });
 });
+
+describe("drawer agent summary", () => {
+  const summary = new Function("renderMarkdown", `${grab("agentSummaryHtml")}\nreturn agentSummaryHtml;`)((s: string) => s);
+
+  it("labels questions consistently even when the agent omitted its summary", () => {
+    const question = summary({ status: "needs_you", summary: "Which map radius?" });
+    assert.match(question, />Agent asks</);
+    assert.match(question, /Which map radius\?/);
+    assert.match(summary({ status: "needs_you" }), /Agent asks[\s\S]*waiting for your answer/);
+  });
+
+  it("keeps the progress label for ordinary updates and hides empty updates", () => {
+    assert.match(summary({ status: "running", summary: "Building" }), /Latest Update[\s\S]*Building/);
+    assert.equal(summary({ status: "running" }), "");
+  });
+});

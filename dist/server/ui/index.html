@@ -2284,6 +2284,13 @@
         };
       }
 
+      function agentSummaryHtml(ex) {
+        const waiting = ex.status === "needs_you";
+        if (!waiting && !ex.summary) return "";
+        return `<div class="section-label">${waiting ? "Agent asks" : "Latest Update"}</div>
+          <div class="md">${renderMarkdown(ex.summary || "_The agent is waiting for your answer._")}</div>`;
+      }
+
       function renderReviewDrawer(reset = false, scrollTop = false) {
         const r = review;
         if (!r) return;
@@ -2347,8 +2354,7 @@
         const agentAsks = needsYou
           ? `
             <div>
-              <div class="section-label">Agent asks</div>
-              <div class="md">${renderMarkdown(ex.summary || "_The agent is waiting for your answer._")}</div>
+              ${agentSummaryHtml(ex)}
               ${ex.activeThreadId ? `<textarea id="drawerReplyInput" rows="3" placeholder="Answer the agent… (Cmd/Ctrl+Enter sends)" style="margin-top:8px">${escapeHtml(prevReply)}</textarea>` : ""}
             </div>`
           : "";
@@ -2741,11 +2747,7 @@
           </div>
 
           <div class="detail-body">
-            ${ex.summary ? `
-              <div>
-                <div class="section-label">Latest Update</div>
-                <div class="md">${renderMarkdown(ex.summary)}</div>
-              </div>` : ""}
+            ${ex.status === "needs_you" || ex.summary ? `<div>${agentSummaryHtml(ex)}</div>` : ""}
 
             ${ex.planMarkdown ? `
               <div>
