@@ -85,7 +85,7 @@ idle ──(claimStep)──► starting ──(attachLaunchedThread)──► r
 
 A workflow PR either closes the issue on GitHub or matches the current execution’s Fix PR target ID or reported URL. References from the timeline remain visible in the drawer. Only workflow PRs affect automatic selection, attention, reconciliation and placement. An unmatched reported URL can stand in for a PR for up to ten minutes after the report. A matching GitHub record takes precedence immediately, including closed or merged records.
 
-Within priority and attention groups, Queue uses issue updates, active work uses execution and workflow PR updates, and Done uses the most recent issue closure or closing merge. Undated completions appear under All. PRs today is a separate activity list keyed by PR node ID across filtered cards and uses the PR’s own merge or closure time.
+Within priority and attention groups, Queue uses issue updates, active work uses execution and workflow PR updates, and Done uses the most recent issue closure or closing merge. Done also includes linked merges across the filtered cards, keyed by PR node ID. A completed issue takes the place of its closing PR even when other cards reference that PR. Undated issue completions appear under All. PRs today is a separate activity list keyed by PR node ID across filtered cards and uses the PR’s own merge or closure time.
 
 | Condition | Lane | Attention Bucket |
 |---|---|---|

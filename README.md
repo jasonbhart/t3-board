@@ -80,12 +80,12 @@ T3 Board is deliberately opinionated so it works cleanly on GitHub without custo
 - **Issue-centric (`1 issue = 1 task or deliverable`):** Every card on the board is a **GitHub Issue** (standalone PRs without a linked issue aren't shown). Because the issue body becomes the agent's initial brief for **Plan** and **Build**, writing a clear goal and acceptance criteria directly improves output quality.
 - **Native dependencies & linking:** Use GitHub's native **"Blocked by"** issue dependencies when tasks must run in order (T3 Board enforces them automatically before **Build**), and link PRs with `Closes #N` in the PR description so cards flow smoothly across lanes.
 - **Derived lanes (no manual label choreography):**
-  - **Queue:** Open issues not yet started (drag vertically to prioritize locally).
+  - **Queue:** Open issues not yet started. Choose **Plan**, or **Design** when a configured Design stage can start. Drag to **In Progress** to build, or use **Build** in the drawer or Now view.
   - **In Progress:** Active/paused local agent runs, or issues with an open **draft** PR (WIP).
   - **In Review:** Issues with a **ready** open PR. *(For non-code/doc repos, PRs work great as a clean review diff for Markdown reports or specs—or skip PRs and drag finished tasks straight to **Done** to close the issue.)*
   - **Done:** Closed issues or merged closing PRs (filtered to **Today** by default).
   - **PR relationships:** Closing PRs, agent-reported PRs, and PRs explicitly targeted by Fix PR drive review and progress. Other mentions remain visible in the issue drawer without moving the card or triggering an alert.
-  - **Done dates:** Today starts at local midnight. The 7-day and 30-day filters use rolling windows. Completion uses the latest issue closure or closing PR merge. **PRs today** lists each linked PR merged or closed today once across the filtered cards, including open issues. It covers the loaded board snapshot, so PRs outside that snapshot are omitted.
+  - **Done dates:** Today starts at local midnight. The 7-day and 30-day filters use rolling windows. Today, 7 days, 30 days, and All show completed issues alongside linked merges. A merge that closes an issue appears once under the issue, dated by the latest closure or closing merge. Other merges appear as PR links and leave the issue in its current column. **PRs today** lists each linked PR merged or closed today once across the filtered cards, including open issues. It covers the loaded board snapshot, so PRs outside that snapshot are omitted.
 - **Human-in-the-loop & team-safe:** Agents plan, write on isolated branches, and open PRs—**you** approve plans, mark drafts ready, and merge PRs. Because T3 Board never writes proprietary `stage:*` labels or hidden body metadata, teammates who don't use T3 Code or T3 Board never see bot clutter on GitHub.
 
 ---

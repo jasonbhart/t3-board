@@ -89,8 +89,7 @@ describe("board lifecycle dates", () => {
   const helpers = [
     "startOfLocalTodayMs",
     "cardCompletedAtMs",
-    "matchesDoneFilter",
-    "todayPrActivity",
+    "prActivity",
     "doneGroup",
     "cardActivityMs",
     "sortLaneCards",
@@ -151,7 +150,47 @@ describe("board lifecycle dates", () => {
     const html = view.prActivityHtml(group.items[0]);
     assert.match(html, /&lt;fix&gt;/);
     assert.doesNotMatch(html, /data-card-id|draggable/);
-    assert.equal(ui("today").doneGroup([open]).items.length, 0);
+    const todayGroup = ui("today").doneGroup([open, closed]);
+    assert.equal(todayGroup.items.length, 2);
+    assert.equal(todayGroup.items[0], closed);
+    assert.equal(todayGroup.items[1].pr.id, merged.id);
+    assert.equal(ui("today").doneGroup([open]).items[0].pr.id, merged.id);
+  });
+
+  it("counts a closing merge only under its issue even when another card mentions it", () => {
+    const merge = { ...pr, mergedAt: today };
+    const followUp = { lane: "queue", key: "#2", pullRequests: [{ ...merge, isClosingPr: false }] };
+    const completed = { ...done, key: "#1", pullRequests: [merge] };
+    for (const filter of ["today", "7d", "30d", "all"]) {
+      const group = ui(filter).doneGroup([followUp, completed]);
+      assert.deepEqual(group.items, [completed]);
+      assert.equal(group.countLabel, "1");
+    }
+    assert.equal(ui("prs_today").doneGroup([followUp, completed]).items[0].pr.id, merge.id);
+  });
+
+  it("interleaves standalone merges with issues by date after manual priorities", () => {
+    const daysAgo = (days: number) => new Date(now.getTime() - days * 86400000).toISOString();
+    const open = {
+      lane: "in_progress",
+      key: "#3",
+      pullRequests: [
+        { ...pr, isClosingPr: false, mergedAt: daysAgo(2) },
+        { ...pr, id: "PR2", isClosingPr: false, mergedAt: daysAgo(15) },
+        { ...pr, id: "PR3", isClosingPr: false, mergedAt: old },
+        { id: "PR4", state: "closed", closedAt: today },
+      ],
+    };
+    const pinned = { ...done, priorityRank: 1, closedAt: daysAgo(6) };
+    const cards = [open, pinned, { ...done, closedAt: daysAgo(4) }];
+    const week = ui("7d").doneGroup(cards);
+    assert.equal(week.countLabel, "3/5");
+    assert.equal(week.items[0], pinned);
+    assert.equal(week.items[1].pr.id, "PR1");
+    assert.equal(week.items[2], cards[2]);
+    assert.equal(ui("30d").doneGroup(cards).items.length, 4);
+    assert.equal(ui("all").doneGroup(cards).items.length, 5);
+    assert.equal(ui("today").doneGroup(cards).items.length, 0);
   });
 
   it("orders by workflow PR and execution activity while preserving manual rank", () => {
@@ -181,5 +220,39 @@ describe("board lifecycle dates", () => {
     };
     const earlier = { ...running, updatedAt: today, execution: { status: "running", updatedAt: old } };
     assert.deepEqual(sort("in_progress", [earlier, running]), [running, earlier]);
+  });
+});
+
+describe("Queue actions", () => {
+  const actionsFor = new Function(
+    "state",
+    ["cardDisplayLane", "findLaneDef", "selectPrimaryOpenPr", "escapeHtml", "primaryActionHtml"].map(grab).join("\n") +
+      "\nreturn primaryActionHtml;",
+  );
+  const actions = actionsFor({ lanes: [] });
+  const card = { id: "I_1", lane: "queue", execution: { status: "idle" }, dependencies: [], pullRequests: [] };
+
+  it("offers Design only for an eligible Queue card on a board with a Design stage", () => {
+    const design = { id: "custom:spec", stageKind: "design" };
+    const render = actionsFor({ lanes: [{ id: "custom:plan", stageKind: "plan" }, design] });
+    const eligible = { ...card, drops: { [design.id]: { kind: "launch_stage", label: "Start designing" } } };
+    assert.equal(text(actions(eligible, "board")), "Plan");
+    assert.equal(text(render(eligible, "board")), "DesignPlan");
+    assert.match(render(eligible, "board"), /data-action="design".*data-target-lane="custom:spec"/);
+    assert.equal(text(render(eligible, "now")), "DesignPlanBuild");
+    for (const kind of ["refused", "move", "review"]) {
+      assert.equal(text(render({ ...card, drops: { [design.id]: { kind } } }, "board")), "Plan");
+    }
+  });
+
+  it("keeps Plan on the Queue face and Build in the drawer, Now and custom columns", () => {
+    assert.equal(text(actions(card, "board")), "Plan");
+    assert.equal(text(actions(card, "detail")), "PlanBuild");
+    assert.equal(text(actions(card, "now")), "PlanBuild");
+    assert.equal(text(actions({ ...card, displayLane: "custom:park" }, "board")), "PlanBuild");
+    const planned = { ...card, artifactCount: 1 };
+    assert.equal(actions(planned, "board"), "");
+    assert.match(actions(planned, "detail"), /data-action="build-drop"/);
+    assert.match(actions({ ...card, dependencies: [{ met: false }] }, "detail"), /disabled/);
   });
 });
