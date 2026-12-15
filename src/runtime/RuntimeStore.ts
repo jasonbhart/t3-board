@@ -1,8 +1,10 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, posix } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  ArtifactSource,
+  CardArtifact,
   CardExecution,
   CustomLaneAnchor,
   CustomLaneDropAction,
@@ -11,6 +13,7 @@ import type {
   ExecutionEvent,
   ExecutionMode,
   ExecutionStatus,
+  StageKind,
   TrackerIssue,
   TransitionInstructions,
   TransitionKey,
@@ -27,12 +30,21 @@ export interface ClaimStepInput {
   readonly targetPrNumber?: number | null;
   /** When approving a plan for build, require this exact planRevision atomically. */
   readonly requirePlanRevision?: number;
+  /** Stage-column claim (mode must be "plan"): place the card in this stage lane and record stage context. */
+  readonly stageLaneId?: CustomLaneId | null;
+  readonly stageUpstreamArtifactId?: string | null;
+  readonly stageFeedback?: string | null;
+  /** Approve this artifact revision inside the claim transaction (C10). */
+  readonly approveArtifactId?: string;
+  readonly approveExpectedRevision?: number;
 }
 
 export interface ClaimedStep {
   readonly stepId: string;
   readonly stepToken: string;
   readonly attempt: number;
+  /** The approval this claim wrote (absent when the artifact was already approved), for `revertClaimApproval`. */
+  readonly approved?: { readonly artifactId: string; readonly approvedAt: string };
 }
 
 export interface VerifiedStepToken {
@@ -48,6 +60,74 @@ export interface StoredReceipt {
   readonly reportedStatus: string;
   readonly payloadHash: string;
   readonly responseJson: string;
+}
+
+const MAX_CUSTOM_LANES = 6;
+
+interface CustomLaneRow {
+  lane_id: string;
+  label: string;
+  anchor: string;
+  position: number;
+  on_drop: string;
+  instruction: string;
+  stage_kind: string | null;
+  artifact_path: string | null;
+}
+
+function isStageKind(value: unknown): value is StageKind {
+  return value === "design" || value === "plan";
+}
+
+interface ArtifactRow {
+  id: string;
+  scope: string;
+  card_id: string;
+  lane_id: string;
+  stage_kind: string;
+  revision: number;
+  markdown: string;
+  source: string;
+  feedback: string | null;
+  thread_id: string | null;
+  thread_url: string | null;
+  upstream_artifact_id: string | null;
+  viewed_at: string | null;
+  approved_at: string | null;
+  created_at: string;
+}
+
+function mapArtifactRow(r: ArtifactRow): CardArtifact {
+  return {
+    id: r.id,
+    scope: r.scope,
+    cardId: r.card_id,
+    laneId: r.lane_id as CustomLaneId,
+    stageKind: r.stage_kind as StageKind,
+    revision: Number(r.revision),
+    markdown: r.markdown,
+    source: r.source as ArtifactSource,
+    feedback: r.feedback,
+    threadId: r.thread_id,
+    threadUrl: r.thread_url,
+    upstreamArtifactId: r.upstream_artifact_id,
+    viewedAt: r.viewed_at,
+    approvedAt: r.approved_at,
+    createdAt: r.created_at,
+  };
+}
+
+function mapCustomLaneRow(r: CustomLaneRow): CustomLaneRecord {
+  return {
+    id: r.lane_id as CustomLaneId,
+    label: r.label,
+    anchor: isCustomLaneAnchor(r.anchor) ? r.anchor : "after_queue",
+    position: Number(r.position ?? 0),
+    onDrop: isCustomLaneDropAction(r.on_drop) ? r.on_drop : "park",
+    instruction: r.instruction ?? "",
+    stageKind: isStageKind(r.stage_kind) ? r.stage_kind : null,
+    artifactPath: r.artifact_path ? String(r.artifact_path) : null,
+  };
 }
 
 export function sha256Hex(value: string): string {
@@ -166,6 +246,13 @@ export class RuntimeStore {
         PRIMARY KEY (scope, lane_id)
       );
 
+      CREATE TABLE IF NOT EXISTS card_artifacts(
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL, card_id TEXT NOT NULL, lane_id TEXT NOT NULL,
+        stage_kind TEXT NOT NULL, revision INTEGER NOT NULL, markdown TEXT NOT NULL,
+        source TEXT NOT NULL, feedback TEXT, thread_id TEXT, thread_url TEXT, upstream_artifact_id TEXT,
+        viewed_at TEXT, approved_at TEXT, created_at TEXT NOT NULL,
+        UNIQUE(card_id, lane_id, revision));
+
       CREATE TABLE IF NOT EXISTS card_placements (
         scope TEXT NOT NULL,
         card_id TEXT NOT NULL,
@@ -194,6 +281,12 @@ export class RuntimeStore {
     this.ensureColumn("step_receipts", "response_json", "TEXT NOT NULL DEFAULT ''");
     // System lane a drag-reorder rank was set in (legacy rows: NULL, treated as `queue`)
     this.ensureColumn("card_priorities", "lane", "TEXT");
+    this.ensureColumn("custom_lanes", "stage_kind", "TEXT");
+    this.ensureColumn("custom_lanes", "artifact_path", "TEXT");
+    this.ensureColumn("card_execution", "stage_lane_id", "TEXT");
+    this.ensureColumn("card_execution", "stage_kind", "TEXT");
+    this.ensureColumn("card_execution", "stage_upstream_artifact_id", "TEXT");
+    this.ensureColumn("card_execution", "stage_feedback", "TEXT");
   }
 
   private ensureColumn(table: string, col: string, definition: string): void {
@@ -425,53 +518,110 @@ export class RuntimeStore {
   listCustomLanes(scope: string): readonly CustomLaneRecord[] {
     const rows = this.db
       .prepare(
-        `SELECT lane_id, label, anchor, position, on_drop, instruction
+        `SELECT lane_id, label, anchor, position, on_drop, instruction, stage_kind, artifact_path
          FROM custom_lanes WHERE scope = ?
          ORDER BY position ASC, lane_id ASC`,
       )
-      .all(scope) as {
-      lane_id: string;
-      label: string;
-      anchor: string;
-      position: number;
-      on_drop: string;
-      instruction: string;
-    }[];
-    return rows.map((r) => ({
-      id: r.lane_id as CustomLaneId,
-      label: r.label,
-      anchor: isCustomLaneAnchor(r.anchor) ? r.anchor : "after_queue",
-      position: Number(r.position ?? 0),
-      onDrop: isCustomLaneDropAction(r.on_drop) ? r.on_drop : "park",
-      instruction: r.instruction ?? "",
-    }));
+      .all(scope) as unknown as CustomLaneRow[];
+    return rows.map(mapCustomLaneRow);
   }
 
   getCustomLane(scope: string, laneId: string): CustomLaneRecord | null {
     const row = this.db
       .prepare(
-        `SELECT lane_id, label, anchor, position, on_drop, instruction
+        `SELECT lane_id, label, anchor, position, on_drop, instruction, stage_kind, artifact_path
          FROM custom_lanes WHERE scope = ? AND lane_id = ?`,
       )
-      .get(scope, laneId) as
-      | {
-          lane_id: string;
-          label: string;
-          anchor: string;
-          position: number;
-          on_drop: string;
-          instruction: string;
-        }
-      | undefined;
-    if (!row) return null;
-    return {
-      id: row.lane_id as CustomLaneId,
-      label: row.label,
-      anchor: isCustomLaneAnchor(row.anchor) ? row.anchor : "after_queue",
-      position: Number(row.position ?? 0),
-      onDrop: isCustomLaneDropAction(row.on_drop) ? row.on_drop : "park",
-      instruction: row.instruction ?? "",
-    };
+      .get(scope, laneId) as unknown as CustomLaneRow | undefined;
+    return row ? mapCustomLaneRow(row) : null;
+  }
+
+  /** Validate an artifact path template and ensure no other stage lane in the scope uses it. */
+  private validateArtifactPath(
+    scope: string,
+    raw: string | null | undefined,
+    selfLaneId: string | null,
+  ): string | null {
+    if (raw === null || raw === undefined) return null;
+    const p = raw.trim();
+    if (!p) return null;
+    const segments = p.split(/[\\/]/);
+    if (
+      p.length > 200 ||
+      p.includes("\0") ||
+      p.startsWith("/") ||
+      p.startsWith("\\") ||
+      /^[A-Za-z]:/.test(p) ||
+      segments.some((seg) => seg === "..")
+    ) {
+      throw new Error("Invalid artifact path: it must be relative and must not contain '..'.");
+    }
+    if (segments.some((seg) => seg.toLowerCase() === ".git")) {
+      throw new Error("Invalid artifact path: it must not write inside a .git directory.");
+    }
+    // Compare normalized forms, so `docs/./x.md` and `docs/x.md` are the same file.
+    const norm = (s: string) => posix.normalize(s.trim());
+    const others = this.db
+      .prepare(
+        `SELECT artifact_path FROM custom_lanes
+         WHERE scope = ? AND stage_kind IS NOT NULL AND artifact_path IS NOT NULL AND lane_id != ?`,
+      )
+      .all(scope, selfLaneId ?? "") as { artifact_path: string }[];
+    if (others.some((r) => norm(String(r.artifact_path)) === norm(p))) {
+      throw new Error("Invalid artifact path: another stage column already uses this path.");
+    }
+    return p;
+  }
+
+  /** Insert a lane inside an already-open transaction. */
+  private insertCustomLaneTx(
+    scope: string,
+    input: {
+      readonly label: string;
+      readonly anchor?: CustomLaneAnchor;
+      readonly onDrop?: CustomLaneDropAction;
+      readonly instruction?: string;
+      readonly stageKind?: StageKind | null;
+      readonly artifactPath?: string | null;
+    },
+  ): CustomLaneRecord {
+    const label = input.label.trim();
+    if (!label || label.length > 40) {
+      throw new Error("Column name must be between 1 and 40 characters.");
+    }
+    const anchor: CustomLaneAnchor =
+      input.anchor && isCustomLaneAnchor(input.anchor) ? input.anchor : "after_queue";
+    const stageKind: StageKind | null = isStageKind(input.stageKind) ? input.stageKind : null;
+    if (stageKind && anchor !== "after_queue") {
+      throw new Error("Stage columns must be placed after Queue");
+    }
+    const onDrop: CustomLaneDropAction = stageKind
+      ? "plan"
+      : input.onDrop && isCustomLaneDropAction(input.onDrop)
+        ? input.onDrop
+        : "park";
+    const instruction = (input.instruction ?? "").trim().slice(0, 4000);
+    const validatedPath = this.validateArtifactPath(scope, input.artifactPath, null);
+    const artifactPath = stageKind ? validatedPath : null;
+
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM custom_lanes WHERE scope = ?`)
+      .get(scope) as { cnt: number };
+    if (Number(countRow.cnt ?? 0) >= MAX_CUSTOM_LANES) {
+      throw new Error("Maximum of 6 custom columns per project reached.");
+    }
+    const posRow = this.db
+      .prepare(`SELECT COALESCE(MAX(position), -1) + 1 AS nextPos FROM custom_lanes WHERE scope = ? AND anchor = ?`)
+      .get(scope, anchor) as { nextPos: number };
+    const laneId = `custom:${randomBytes(4).toString("hex")}` as CustomLaneId;
+    const position = Number(posRow.nextPos ?? 0);
+    this.db
+      .prepare(
+        `INSERT INTO custom_lanes (scope, lane_id, label, anchor, position, on_drop, instruction, stage_kind, artifact_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(scope, laneId, label, anchor, position, onDrop, instruction, stageKind, artifactPath);
+    return { id: laneId, label, anchor, position, onDrop, instruction, stageKind, artifactPath };
   }
 
   createCustomLane(
@@ -481,39 +631,43 @@ export class RuntimeStore {
       readonly anchor?: CustomLaneAnchor;
       readonly onDrop?: CustomLaneDropAction;
       readonly instruction?: string;
+      readonly stageKind?: StageKind | null;
+      readonly artifactPath?: string | null;
     },
   ): CustomLaneRecord {
-    const label = input.label.trim();
-    if (!label || label.length > 40) {
-      throw new Error("Column name must be between 1 and 40 characters.");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const lane = this.insertCustomLaneTx(scope, input);
+      this.db.exec("COMMIT");
+      return lane;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
     }
-    const anchor: CustomLaneAnchor =
-      input.anchor && isCustomLaneAnchor(input.anchor) ? input.anchor : "after_queue";
-    const onDrop: CustomLaneDropAction =
-      input.onDrop && isCustomLaneDropAction(input.onDrop) ? input.onDrop : "park";
-    const instruction = (input.instruction ?? "").trim().slice(0, 4000);
+  }
 
+  /** Create the Plan (or Design + Plan) stage columns atomically. */
+  createStagePreset(scope: string, preset: "plan" | "design_plan"): readonly CustomLaneRecord[] {
+    const kinds: readonly StageKind[] = preset === "plan" ? ["plan"] : ["design", "plan"];
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const countRow = this.db
         .prepare(`SELECT COUNT(*) AS cnt FROM custom_lanes WHERE scope = ?`)
         .get(scope) as { cnt: number };
-      if (Number(countRow.cnt ?? 0) >= 6) {
-        throw new Error("Maximum of 6 custom columns per project reached.");
+      const free = MAX_CUSTOM_LANES - Number(countRow.cnt ?? 0);
+      if (free < kinds.length) {
+        throw new Error(`Needs ${kinds.length} free columns (have ${Math.max(free, 0)})`);
       }
-      const posRow = this.db
-        .prepare(`SELECT COALESCE(MAX(position), -1) + 1 AS nextPos FROM custom_lanes WHERE scope = ? AND anchor = ?`)
-        .get(scope, anchor) as { nextPos: number };
-      const laneId = `custom:${randomBytes(4).toString("hex")}` as CustomLaneId;
-      const position = Number(posRow.nextPos ?? 0);
-      this.db
-        .prepare(
-          `INSERT INTO custom_lanes (scope, lane_id, label, anchor, position, on_drop, instruction)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(scope, laneId, label, anchor, position, onDrop, instruction);
+      const lanes = kinds.map((kind) =>
+        this.insertCustomLaneTx(scope, {
+          label: kind === "design" ? "Design" : "Plan",
+          anchor: "after_queue",
+          onDrop: "plan",
+          stageKind: kind,
+        }),
+      );
       this.db.exec("COMMIT");
-      return { id: laneId, label, anchor, position, onDrop, instruction };
+      return lanes;
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
@@ -528,6 +682,7 @@ export class RuntimeStore {
       readonly anchor?: CustomLaneAnchor;
       readonly onDrop?: CustomLaneDropAction;
       readonly instruction?: string;
+      readonly artifactPath?: string | null;
     },
   ): CustomLaneRecord {
     this.db.exec("BEGIN IMMEDIATE");
@@ -546,10 +701,21 @@ export class RuntimeStore {
         patch.onDrop !== undefined && isCustomLaneDropAction(patch.onDrop)
           ? patch.onDrop
           : existing.onDrop;
+      if (existing.stageKind && anchor !== existing.anchor) {
+        throw new Error("Stage columns cannot be moved.");
+      }
+      if (existing.stageKind && onDrop !== existing.onDrop) {
+        throw new Error("Stage columns always plan on drop.");
+      }
       const instruction =
         patch.instruction !== undefined
           ? patch.instruction.trim().slice(0, 4000)
           : existing.instruction;
+      let artifactPath = existing.artifactPath;
+      if (patch.artifactPath !== undefined) {
+        const validated = this.validateArtifactPath(scope, patch.artifactPath, laneId);
+        artifactPath = existing.stageKind ? validated : null;
+      }
 
       let position = existing.position;
       if (anchor !== existing.anchor) {
@@ -562,12 +728,21 @@ export class RuntimeStore {
       this.db
         .prepare(
           `UPDATE custom_lanes
-           SET label = ?, anchor = ?, position = ?, on_drop = ?, instruction = ?
+           SET label = ?, anchor = ?, position = ?, on_drop = ?, instruction = ?, artifact_path = ?
            WHERE scope = ? AND lane_id = ?`,
         )
-        .run(label, anchor, position, onDrop, instruction, scope, laneId);
+        .run(label, anchor, position, onDrop, instruction, artifactPath, scope, laneId);
       this.db.exec("COMMIT");
-      return { id: existing.id, label, anchor, position, onDrop, instruction };
+      return {
+        id: existing.id,
+        label,
+        anchor,
+        position,
+        onDrop,
+        instruction,
+        stageKind: existing.stageKind,
+        artifactPath,
+      };
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
@@ -577,10 +752,30 @@ export class RuntimeStore {
   deleteCustomLane(scope: string, laneId: string): { readonly deleted: boolean; readonly returnedCards: number } {
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const busy = this.db
+        .prepare(
+          `SELECT 1 AS found FROM card_execution
+           WHERE scope = ? AND stage_lane_id = ?
+             AND status IN ('starting', 'running', 'stopping', 'needs_you') LIMIT 1`,
+        )
+        .get(scope, laneId) as { found?: number } | undefined;
+      if (busy?.found === 1) {
+        throw new Error("Stop the agent in this column first");
+      }
       const countRow = this.db
         .prepare(`SELECT COUNT(*) AS cnt FROM card_placements WHERE scope = ? AND lane_id = ?`)
         .get(scope, laneId) as { cnt: number };
       const returnedCards = Number(countRow.cnt ?? 0);
+      // A card that rested in this stage (ready, stopped or failed) would keep a dead stage step and stay
+      // `needs_you`: return it to idle with no stage lane. The FK cascade also drops placements; this is explicit.
+      this.db
+        .prepare(
+          `UPDATE card_execution SET status = 'idle', step_token_hash = NULL, summary = NULL,
+             stage_lane_id = NULL, stage_kind = NULL, stage_upstream_artifact_id = NULL, stage_feedback = NULL
+           WHERE scope = ? AND stage_lane_id = ? AND status IN ('plan_ready', 'stopped', 'failed')`,
+        )
+        .run(scope, laneId);
+      this.db.prepare(`DELETE FROM card_placements WHERE scope = ? AND lane_id = ?`).run(scope, laneId);
       const res = this.db
         .prepare(`DELETE FROM custom_lanes WHERE scope = ? AND lane_id = ?`)
         .run(scope, laneId);
@@ -763,6 +958,10 @@ export class RuntimeStore {
         targetPrId: null,
         targetPrNumber: null,
         reportedPrUrl: null,
+        stageLaneId: null,
+        stageKind: null,
+        stageUpstreamArtifactId: null,
+        stageFeedback: null,
         costUsd: 0,
         startedAt: null,
         updatedAt: new Date(0).toISOString(),
@@ -788,6 +987,12 @@ export class RuntimeStore {
       targetPrId: row["target_pr_id"] ? String(row["target_pr_id"]) : null,
       targetPrNumber: typeof row["target_pr_number"] === "number" ? row["target_pr_number"] : null,
       reportedPrUrl: row["reported_pr_url"] ? String(row["reported_pr_url"]) : null,
+      stageLaneId: row["stage_lane_id"] ? (String(row["stage_lane_id"]) as CustomLaneId) : null,
+      stageKind: isStageKind(row["stage_kind"]) ? row["stage_kind"] : null,
+      stageUpstreamArtifactId: row["stage_upstream_artifact_id"]
+        ? String(row["stage_upstream_artifact_id"])
+        : null,
+      stageFeedback: row["stage_feedback"] ? String(row["stage_feedback"]) : null,
       costUsd: Number(row["cost_usd"] ?? 0),
       startedAt: row["started_at"] ? String(row["started_at"]) : null,
       updatedAt: String(row["updated_at"]),
@@ -836,6 +1041,30 @@ export class RuntimeStore {
         );
       }
 
+      let approved: ClaimedStep["approved"];
+      if (input.approveArtifactId !== undefined) {
+        const approvedAtOf = (id: string) =>
+          (this.db.prepare(`SELECT approved_at FROM card_artifacts WHERE id = ?`).get(id) as
+            | { approved_at: string | null }
+            | undefined)?.approved_at ?? null;
+        const prior = approvedAtOf(input.approveArtifactId);
+        this.setArtifactApprovedTx(input.approveArtifactId, input.approveExpectedRevision ?? -1);
+        const written = approvedAtOf(input.approveArtifactId);
+        if (prior === null && written !== null) approved = { artifactId: input.approveArtifactId, approvedAt: written };
+      }
+
+      let stageKind: string | null = null;
+      if (input.stageLaneId) {
+        if (input.mode !== "plan") {
+          throw new Error("A stage column can only be claimed in plan mode.");
+        }
+        const stageLane = this.getCustomLane(input.scope, input.stageLaneId);
+        if (!stageLane || !stageLane.stageKind) {
+          throw new Error(`Stage column not found: ${input.stageLaneId}`);
+        }
+        stageKind = stageLane.stageKind;
+      }
+
       const curPlanRev = Number(existing?.["plan_revision"] ?? 0);
       let nextApprovedRev: number | null =
         typeof existing?.["approved_plan_revision"] === "number"
@@ -860,8 +1089,9 @@ export class RuntimeStore {
             card_id, scope, status, mode, step_id, step_token_hash, attempt, summary,
             plan_revision, approved_plan_revision,
             active_thread_id, active_thread_url, reported_pr_url,
-            target_pr_id, target_pr_number, started_at, updated_at
-          ) VALUES (?, ?, 'starting', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)
+            target_pr_id, target_pr_number, started_at, updated_at,
+            stage_lane_id, stage_kind, stage_upstream_artifact_id, stage_feedback
+          ) VALUES (?, ?, 'starting', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(card_id) DO UPDATE SET
             scope = excluded.scope,
             status = 'starting',
@@ -877,7 +1107,11 @@ export class RuntimeStore {
             target_pr_id = excluded.target_pr_id,
             target_pr_number = excluded.target_pr_number,
             started_at = excluded.started_at,
-            updated_at = excluded.updated_at`,
+            updated_at = excluded.updated_at,
+            stage_lane_id = excluded.stage_lane_id,
+            stage_kind = excluded.stage_kind,
+            stage_upstream_artifact_id = excluded.stage_upstream_artifact_id,
+            stage_feedback = excluded.stage_feedback`,
         )
         .run(
           input.cardId,
@@ -893,16 +1127,139 @@ export class RuntimeStore {
           input.targetPrNumber ?? null,
           now,
           now,
+          input.stageLaneId ?? null,
+          stageKind,
+          input.stageLaneId ? (input.stageUpstreamArtifactId ?? null) : null,
+          input.stageLaneId ? (input.stageFeedback ?? null) : null,
         );
 
       if (input.requirePlanRevision !== undefined) {
         this.appendEventInTx(input.cardId, "approved", `Approved plan revision #${curPlanRev}`);
       }
-      // Clear any custom column placement atomically when execution starts
-      this.db.prepare(`DELETE FROM card_placements WHERE scope = ? AND card_id = ?`).run(input.scope, input.cardId);
+      if (input.stageLaneId) {
+        this.upsertPlacementTx(input.scope, input.cardId, input.stageLaneId);
+      } else {
+        // Clear any custom column placement atomically when execution starts
+        this.db.prepare(`DELETE FROM card_placements WHERE scope = ? AND card_id = ?`).run(input.scope, input.cardId);
+      }
       this.appendEventInTx(input.cardId, "dispatched", `Dispatched ${input.mode} (attempt #${nextAttempt})`);
       this.db.exec("COMMIT");
-      return { stepId, stepToken, attempt: nextAttempt };
+      return approved ? { stepId, stepToken, attempt: nextAttempt, approved } : { stepId, stepToken, attempt: nextAttempt };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /**
+   * Revise (spec §3.5): claim a `plan` step that continues the artifact's own thread in its stage lane.
+   * Accepts `plan_ready`, `idle`, `stopped` or `failed` only, never a card with a worktree, an open PR
+   * or in Done (C11), and only for the lane's latest revision at `expectedRevision`.
+   */
+  claimReviseStep(input: {
+    readonly scope: string;
+    readonly cardId: string;
+    readonly cardLabel?: string;
+    readonly artifactId: string;
+    readonly expectedRevision: number;
+    readonly upstreamArtifactId: string | null;
+    readonly feedback: string;
+    readonly hasWorktreeOrPrOrClosed: boolean;
+  }): ClaimedStep & { readonly threadId: string | null } {
+    const now = new Date().toISOString();
+    const stepId = `step_${randomUUID().slice(0, 12)}`;
+    const stepToken = randomBytes(24).toString("base64url");
+    const tokenHash = sha256Hex(stepToken);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const label = input.cardLabel ?? input.cardId;
+      const existing = this.db
+        .prepare(`SELECT status, attempt FROM card_execution WHERE card_id = ?`)
+        .get(input.cardId) as { status?: string; attempt?: number } | undefined;
+      const curStatus = existing?.status ?? "idle";
+      if (curStatus === "orphaned") {
+        throw new Error(`${label} has an unconfirmed orphaned thread. Confirm stop before revising.`);
+      }
+      if (curStatus === "starting" || curStatus === "running" || curStatus === "stopping") {
+        throw new Error(`${label} already has an active step (${curStatus}).`);
+      }
+      if (curStatus !== "plan_ready" && curStatus !== "idle" && curStatus !== "stopped" && curStatus !== "failed") {
+        throw new Error(`Cannot revise ${label} while it is ${curStatus}.`);
+      }
+      if (input.hasWorktreeOrPrOrClosed) {
+        throw new Error(`Cannot revise ${label}: it already has a worktree, an open PR or is closed.`);
+      }
+
+      const row = this.db.prepare(`SELECT * FROM card_artifacts WHERE id = ?`).get(input.artifactId) as unknown as
+        | ArtifactRow
+        | undefined;
+      if (!row || row.card_id !== input.cardId) throw new Error(`Artifact ${input.artifactId} not found.`);
+      const maxRow = this.db
+        .prepare(`SELECT MAX(revision) AS rev FROM card_artifacts WHERE card_id = ? AND lane_id = ?`)
+        .get(row.card_id, row.lane_id) as { rev: number };
+      if (Number(maxRow.rev) !== row.revision || row.revision !== input.expectedRevision) {
+        throw new Error(
+          `Artifact revision changed (expected v${input.expectedRevision}, latest is v${Number(maxRow.rev)}).`,
+        );
+      }
+      const stageLane = this.getCustomLane(input.scope, row.lane_id);
+      if (!stageLane || !stageLane.stageKind) {
+        throw new Error(`Stage column not found: ${row.lane_id}`);
+      }
+
+      const nextAttempt = Number(existing?.attempt ?? 0) + 1;
+      this.db
+        .prepare(
+          `INSERT INTO card_execution (
+            card_id, scope, status, mode, step_id, step_token_hash, attempt, summary,
+            active_thread_id, active_thread_url, reported_pr_url, target_pr_id, target_pr_number,
+            started_at, updated_at, stage_lane_id, stage_kind, stage_upstream_artifact_id, stage_feedback
+          ) VALUES (?, ?, 'starting', 'plan', ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(card_id) DO UPDATE SET
+            scope = excluded.scope,
+            status = 'starting',
+            mode = 'plan',
+            step_id = excluded.step_id,
+            step_token_hash = excluded.step_token_hash,
+            attempt = excluded.attempt,
+            summary = excluded.summary,
+            active_thread_id = excluded.active_thread_id,
+            active_thread_url = excluded.active_thread_url,
+            reported_pr_url = NULL,
+            target_pr_id = NULL,
+            target_pr_number = NULL,
+            started_at = excluded.started_at,
+            updated_at = excluded.updated_at,
+            stage_lane_id = excluded.stage_lane_id,
+            stage_kind = excluded.stage_kind,
+            stage_upstream_artifact_id = excluded.stage_upstream_artifact_id,
+            stage_feedback = excluded.stage_feedback`,
+        )
+        .run(
+          input.cardId,
+          input.scope,
+          stepId,
+          tokenHash,
+          nextAttempt,
+          `Revising ${row.stage_kind === "design" ? "spec" : "plan"} v${row.revision} (attempt ${nextAttempt})…`,
+          row.thread_id,
+          row.thread_url,
+          now,
+          now,
+          row.lane_id,
+          stageLane.stageKind,
+          input.upstreamArtifactId,
+          input.feedback,
+        );
+      this.upsertPlacementTx(input.scope, input.cardId, row.lane_id as CustomLaneId);
+      this.appendEventInTx(
+        input.cardId,
+        "dispatched",
+        `Revise ${row.stage_kind === "design" ? "spec" : "plan"} v${row.revision} (attempt #${nextAttempt})`,
+      );
+      this.db.exec("COMMIT");
+      return { stepId, stepToken, attempt: nextAttempt, threadId: row.thread_id };
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
@@ -932,7 +1289,7 @@ export class RuntimeStore {
     try {
       const existing = this.db
         .prepare(
-          `SELECT status, mode, attempt, active_thread_id, active_thread_url
+          `SELECT status, mode, attempt, active_thread_id, active_thread_url, stage_lane_id
            FROM card_execution WHERE card_id = ?`,
         )
         .get(input.cardId) as Record<string, unknown> | undefined;
@@ -974,8 +1331,19 @@ export class RuntimeStore {
           input.cardId,
         );
 
-      // Clear any custom column placement atomically when resuming into active execution
-      this.db.prepare(`DELETE FROM card_placements WHERE scope = ? AND card_id = ?`).run(input.scope, input.cardId);
+      // A stage step resumes in its own column (also when it was parked, C9); any other resume leaves the custom column.
+      const stageLaneId = existing?.["stage_lane_id"] ? (String(existing["stage_lane_id"]) as CustomLaneId) : null;
+      if (stageLaneId === null) {
+        this.db.prepare(`DELETE FROM card_placements WHERE scope = ? AND card_id = ?`).run(input.scope, input.cardId);
+      } else {
+        const placed = this.db
+          .prepare(`SELECT lane_id FROM card_placements WHERE scope = ? AND card_id = ?`)
+          .get(input.scope, input.cardId) as { lane_id: string } | undefined;
+        // A deleted stage column (an orphaned step keeps its stage through the deletion) has nowhere to go back to.
+        if (placed?.lane_id !== stageLaneId && this.getCustomLane(input.scope, stageLaneId)) {
+          this.upsertPlacementTx(input.scope, input.cardId, stageLaneId);
+        }
+      }
       this.appendEventInTx(input.cardId, "dispatched", `Resumed existing ${mode} thread (attempt #${nextAttempt})`);
       this.db.exec("COMMIT");
       return { stepId, stepToken, attempt: nextAttempt, mode, threadId, threadUrl };
@@ -1112,7 +1480,19 @@ export class RuntimeStore {
     }
   }
 
-  markLaunchFailed(cardId: string, stepId: string, sanitizedMessage: string): void {
+  /**
+   * Take back the approval a claim wrote, once its launch failed before any thread received it (C10).
+   * Only that exact approval is cleared; the view it recorded stays. Returns whether it was cleared.
+   */
+  revertClaimApproval(approved: NonNullable<ClaimedStep["approved"]>): boolean {
+    const res = this.db
+      .prepare(`UPDATE card_artifacts SET approved_at = NULL WHERE id = ? AND approved_at = ?`)
+      .run(approved.artifactId, approved.approvedAt);
+    return Number(res.changes) > 0;
+  }
+
+  /** Returns false when the step is no longer `starting` (a Stop got there first): nothing was changed. */
+  markLaunchFailed(cardId: string, stepId: string, sanitizedMessage: string): boolean {
     const now = new Date().toISOString();
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1123,10 +1503,12 @@ export class RuntimeStore {
            WHERE card_id = ? AND step_id = ? AND status = 'starting'`,
         )
         .run(sanitizedMessage, now, cardId, stepId);
-      if (Number(res.changes) > 0) {
+      const changed = Number(res.changes) > 0;
+      if (changed) {
         this.appendEventInTx(cardId, "error", `Launch failed: ${sanitizedMessage}`);
       }
       this.db.exec("COMMIT");
+      return changed;
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
@@ -1284,6 +1666,8 @@ export class RuntimeStore {
                step_token_hash = NULL,
                summary = NULL,
                reported_pr_url = NULL,
+               stage_lane_id = NULL, stage_kind = NULL,
+               stage_upstream_artifact_id = NULL, stage_feedback = NULL,
                updated_at = ?
            WHERE card_id = ?`,
         )
@@ -1295,6 +1679,23 @@ export class RuntimeStore {
       throw err;
     }
     return this.getExecution(cardId);
+  }
+
+  /**
+   * A manual move re-bases the card: finished (`plan_ready`/`stopped`/`failed`) executions return to
+   * `idle` and drop stage context. Active and `orphaned` executions are untouched. Placements are not touched.
+   */
+  resetAfterMove(cardId: string): void {
+    this.db
+      .prepare(
+        `UPDATE card_execution
+         SET status = 'idle', step_token_hash = NULL, summary = NULL, reported_pr_url = NULL,
+             stage_lane_id = NULL, stage_kind = NULL,
+             stage_upstream_artifact_id = NULL, stage_feedback = NULL,
+             updated_at = ?
+         WHERE card_id = ? AND status IN ('plan_ready', 'stopped', 'failed')`,
+      )
+      .run(new Date().toISOString(), cardId);
   }
 
   clearWorktreeMetadata(cardId: string): CardExecution {
@@ -1396,8 +1797,26 @@ export class RuntimeStore {
       }
 
       const current = this.db
-        .prepare(`SELECT step_id, mode, status, plan_revision FROM card_execution WHERE card_id = ?`)
-        .get(input.cardId) as { step_id?: string; mode?: string; status?: string; plan_revision?: number } | undefined;
+        .prepare(
+          `SELECT step_id, mode, status, plan_revision, scope, stage_lane_id, stage_kind,
+                  stage_upstream_artifact_id, stage_feedback, active_thread_id, active_thread_url
+           FROM card_execution WHERE card_id = ?`,
+        )
+        .get(input.cardId) as
+        | {
+            step_id?: string;
+            mode?: string;
+            status?: string;
+            plan_revision?: number;
+            scope?: string;
+            stage_lane_id?: string | null;
+            stage_kind?: string | null;
+            stage_upstream_artifact_id?: string | null;
+            stage_feedback?: string | null;
+            active_thread_id?: string | null;
+            active_thread_url?: string | null;
+          }
+        | undefined;
       if (
         !current ||
         current.step_id !== input.stepId ||
@@ -1405,6 +1824,14 @@ export class RuntimeStore {
       ) {
         this.db.exec("COMMIT");
         return { applied: false, execution: this.getExecution(input.cardId) };
+      }
+
+      if (
+        input.nextStatus === "plan_ready" &&
+        current.stage_lane_id &&
+        !input.planMarkdown?.trim()
+      ) {
+        throw new Error("plan_ready for a stage step requires planMarkdown");
       }
 
       this.db
@@ -1424,8 +1851,13 @@ export class RuntimeStore {
         );
 
       // STRICT INVARIANT: ONLY a `plan` step reporting `plan_ready` may mutate `plan_markdown`!
+      const isStageReport =
+        input.nextStatus === "plan_ready" && Boolean(current.stage_lane_id) && isStageKind(current.stage_kind);
       const allowPlanMutation =
-        current.mode === "plan" && input.nextStatus === "plan_ready" && Boolean(input.planMarkdown?.trim());
+        !isStageReport &&
+        current.mode === "plan" &&
+        input.nextStatus === "plan_ready" &&
+        Boolean(input.planMarkdown?.trim());
       const nextPlanRev = allowPlanMutation
         ? Number(current.plan_revision ?? 0) + 1
         : Number(current.plan_revision ?? 0);
@@ -1457,6 +1889,21 @@ export class RuntimeStore {
           input.stepId,
         );
 
+      if (isStageReport && isStageKind(current.stage_kind)) {
+        this.insertArtifactTx({
+          scope: String(current.scope),
+          cardId: input.cardId,
+          laneId: String(current.stage_lane_id) as CustomLaneId,
+          stageKind: current.stage_kind,
+          markdown: input.planMarkdown ?? "",
+          source: "agent",
+          feedback: current.stage_feedback ?? null,
+          threadId: current.active_thread_id ?? null,
+          threadUrl: current.active_thread_url ?? null,
+          upstreamArtifactId: current.stage_upstream_artifact_id ?? null,
+        });
+      }
+
       this.appendEventInTx(input.cardId, "status_report", `[${input.nextStatus}] ${input.summary}`);
       this.db.exec("COMMIT");
       return { applied: true, execution: this.getExecution(input.cardId) };
@@ -1464,6 +1911,140 @@ export class RuntimeStore {
       this.db.exec("ROLLBACK");
       throw err;
     }
+  }
+
+  insertArtifact(
+    input: Omit<CardArtifact, "id" | "revision" | "createdAt" | "viewedAt" | "approvedAt">,
+  ): CardArtifact {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const id = this.insertArtifactTx(input);
+      this.db.exec("COMMIT");
+      return this.getArtifact(id)!;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /** Non-transactional body of `insertArtifact`; the caller owns the surrounding transaction. */
+  private insertArtifactTx(
+    input: Omit<CardArtifact, "id" | "revision" | "createdAt" | "viewedAt" | "approvedAt">,
+  ): string {
+    const id = `art_${randomUUID().slice(0, 12)}`;
+    const now = new Date().toISOString();
+    const row = this.db
+      .prepare(`SELECT COALESCE(MAX(revision), 0) AS rev FROM card_artifacts WHERE card_id = ? AND lane_id = ?`)
+      .get(input.cardId, input.laneId) as { rev: number };
+    const revision = Number(row.rev) + 1;
+    this.db
+      .prepare(
+        `INSERT INTO card_artifacts (id, scope, card_id, lane_id, stage_kind, revision, markdown, source,
+           feedback, thread_id, thread_url, upstream_artifact_id, viewed_at, approved_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+      )
+      .run(
+        id,
+        input.scope,
+        input.cardId,
+        input.laneId,
+        input.stageKind,
+        revision,
+        input.markdown,
+        input.source,
+        input.feedback,
+        input.threadId,
+        input.threadUrl,
+        input.upstreamArtifactId,
+        now,
+      );
+    return id;
+  }
+
+  listArtifacts(cardId: string): readonly CardArtifact[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM card_artifacts WHERE card_id = ? ORDER BY lane_id, revision`)
+      .all(cardId) as unknown as ArtifactRow[];
+    return rows.map(mapArtifactRow);
+  }
+
+  /** All artifacts in a scope grouped by card id, in one query (for the board view). */
+  listArtifactsForScope(scope: string): ReadonlyMap<string, readonly CardArtifact[]> {
+    const rows = this.db
+      .prepare(`SELECT * FROM card_artifacts WHERE scope = ? ORDER BY card_id, lane_id, revision`)
+      .all(scope) as unknown as ArtifactRow[];
+    const out = new Map<string, CardArtifact[]>();
+    for (const r of rows) {
+      const list = out.get(r.card_id) ?? [];
+      list.push(mapArtifactRow(r));
+      out.set(r.card_id, list);
+    }
+    return out;
+  }
+
+  getArtifact(id: string): CardArtifact | null {
+    const row = this.db.prepare(`SELECT * FROM card_artifacts WHERE id = ?`).get(id) as unknown as
+      | ArtifactRow
+      | undefined;
+    return row ? mapArtifactRow(row) : null;
+  }
+
+  /** Idempotent: keeps the first `viewed_at`. Returns whether the artifact exists. */
+  markArtifactViewed(id: string): boolean {
+    const res = this.db
+      .prepare(`UPDATE card_artifacts SET viewed_at = COALESCE(viewed_at, ?) WHERE id = ?`)
+      .run(new Date().toISOString(), id);
+    return Number(res.changes) > 0;
+  }
+
+  setArtifactApproved(id: string, expectedRevision: number): CardArtifact {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.setArtifactApprovedTx(id, expectedRevision);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return this.getArtifact(id)!;
+  }
+
+  /** Non-transactional body of `setArtifactApproved`; the caller owns the surrounding transaction. */
+  private setArtifactApprovedTx(id: string, expectedRevision: number): void {
+    const row = this.db.prepare(`SELECT * FROM card_artifacts WHERE id = ?`).get(id) as unknown as
+      | ArtifactRow
+      | undefined;
+    if (!row) throw new Error(`Artifact ${id} not found.`);
+    const maxRow = this.db
+      .prepare(`SELECT MAX(revision) AS rev FROM card_artifacts WHERE card_id = ? AND lane_id = ?`)
+      .get(row.card_id, row.lane_id) as { rev: number };
+    if (Number(maxRow.rev) !== row.revision) {
+      throw new Error("Only the latest revision of a stage can be approved.");
+    }
+    if (row.revision !== expectedRevision) {
+      throw new Error(`Artifact revision changed (expected v${expectedRevision}, found v${row.revision}).`);
+    }
+    // An approval always records a view, so it is tied to the revision the user saw (F2).
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE card_artifacts SET approved_at = COALESCE(approved_at, ?), viewed_at = COALESCE(viewed_at, ?) WHERE id = ?`,
+      )
+      .run(now, now, id);
+  }
+
+  /** Append the card to the end of a lane (or move it there), inside the caller's transaction. */
+  private upsertPlacementTx(scope: string, cardId: string, laneId: CustomLaneId): void {
+    const rankRow = this.db
+      .prepare(`SELECT COALESCE(MAX(rank), -1) + 1 AS nextRank FROM card_placements WHERE scope = ? AND lane_id = ?`)
+      .get(scope, laneId) as { nextRank: number };
+    this.db
+      .prepare(
+        `INSERT INTO card_placements (scope, card_id, lane_id, rank)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(scope, card_id) DO UPDATE SET lane_id = excluded.lane_id, rank = excluded.rank`,
+      )
+      .run(scope, cardId, laneId, Number(rankRow.nextRank ?? 0));
   }
 
   private appendEventInTx(cardId: string, kind: ExecutionEvent["kind"], summary: string): void {

@@ -123,6 +123,23 @@ T3 Board is deliberately opinionated so it works cleanly on GitHub without custo
 - **Local Custom Columns (`+ Column` on Board view):** Add up to 6 per-project columns (`Before Queue`, `After Queue`, or `Before Done`) stored purely in local SQLite (`0` GitHub writes, `0` repo clutter). Ideal for software backlogs (`Backlog`, `Blocked`) and consulting/client repos (`Scoping`, `Waiting on Client`, `Ready to Invoice`). Idle **Queue** cards and confirmed **stopped** cards (with no open PR) can be parked in custom columns while live agents, open PRs, and **Done** cards stay in their authoritative system lanes.
 - **Custom Instructions per Transition & Column:** Click `⋯` on **In Progress** to configure per-project instructions for `Plan`, `Build`, `Fix PR`, and `Resume` (or ship shared repo defaults via `.t3-board.json` under `"instructions"`). Each custom column can also carry its own instruction and optional `On drop` mode (`Park only`, `Run Plan`, or `Run Build`). Supports safe placeholders `{{issue.key}}`, `{{issue.title}}`, `{{repo}}`, `{{lane}}`, and `{{branch}}`, always preserving the MCP `board_report_status` reporting contract.
 
+### Plan and Design stages (optional)
+The default board is unchanged. If you want a review step before building, add stage columns from `+ Column`:
+- **`+ Plan column`:** Queue → **Plan** → In Progress.
+- **`+ Design → Plan`:** Queue → **Design** → **Plan** → In Progress. Design ends in a spec, Plan turns the approved spec into a task-by-task plan, and Build implements it. (Needs two free slots of the 6-column cap.)
+
+**Dropping a card:** Drop a card on a stage column to start that stage. The drag label states the consequence first (for example `Start planning · uses spec v2 · agent, no worktree`). Stages are optional, so you can skip one or go straight to In Progress. Skipping an existing draft asks you to confirm. Moving backward, or back to **Queue**, never launches anything and keeps every artifact. Deleting a stage column does not carry its approved artifacts into Build: they stay readable in the drawer under "Earlier stages", and the drag label names them, for example `spec v1 (column deleted) not sent`. The card stays in its stage column while the agent works and while its spec or plan waits for you.
+
+**Review, Approve, Revise:** Open the card to read the spec or plan in the widened detail drawer. Approval is tied to the exact revision you viewed: approving records the view, and a revision that changed since you opened it is refused.
+- **Approve & start** (`Cmd/Ctrl+Enter`) approves it and launches the next stage or Build, with the approved artifacts in the prompt.
+- **Approve only** (`Shift+Enter`) approves without launching.
+- **Revise:** `r` focuses the feedback box, and the **Revise** button sends your feedback to the agent, which produces a new revision for you to review.
+- `f` toggles full width, `Esc` closes. On the board, `m` on a focused card opens a **Move to…** menu with the same labels and confirms as dragging.
+
+**Save artifacts to the repo (off by default):** In a stage column's `⋯` settings, set an **artifact path** such as `docs/specs/{date}-{issue}-{slug}.md`. `{date}`, `{issue}` and `{slug}` (from the issue title) are filled in, and the approved file is written and committed as the **first commit of the Build worktree**. Absolute paths, paths outside the worktree, symlink escapes and anything inside `.git` are refused. Nothing is written to GitHub.
+
+> Stage agents run in your project root, not a worktree. The stage presets tell them not to write files and to return the document through `board_report_status`, but that is prompt text, not a sandbox.
+
 ### Keyboard Shortcuts & Filtering
 - `/` — focus search filter (matches `#number`, title, labels, assignees)
 - `Mine` / `Active` — filter to issues assigned to your GitHub login or active work

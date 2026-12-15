@@ -45,13 +45,29 @@ export function isTransitionKey(value) {
 export function canParkCardInCustomLane(systemLane, issue, exec) {
     if (systemLane === "queue" && exec.status === "idle")
         return true;
-    if (exec.status === "stopped" && !issue.pullRequests.some((pr) => pr.state === "open")) {
+    const hasOpenPr = issue.pullRequests.some((pr) => pr.state === "open");
+    if (exec.status === "stopped" && !hasOpenPr) {
+        return true;
+    }
+    // C9: a finished stage step (no worktree, no PR) may be parked without losing its stage context.
+    if ((exec.status === "plan_ready" || exec.status === "failed") &&
+        exec.stageLaneId !== null &&
+        exec.worktreePath === null &&
+        !hasOpenPr &&
+        systemLane !== "done") {
         return true;
     }
     return false;
 }
 /** Resolve presentation lane without mutating authoritative `deriveCardLane()`. */
-export function resolveDisplayLane(systemLane, issue, exec, parkedLaneId, validCustomLaneIds) {
+export function resolveDisplayLane(systemLane, issue, exec, parkedLaneId, validCustomLaneIds, stageLaneIds = new Set()) {
+    // Stage placements are sticky (C11): they hold until a worktree, an open PR or Done takes over.
+    if (parkedLaneId && stageLaneIds.has(parkedLaneId)) {
+        const pinnedElsewhere = exec.worktreePath !== null ||
+            issue.pullRequests.some((pr) => pr.state === "open") ||
+            systemLane === "done";
+        return pinnedElsewhere ? systemLane : parkedLaneId;
+    }
     if (parkedLaneId &&
         validCustomLaneIds.has(parkedLaneId) &&
         canParkCardInCustomLane(systemLane, issue, exec)) {
@@ -71,6 +87,8 @@ export function buildOrderedBoardLanes(customLanes) {
         anchor: l.anchor,
         onDrop: l.onDrop,
         instruction: l.instruction,
+        stageKind: l.stageKind,
+        artifactPath: l.artifactPath,
     }));
     const sys = (id) => ({
         id,
@@ -154,7 +172,7 @@ export function mapExternalStatusToLane(statusName) {
     }
     return null;
 }
-export function deriveAttentionBucket(issue, exec) {
+export function deriveAttentionBucket(issue, exec, stageState) {
     const lane = deriveCardLane(issue, exec);
     if (lane === "done")
         return "done";
@@ -164,7 +182,7 @@ export function deriveAttentionBucket(issue, exec) {
         pr.reviewState === "changes_requested" ||
         pr.mergeable === "conflicting");
     if (exec.status === "needs_you" ||
-        exec.status === "plan_ready" ||
+        (exec.status === "plan_ready" && stageState !== "approved" && stageState !== "stale") ||
         exec.status === "failed" ||
         exec.status === "orphaned" ||
         (prNeedsAttention && exec.status !== "running" && exec.status !== "starting")) {
