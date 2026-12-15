@@ -132,10 +132,11 @@ describe("board lifecycle dates", () => {
       mergedAt: today,
       isClosingPr: false,
     };
-    const open = { ...done, lane: "queue", key: "#1230", pullRequests: [merged] };
+    const open = { ...done, lane: "queue", key: "#1230", scope: merged.repository, pullRequests: [merged] };
     const closed = {
       ...done,
       key: "#12",
+      scope: merged.repository,
       pullRequests: [
         merged,
         { id: "PR2", state: "closed", closedAt: today },
@@ -147,9 +148,29 @@ describe("board lifecycle dates", () => {
     const group = view.doneGroup([open, closed]);
     assert.equal(group.countLabel, "2");
     assert.deepEqual(group.items[0].keys, ["#1230", "#12"]);
-    const html = view.prActivityHtml(group.items[0]);
-    assert.match(html, /&lt;fix&gt;/);
-    assert.doesNotMatch(html, /data-card-id|draggable/);
+    const board = view.prActivityHtml(group.items[0], "board");
+    const now = view.prActivityHtml(group.items[0], "now");
+    assert.match(board, /class="card-footer"/);
+    assert.match(now, /class="row-actions"/);
+    for (const html of [board, now]) {
+      assert.match(html, /&lt;fix&gt;/);
+      assert.match(html, /#1230, #12/);
+      assert.match(html, /PR #1 · merged/);
+      assert.match(text(html), /Open PR ↗ .*opens in a new tab/);
+      assert.match(html, /data-activity-pr-id="PR1"/);
+      assert.match(html, /draggable="false"/);
+      assert.doesNotMatch(html, /data-card-id|<button/);
+      assert.equal(html.match(/<a /g)?.length, 1);
+    }
+    assert.doesNotMatch(view.prActivityHtml(group.items[1], "board"), /PR undefined#/);
+    const mixedCase = view.doneGroup([open, { ...open, scope: "DEMO/REPO" }]);
+    assert.match(view.prActivityHtml(mixedCase.items[0], "now"), /PR #1 · merged/);
+    const foreign = { ...open, scope: "other/project" };
+    for (const cards of [[open, foreign], [foreign, open]]) {
+      const mixed = view.doneGroup(cards);
+      assert.equal(mixed.items.length, 1);
+      assert.match(view.prActivityHtml(mixed.items[0], "board"), /demo\/repo#1/);
+    }
     const todayGroup = ui("today").doneGroup([open, closed]);
     assert.equal(todayGroup.items.length, 2);
     assert.equal(todayGroup.items[0], closed);
@@ -254,5 +275,77 @@ describe("Queue actions", () => {
     assert.equal(actions(planned, "board"), "");
     assert.match(actions(planned, "detail"), /data-action="build-drop"/);
     assert.match(actions({ ...card, dependencies: [{ met: false }] }, "detail"), /disabled/);
+  });
+});
+
+describe("Board presentation", () => {
+  it("names the actual stage in the fallback hint and preserves server consequences", () => {
+    const hint = new Function("lane", `
+      const isCustomLane = () => true, findLaneDef = () => lane;
+      ${grab("cardDisplayLane")}
+      ${grab("laneRunLabel")}
+      ${grab("laneDropHint")}
+      return laneDropHint;`);
+    const card = { lane: "queue", execution: { status: "idle" } };
+    for (const kind of ["design", "plan", "build"]) {
+      const run = hint({ stageKind: kind === "build" ? null : kind, onDrop: kind === "build" ? "build" : "plan", label: "Custom" });
+      assert.equal(run("target", card), `Drop to run ${kind} (Custom)`);
+      assert.equal(run("target", { ...card, drops: { target: { kind: "review", label: "Review draft" } } }), "Review draft");
+    }
+  });
+
+  it("widens Done filters in order without treating undated items as old", () => {
+    const empty = new Function("doneFilter", `${grab("doneEmptyHintHtml")}\nreturn doneEmptyHintHtml;`);
+    for (const [filter, next] of [["today", "7d"], ["7d", "30d"], ["30d", "all"]]) {
+      const hint = empty(filter)(2);
+      assert.match(hint, /2 hidden/);
+      assert.ok(hint.includes(`data-set-done-filter="${next}"`));
+    }
+    assert.match(empty("prs_today")(0), /No linked PRs merged or closed today/);
+    assert.doesNotMatch(empty("all")(0), /data-set-done-filter/);
+  });
+
+  it("moves real focus between issues and PR links and stops at the ends", () => {
+    const focused: string[] = [];
+    const row = (name: string, dataset: object) => ({ dataset, closest() { return this; }, focus: () => focused.push(name), scrollIntoView() {} });
+    const issue = row("issue", { cardId: "i1" });
+    const pr = row("pr", { activityPrId: "p1" });
+    const body = {};
+    const make = new Function("document", "focusedCardId", "focusedPrId", "navSelector", `${grab("navigateRows")}\nreturn navigateRows;`);
+    const navigate = make({ body }, "i1", null, "row");
+    navigate([issue, pr], body, 1);
+    navigate([issue, pr], pr, 1);
+    navigate([issue, pr], pr, -1);
+    navigate([issue, pr], issue, -1);
+    navigate([], body, 1);
+    const last = row("last", { cardId: "i2" });
+    make({ body }, null, "p1", "row")([issue, pr, last], body, 1);
+    navigate([issue, pr, last], { closest: () => issue }, 1);
+    navigate([issue, pr, last], { closest: () => null }, 1);
+    assert.deepEqual(focused, ["pr", "pr", "issue", "issue", "last", "pr", "pr"]);
+  });
+});
+
+describe("drawer refresh", () => {
+  it("restores the selection on the replacement input only when the same drawer had focus", () => {
+    const active = { id: "replyInput", selectionStart: 2, selectionEnd: 7, selectionDirection: "backward" };
+    const save = new Function("document", "CSS", `${grab("saveDrawerFocus")}\nreturn saveDrawerFocus;`)(
+      { activeElement: active },
+      { escape: (id: string) => id },
+    );
+    const calls: unknown[] = [];
+    const replacement = {
+      focus: (opts: object) => calls.push(opts),
+      setSelectionRange: (...args: unknown[]) => calls.push(args),
+    };
+    const pane = {
+      contains: (el: unknown) => el === active,
+      querySelector: (selector: string) => selector === "#replyInput" ? replacement : null,
+    };
+    save(pane, true)();
+    save({ ...pane, contains: () => false }, false)();
+    assert.deepEqual(calls, []);
+    save(pane, false)();
+    assert.deepEqual(calls, [{ preventScroll: true }, [2, 7, "backward"]]);
   });
 });

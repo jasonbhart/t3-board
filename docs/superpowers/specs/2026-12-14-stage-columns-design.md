@@ -237,6 +237,8 @@ The existing **detail drawer, widened**, is the review surface. All four members
 - Below 1000px it **overlays the whole board**.
 - `f` toggles full width.
 
+**Implementation update (2026-12-15)** — At 1000–1359px the drawer overlays the workspace. The board keeps its lane widths and can scroll Done clear of the drawer. At 1360px and above, the four-lane board reserves at least 920px with a 440–680px drawer. Custom boards keep the overlay until all columns fit beside a 680px drawer. Now uses split mode at 1000px and above.
+
 **Layout when an artifact exists:**
 
 - **Sticky header:**
